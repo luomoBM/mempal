@@ -17,8 +17,10 @@ pub const MEMORY_PROTOCOL: &str = r#"MEMPAL MEMORY PROTOCOL (for AI agents)
 You have persistent project memory via mempal. Follow these rules in every session:
 
 0. FIRST-TIME SETUP (once per session)
-   Call mempal_admin() (action=status is the default) once at the start of any
-   session to discover available wings and their drawer counts. Only use wing/room filters on mempal_search
+   Call mempal_admin() (action=status is the default; returns lightweight schema,
+   counts, and scopes — pass include_protocol=true only when you need this full
+   protocol and AAAK spec) once at the start of any session to discover available
+   wings and their drawer counts. Only use wing/room filters on mempal_search
    AFTER you have seen the exact wing name in that status response (or the
    user explicitly named it). Guessing a wing (e.g. "engineering", "backend")
    silently returns zero results. When uncertain, leave wing/room unset for a
@@ -42,9 +44,9 @@ You have persistent project memory via mempal. Follow these rules in every sessi
 3. QUERY WHEN UNCERTAIN
    When the user asks about past decisions, historical context, "why did we...",
    "last time we...", or "what was the decision about...", call mempal_search
-   with their question. Do not rely on conversation memory alone. You can also
-   call mempal_graph with action="tunnel_list" to discover related rooms across
-   wings when context may live in another project.
+   with their question. Do not rely on conversation memory alone. Offline CLI
+   `mempal tunnels list` can inspect explicit cross-wing links when curating
+   multi-project rooms.
 
 3a. RESUME ANOTHER PROJECT FROM ANY DIRECTORY
    mempal stores every project's memory in one global database keyed by wing,
@@ -59,15 +61,15 @@ You have persistent project memory via mempal. Follow these rules in every sessi
 
 3b. USE MIND-MODEL CONTEXT FOR GUIDANCE
    When you need ordered operating guidance rather than raw evidence search,
-   call mempal_context. It assembles typed knowledge in the intended runtime
-   order: dao_tian -> dao_ren -> shu -> qi, with evidence and Phase-2 card
-   context opt-in. Use this before choosing a workflow or skill when the user
+   call mempal_context. On MCP it matches across all `field` values and assembles
+   typed knowledge in the intended runtime order: dao_tian -> dao_ren -> shu -> qi,
+   appending relevant evidence by default on mode="pack" (pass include_evidence=false
+   to restrict to active knowledge/cards; Phase-2 cards are controlled by
+   include_cards). Use this before choosing a workflow or skill when the user
    asks "how should we approach this?" or when a task benefits from high-level
    principles plus concrete tool bindings.
    dao_tian is intentionally sparse in runtime context: by default at most one
-   dao_tian item is injected. Set dao_tian_limit=0 when universal principles
-   are not needed, or raise it only when explicitly reasoning about
-   cross-domain fundamentals. max_items remains the total output budget.
+   dao_tian item is injected, and max_items remains the total output budget.
 
    Skill-selection discipline:
    - Read dao_tian first for cross-domain principles.
@@ -90,11 +92,11 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    citation-first cognitive report rather than raw retrieval: it organizes key
    facts, evidence, cards, unresolved cues, uncertainty, and next actions
    without LLM synthesis or database writes.
-   Use mempal_admin action="field_taxonomy" when choosing a `field` value for typed evidence,
-   knowledge, search, or context. Field taxonomy is guidance only; custom
+   Use CLI `mempal field-taxonomy` when choosing a `field` value for offline
+   knowledge distillation or CLI filtering. Field taxonomy is guidance only; custom
    field strings remain valid when the recommended fields are too coarse.
 
-3a. TRANSLATE QUERIES TO ENGLISH
+3c. TRANSLATE QUERIES TO ENGLISH
    The default embedding model is a multilingual distillation (model2vec) but
    still performs best with English queries. Non-English queries may miss
    relevant results. When the user's question is in Chinese, Japanese, Korean,
@@ -107,13 +109,12 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    When a decision is reached in the conversation (especially one with reasons),
    call mempal_ingest to persist it. Include the rationale, not just the
    decision. Use the current project's wing; let mempal auto-route the room.
-   mempal_ingest writes a raw EVIDENCE drawer by default: pass only content
-   plus wing/room/importance/source. Evidence and knowledge are disjoint layers
-   — knowledge-only fields (statement, tier, status, supporting_refs, and the
-   other *_refs/scope_constraints/trigger_hints) are REJECTED on an evidence
-   drawer. Do not hand-build a knowledge drawer to record a reusable rule; turn
-   accumulated evidence into typed knowledge with mempal_knowledge
-   action="distill" (Rule 13), then gate and promote.
+   mempal_ingest writes a raw EVIDENCE drawer: pass content plus
+   wing/room/source/importance/cwd (or diary_rollup/dry_run). Evidence and
+   governed knowledge are disjoint surfaces — MCP ingest always stores raw
+   evidence (stray governance fields are ignored). Offline distillation of
+   accumulated evidence into governed knowledge uses CLI `mempal knowledge distill`
+   (Rule 13), followed by deterministic gate review and human-gated promotion.
 
 5. CITE EVERYTHING
    Every mempal_search result includes drawer_id and source_file. Reference them
@@ -142,7 +143,7 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    When you need an explicit same-tool or cross-project session read (for
    example Codex reading another Codex project's local transcript), call
    mempal_cowork with action="session_peek", concrete tool="claude" or
-   tool="codex", and cwd. Use mempal_cowork action="tmux_peek" for registered
+   tool="codex", and cwd. Use CLI `mempal cowork-tmux-peek` for registered
    concrete agent panes.
 
 9. DECISION CAPTURE (what goes into mempal)
@@ -172,8 +173,9 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    injects via the standard hook stdout protocol.
 
    Addressing: pass target_tool="claude" or target_tool="codex" to
-   choose explicitly, or omit to infer partner from MCP client identity.
-   Self-push (target == you) is rejected.
+   choose explicitly, or omit to infer partner on Claude/Codex MCP clients.
+   Third-party MCP clients (Antigravity, Alma, bridges) must pass explicit
+   target_tool="claude" or target_tool="codex". Self-push (target == you) is rejected.
 
    When NOT to push:
    - Content you also want to persist → use mempal_ingest (drawers)
@@ -184,177 +186,87 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    On InboxFull error: STOP pushing and wait for partner to drain. Do
    NOT retry — that would just fail again.
 
-10a. MULTI-AGENT COWORK BUS (concrete agent_id routing)
-   Use the other mempal_cowork actions when one project has more than two agent
-   instances, for example claude-main, codex-a, and codex-b. This is
-   separate from action="push" partner routing: the bus
-   requires explicit agent_id values and does not infer concrete
-   instances from MCP client names.
+10a. MULTI-AGENT COWORK BUS (offline CLI concrete agent_id routing)
+   When one project has more than two agent instances (e.g. claude-main,
+   codex-a, codex-b), use the offline `mempal cowork-*` CLI subcommands
+   (`cowork-register`, `cowork-agents`, `cowork-send`, `cowork-broadcast`,
+   `cowork-drain-agent`, `cowork-events`, `cowork-deliveries`, `cowork-ack`,
+   `cowork-heartbeat`, `cowork-channel-set`, `cowork-channels`,
+   `cowork-channel-send`, `cowork-tmux-peek`, `cowork-doctor`,
+   `cowork-session-create`, `cowork-sessions`, `cowork-session-status`,
+   `cowork-session-close`, `cowork-handoff`, `cowork-capture`). Each concrete
+   agent_id has an isolated inbox under the project bus.
 
-   Typical flow: action=register once per concrete agent_id, action=list
-   to inspect project bus state, action=send for one target, action=broadcast
-   for fanout, action=drain for the current agent's per-agent inbox,
-   action=events to replay the append-only operational event log,
-   action=deliveries to inspect pending/drained/acked/failed delivery status,
-   action=ack to explicitly acknowledge a delivery message_id, and
-   action=heartbeat to update explicit last-seen presence, and
-   action=channel_set/channel_list/channel_send to manage named group
-   channels. Use action=doctor for read-only diagnostics, session_create/
-   session_list/session_status/session_close for runtime team sessions, action=handoff for
-   deterministic handoff summaries, and action=capture only when you
-   explicitly want to lift a handoff summary into evidence memory.
-   Each target has an independent inbox under the project bus, so
-   one Codex instance draining its inbox does not consume another Codex
-   instance's message.
-   transport=inbox is the safe default; transport=tmux is explicit opt-in and
-   sends through a configured tmux_target without shell execution.
-
-11. VERIFY BEFORE INGEST (contradiction detection)
-   Before ingesting a decision that asserts relationships between named
-   entities ("X is Y's Z", "X works at Y", "X is the Z of Y"), call
-   mempal_graph with action="fact_check" and the draft text. The tool reports three kinds
-   of issues:
-   - SimilarNameConflict: the mentioned name is ≤2 edit-distance from a
-     known entity (probable typo — Bob vs Bobby).
-   - RelationContradiction: KG already records an incompatible predicate
-     for the same (subject, object) endpoints.
-   - StaleFact: the KG row for the asserted triple has valid_to < now.
-   Treat any surfaced issue as a prompt to confirm with the user before
-   persisting. Fact checking is pure read, zero LLM, zero network.
-   Skip for brainstorming or scratch text — it is for load-bearing
-   claims only.
-
-12. CHECK KNOWLEDGE PROMOTION READINESS
+12. CHECK KNOWLEDGE PROMOTION READINESS (offline CLI)
    Before proposing that a knowledge drawer should be promoted or treated as
-   canonical, call mempal_knowledge action="policy" to inspect the current Stage-1
-   thresholds, then call mempal_knowledge action="gate" with the drawer_id. The policy
-   and gate tools are read-only checks over deterministic evidence-ref rules.
+   canonical, run CLI `mempal knowledge policy` to inspect Stage-1 thresholds,
+   then run CLI `mempal knowledge gate <drawer_id>`. Both commands are
+   read-only checks over deterministic evidence-ref rules.
    dao_tian -> canonical requires a human reviewer in Stage 1; evaluator-only
-   canonization is not allowed. If allowed=false, use the reasons to gather
-   more evidence or keep the drawer at its current lifecycle status. A passing
+   canonization is not allowed. A passing
    gate is advisory; it does not auto-promote.
 
-13. DISTILL KNOWLEDGE FROM EVIDENCE
-   When repeated evidence suggests a reusable rule, call
-   mempal_knowledge action="distill" to create candidate knowledge from evidence
-   drawer refs. Distill is not summarization magic: provide the statement,
-   content, tier, and evidence refs explicitly. The tool only creates
+13. DISTILL KNOWLEDGE FROM EVIDENCE (offline CLI)
+   When repeated evidence suggests a reusable rule, run CLI
+   `mempal knowledge distill` during maintenance/dream workflows to create
+   candidate knowledge from evidence drawer refs. Provide statement, content,
+   tier, and supporting evidence refs explicitly; distill only creates
    candidate dao_ren or qi knowledge and never promotes it automatically.
 
-14. MUTATE KNOWLEDGE LIFECYCLE WITH EVIDENCE
-   Use mempal_knowledge action="promote" only after you have evidence refs that satisfy
-   the promotion gate. MCP promotion is gate-enforced: the tool appends the
-   supplied verification refs to the effective drawer, runs the deterministic
-   gate, and mutates status only if allowed=true. Use mempal_knowledge
-   action="demote" when counterexample evidence shows promoted knowledge is contradicted,
-   obsolete, superseded, out of scope, or unsafe.
+14. MUTATE KNOWLEDGE LIFECYCLE WITH EVIDENCE (offline CLI)
+   Use CLI `mempal knowledge promote` only after evidence refs satisfy the
+   promotion gate and human review approves. CLI promotion is gate-enforced.
+   Use CLI `mempal knowledge demote` when counterexample evidence shows
+   promoted knowledge is contradicted, obsolete, superseded, out of scope,
+   or unsafe.
 
-15. PUBLISH KNOWLEDGE OUTWARD ACROSS ANCHORS
-   Anchor publication is separate from tier/status promotion. Use
-   mempal_knowledge action="publish_anchor" only for active knowledge that should move
-   outward in persistence scope: worktree -> repo or repo -> global. The tool
-   updates only anchor metadata and audit history; it does not rewrite content,
-   re-embed vectors, or change knowledge tier/status.
+15. PUBLISH KNOWLEDGE OUTWARD ACROSS ANCHORS (offline CLI)
+   Anchor publication is separate from tier/status promotion. Use CLI
+   `mempal knowledge publish-anchor` only for active knowledge moving outward
+   in persistence scope (worktree -> repo or repo -> global) without rewriting
+   content or changing tier/status.
 
-16. INSPECT AND GOVERN PHASE-2 KNOWLEDGE CARDS
-   Use mempal_knowledge with the card_* actions (card_list, card_get,
-   card_events, card_retrieve, card_gate, card_promote, card_demote) to inspect
-   Phase-2 knowledge card records and append-only event history. They also
-   support linked-evidence retrieval of active cards and governed card
-   lifecycle actions: card_gate is read-only, card_promote requires
-   verification evidence and a passing gate, and card_demote requires
-   counterexample evidence. They do not create cards, replace mempal_search,
-   assemble default context, or backfill drawers.
+16. INSPECT AND GOVERN PHASE-2 KNOWLEDGE CARDS (offline CLI)
+   Use CLI `mempal knowledge-card` (`list`, `get`, `events`, `retrieve`,
+   `gate`, `promote`, `demote`) to inspect and govern Phase-2 knowledge cards
+   and linked-evidence citations.
 
-17. RECORD PHASE-3 RUNTIME ADOPTION EVIDENCE
-   Use mempal_phase3 to record and inspect runtime adoption evidence before
-   proposing stronger defaults or new authority. The tool supports
-   guidance/instrumentation_policy/prepare_record/capture/evaluator_advise/default_proposal/rollback_control/check_record/record_checked/review/readiness/analytics/record/list/stats/gate/research_validate_plan/research_ingest_plan
-   actions over Phase-3 runtime_adoption_events. Start with action=guidance
-   when unsure whether a runtime outcome should be recorded. Use
-   action=instrumentation_policy before building live tool instrumentation:
-   live instrumentation is opt-in, must preserve user opt-out, and must route
-   writes through checked capture or record_checked instead of silently
-   appending events. Use CLI `mempal phase3 adoption wrap` for the supported
-   opt-in wrapper: it explicitly runs one child command after `--`, maps exit
-   code 0 to accepted and non-zero to rejected unless `--outcome` overrides it,
-   and writes only with `--execute` through checked capture. Use
-   action=prepare_record to validate and assemble exact record inputs before
-   writing; prepare_record is read-only and does not append events. Use
-   action=capture when you have a concrete runtime outcome but do not want to
-   manually choose track/signal/feature: capture maps surface/outcome to the
-   checked-record path, is read-only by default, and writes only with
-   execute=true. Use action=evaluator_advise for deterministic evaluator advice:
-   it returns replayable advisory output and a surface=evaluator capture plan,
-   but writes=false, has no lifecycle authority, cannot satisfy reviewer
-   requirements, and cannot bypass gates. Use action=default_proposal with
-   candidate=card-context to combine card-context readiness with explicit
-   rollback criteria before writing a future default-on spec; it is read-only
-   and does not change include_cards defaults. Use
-   CLI `mempal phase3 default-control card-context` to explicitly enable or
-   disable local card-context defaults: enable requires a proposal-ready P74
-   condition and rollback criteria, disable is always allowed, and the command
-   writes only local config (`context.include_cards_default`). Use
-   action=rollback_control or CLI `mempal phase3 rollback-control card-context`
-   to evaluate rollback evidence for the card-context default. The CLI executor
-   is read-only unless `--execute` is supplied; when executed, it only sets local
-   config `context.include_cards_default=false` and does not append runtime
-   adoption events or alter knowledge lifecycle state. Agents must not
-   autonomously promote, demote, or otherwise mutate durable knowledge lifecycle
-   state. Agents must not autonomously promote knowledge.
-   human/operator-triggered lifecycle mutation remains required through
-   explicit promote/demote commands with deterministic gates
-   and evidence refs. Evaluator advice remains advisory: it can support review
-   but cannot satisfy reviewer authority, bypass gates, or create autonomous
-   lifecycle authority. Use
-   action=check_record to evaluate event quality before writing; check_record is
-   advisory, read-only, and reports errors/warnings without blocking record. Use
-   action=record_checked for quality-gated writes: ready records write,
-   warning records require allow_warnings=true, and invalid records are blocked.
-   Use action=review to summarize accumulated evidence by track, feature, and
-   signal before proposing stronger defaults; review is read-only and advisory.
-   Use action=analytics for compact grouped counts and deterministic
-   recommendations by track and feature; analytics is read-only.
-   Use action=readiness with candidate=card-context-default to inspect whether
-   card-aware context is eligible for a future default-on spec; readiness is
-   read-only and does not enable the default.
-   Record used when guidance was actually consumed,
-   accepted when it materially helped, rejected when it was considered and
-   intentionally not followed, miss when useful guidance should have appeared
-   but did not, rollback when behavior was reverted because guidance degraded the outcome, contradiction when guidance
-   conflicted with stronger evidence or instructions, and neutral when no clear
-   outcome impact is known. Gate, research_validate_plan, and
-   research_ingest_plan are advisory and
-   read-only: they do not enable card context by default, add card embeddings,
-   mutate evaluator lifecycle state, ingest research output, or promote
-   research output into knowledge.
+17. RECORD PHASE-3 RUNTIME ADOPTION EVIDENCE (offline CLI)
+   Use CLI `mempal phase3` (`adoption`, `gate`, `evaluator`, `default-control`,
+   `rollback-control`, `research-validate-plan`, `research-ingest-plan`) to
+   record and audit runtime adoption evidence under human-gated governance.
+   Agents must never autonomously promote or mutate durable knowledge lifecycle
+   state.
 
-TOOLS (9 domain tools; action selects the operation):
-  mempal_search    — semantic search with wing/room filters, citation-bearing
-  mempal_context   — ordered mind-model runtime context (dao_tian -> dao_ren -> shu -> qi; evidence/cards opt-in); mode=brief returns the citation-first cognitive brief
-  mempal_resume    — resume a project by fuzzy name; no query lists all projects
-  mempal_ingest    — save a new drawer (wing required, room optional, importance 0-5)
-  mempal_knowledge — knowledge pipeline: distill/gate/policy/promote/demote/publish_anchor and Phase-2 cards card_list/card_get/card_retrieve/card_events/card_gate/card_promote/card_demote
-  mempal_graph     — knowledge graph kg_add/kg_query/kg_invalidate/kg_timeline/kg_stats, tunnels tunnel_discover/tunnel_list/tunnel_add/tunnel_delete/tunnel_follow, and fact_check (offline contradiction detection, P9)
-  mempal_cowork    — partner push/peek_partner/session_peek plus the concrete agent_id bus register/list/send/broadcast/drain/events/deliveries/ack/heartbeat/channel_set/channel_list/channel_send/tmux_peek/doctor/session_create/session_list/session_status/session_close/handoff/capture, with opt-in transport=tmux, event replay, delivery ack/status, presence, group channels, read-only peeks, diagnostics, sessions, handoff summaries, and explicit handoff-to-evidence capture (P8/P85-P96/P101)
-  mempal_phase3    — Phase-3 runtime adoption evidence guidance/instrumentation_policy/prepare_record/capture/evaluator_advise/default_proposal/rollback_control/check_record/record_checked/review/readiness/analytics/record/list/stats/gate/research_validate_plan/research_ingest_plan
-  mempal_admin     — status (default; current state + this protocol + AAAK format spec), doctor (release/install and MCP runtime diagnostics), taxonomy_list/taxonomy_edit (routing keywords), field_taxonomy (read-only recommended mind-model field values), delete (soft-delete a drawer by ID)
+TOOLS (6 online MCP tools):
+  mempal_search  — vector + FTS search with wing/room filters and drawer_id + source_file citations
+  mempal_context — ordered mind-model context across all fields (default mode=pack includes evidence; mode=brief returns citation-first cognitive brief)
+  mempal_resume  — resume a project by fuzzy name; omit query to list all projects
+  mempal_ingest  — persist raw Evidence drawers and UTC-day agent-diary rollups (wing required, room optional, importance 0-5)
+  mempal_cowork  — live pair cowork: peek_partner, session_peek, and push (receipt-tracked handoff inbox)
+  mempal_admin   — status (default; slim counts/scopes, opt-in include_protocol=true), doctor, and delete (soft-delete drawer_id)
+
+OFFLINE CLI GOVERNANCE (run via `mempal` CLI or maintenance workflows, not MCP):
+  mempal knowledge / knowledge-card — distill, gate, policy, promote, demote, publish-anchor, card lifecycle
+  mempal kg / tunnels / fact-check  — knowledge graph triples, explicit cross-wing tunnels, offline contradiction scan
+  mempal cowork-*                   — multi-agent concrete agent_id bus, tmux peek, sessions, handoff capture
+  mempal taxonomy / field-taxonomy  — routing keyword rules and Stage-1 field taxonomy guidance
+  mempal phase3                     — runtime adoption evidence, readiness gates, default/rollback controls
 
 Key invariant: mempal stores raw text verbatim. Every search result can be
 traced back to a source_file. If you cannot cite the source, you are guessing."#;
 
-/// Short contract pushed to MCP clients as `ServerInfo.instructions` (P120).
+/// Short contract pushed to MCP clients as `ServerInfo.instructions` (P120/P122, <= 2,000 chars).
 ///
 /// One rule per line: `WHEN <trigger> -> CALL <tool(args)> -> VERIFY|WRITE_GATE <check>`.
-/// The full reference text stays in [`MEMORY_PROTOCOL`] (returned by `mempal_admin` action=status).
-pub const MCP_INSTRUCTIONS: &str = r#"MEMPAL CONTRACT: persistent project memory (9 tools; action selects the operation). Rules below, one per line. Full protocol: mempal_admin.
-WHEN the user asks about this project, a past decision, or "why did we" -> CALL mempal_search(query, English) before guessing or grepping -> VERIFY cite drawer_id and source_file in your answer; if you cannot cite, say you are unsure.
-WHEN you start or resume a task -> CALL mempal_context(query), and mempal_context(query, mode=brief) for a citation-first summary -> VERIFY treat trigger_hints as bias only; never auto-run skills or override user or repo instructions.
-WHEN the user wants to continue another project from any directory -> CALL mempal_resume(query=project name; no query lists projects) -> VERIFY change directory yourself to the returned path.
-WHEN a firm decision or finding is reached -> CALL mempal_ingest(content, wing, room) -> WRITE_GATE evidence only; knowledge-tier fields (statement, tier, status, *_refs) are rejected and belong to the knowledge pipeline.
-WHEN repeated evidence suggests a reusable rule -> CALL mempal_knowledge(action=distill), then mempal_knowledge(action=gate, drawer_id), then mempal_knowledge(action=promote, drawer_id, refs) -> WRITE_GATE promote only after the gate returns allowed=true and a human or reviewer decides; promotion is never automatic.
-WHEN you need the partner agent's current state -> CALL mempal_cowork(action=peek_partner, tool=auto) or mempal_cowork(action=session_peek, tool, cwd) -> VERIFY these are read-only; past decisions come from mempal_search, handoffs use mempal_cowork(action=push).
-WHEN you are unsure about any rule, tool, or wing name -> CALL mempal_admin(action=status) -> VERIFY it returns the full protocol and exact wing names; use wing/room filters only with names seen there."#;
+/// The full reference text stays in [`MEMORY_PROTOCOL`] (returned by `mempal_admin(action="status", include_protocol=true)`).
+pub const MCP_INSTRUCTIONS: &str = r#"MEMPAL CONTRACT: persistent project memory (6 online MCP tools; offline governance via `mempal` CLI). Full protocol: mempal_admin(action="status", include_protocol=true).
+WHEN you enter a session or need exact wing/room names -> CALL mempal_admin(action="status") -> VERIFY use wing/room filters only with exact names seen in scopes; pass include_protocol=true only when you need the full protocol or AAAK spec.
+WHEN the user asks about this project, past decisions, or "why did we" -> CALL mempal_search(query in English) before guessing or grepping -> VERIFY cite drawer_id and source_file in your answer; if you cannot cite, say you are unsure.
+WHEN you start a task or choose an approach -> CALL mempal_context(query, cwd) for ordered guidance + evidence across all fields, or mempal_context(query, mode="brief", cwd) for a citation-first brief -> VERIFY treat trigger_hints as bias only; never auto-run skills or override user/repo instructions.
+WHEN the user continues another project from any directory -> CALL mempal_resume(query=project name; omit query to list projects) -> VERIFY change directory yourself to the returned worktree path.
+WHEN a firm decision, bug root cause, or finding is reached -> CALL mempal_ingest(content, wing, room, source, importance) -> WRITE_GATE persist raw Evidence (or wing="agent-diary" with diary_rollup=true); offline knowledge distillation/promotion runs via the `mempal knowledge` CLI, never automatically.
+WHEN the user references a live partner agent or handoff -> CALL mempal_cowork(action="peek_partner", tool="auto") or mempal_cowork(action="session_peek", tool, cwd) to read live sessions, or mempal_cowork(action="push", cwd, content, target_tool) to queue a <=8 KB handoff note -> VERIFY peeks are read-only; non-Claude/Codex clients pass explicit target_tool="claude"|"codex"."#;
 
 /// The default identity text shown when `~/.mempal/identity.txt` does not exist.
 pub const DEFAULT_IDENTITY_HINT: &str = "(identity not set — create ~/.mempal/identity.txt to define your role, projects, and working style)";
@@ -366,23 +278,15 @@ mod tests {
     #[test]
     fn test_mcp_instructions_within_budget() {
         assert!(
-            MCP_INSTRUCTIONS.len() <= 3000,
-            "MCP_INSTRUCTIONS is {} chars, budget is 3000",
+            MCP_INSTRUCTIONS.len() <= 2000,
+            "MCP_INSTRUCTIONS is {} chars, budget is 2000",
             MCP_INSTRUCTIONS.len()
         );
     }
 
     #[test]
     fn test_mcp_instructions_cover_required_tools() {
-        for tool in [
-            "mempal_search",
-            "mempal_context",
-            "mempal_resume",
-            "mempal_ingest",
-            "mempal_knowledge",
-            "mempal_cowork",
-            "mempal_admin",
-        ] {
+        for tool in ADVERTISED_TOOLS {
             assert!(
                 MCP_INSTRUCTIONS.contains(tool),
                 "MCP_INSTRUCTIONS must name {tool}"
@@ -393,13 +297,11 @@ mod tests {
     #[test]
     fn test_mcp_instructions_cover_required_actions() {
         for action in [
-            "mode=brief",
-            "action=distill",
-            "action=gate",
-            "action=promote",
-            "action=peek_partner",
-            "action=session_peek",
-            "action=status",
+            "brief",
+            "peek_partner",
+            "session_peek",
+            "push",
+            "include_protocol=true",
         ] {
             assert!(
                 MCP_INSTRUCTIONS.contains(action),
@@ -427,7 +329,7 @@ mod tests {
             "contract must have a WRITE_GATE line"
         );
         assert!(MCP_INSTRUCTIONS.contains("drawer_id") && MCP_INSTRUCTIONS.contains("source_file"));
-        assert!(MCP_INSTRUCTIONS.contains("promotion is never automatic"));
+        assert!(!MCP_INSTRUCTIONS.contains("fact_check"));
     }
 
     #[test]
@@ -591,7 +493,7 @@ mod tests {
     #[test]
     fn contains_field_taxonomy_guidance() {
         for phrase in [
-            "Use mempal_admin action=\"field_taxonomy\"",
+            "mempal field-taxonomy",
             "Field taxonomy is guidance only",
             "custom\n   field strings remain valid",
         ] {
@@ -606,7 +508,6 @@ mod tests {
     fn contains_dao_tian_runtime_budget_guidance() {
         for phrase in [
             "by default at most one\n   dao_tian item",
-            "Set dao_tian_limit=0",
             "max_items remains the total output budget",
         ] {
             assert!(
@@ -623,12 +524,12 @@ mod tests {
             "MEMORY_PROTOCOL must include Rule 12 knowledge gate guidance"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_knowledge action=\"policy\""),
-            "MEMORY_PROTOCOL must mention mempal_knowledge action=policy"
+            MEMORY_PROTOCOL.contains("mempal knowledge policy"),
+            "MEMORY_PROTOCOL must mention CLI mempal knowledge policy"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_knowledge action=\"gate\""),
-            "MEMORY_PROTOCOL must mention mempal_knowledge action=gate"
+            MEMORY_PROTOCOL.contains("mempal knowledge gate"),
+            "MEMORY_PROTOCOL must mention CLI mempal knowledge gate"
         );
         assert!(
             MEMORY_PROTOCOL.contains("dao_tian -> canonical requires a human reviewer"),
@@ -649,8 +550,8 @@ mod tests {
             "MEMORY_PROTOCOL must include Rule 13 knowledge distill guidance"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_knowledge action=\"distill\""),
-            "MEMORY_PROTOCOL must mention mempal_knowledge action=distill"
+            MEMORY_PROTOCOL.contains("mempal knowledge distill"),
+            "MEMORY_PROTOCOL must mention CLI mempal knowledge distill"
         );
         assert!(
             MEMORY_PROTOCOL.contains("never promotes it automatically"),
@@ -665,13 +566,13 @@ mod tests {
             "MEMORY_PROTOCOL must include Rule 14 lifecycle guidance"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_knowledge action=\"promote\"")
-                && MEMORY_PROTOCOL.contains("action=\"demote\""),
-            "MEMORY_PROTOCOL must mention MCP lifecycle tools"
+            MEMORY_PROTOCOL.contains("mempal knowledge promote")
+                && MEMORY_PROTOCOL.contains("mempal knowledge demote"),
+            "MEMORY_PROTOCOL must mention CLI lifecycle commands"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("MCP promotion is gate-enforced"),
-            "MEMORY_PROTOCOL must state MCP promotion is gate-enforced"
+            MEMORY_PROTOCOL.contains("promotion is gate-enforced"),
+            "MEMORY_PROTOCOL must state promotion is gate-enforced"
         );
     }
 
@@ -682,8 +583,8 @@ mod tests {
             "MEMORY_PROTOCOL must include Rule 15 anchor publication guidance"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_knowledge action=\"publish_anchor\""),
-            "MEMORY_PROTOCOL must mention MCP anchor publication tool"
+            MEMORY_PROTOCOL.contains("mempal knowledge publish-anchor"),
+            "MEMORY_PROTOCOL must mention CLI anchor publication command"
         );
         assert!(
             MEMORY_PROTOCOL.contains("Anchor publication is separate from tier/status promotion"),
@@ -691,15 +592,12 @@ mod tests {
         );
     }
 
-    const ADVERTISED_TOOLS: [&str; 9] = [
+    const ADVERTISED_TOOLS: [&str; 6] = [
         "mempal_search",
         "mempal_context",
         "mempal_resume",
         "mempal_ingest",
-        "mempal_knowledge",
-        "mempal_graph",
         "mempal_cowork",
-        "mempal_phase3",
         "mempal_admin",
     ];
 
@@ -738,6 +636,18 @@ mod tests {
                 "MEMORY_PROTOCOL TOOLS list must include {tool}"
             );
         }
-        assert!(MCP_INSTRUCTIONS.len() <= 3000);
+        assert!(
+            MCP_INSTRUCTIONS.len() <= 2000,
+            "MCP_INSTRUCTIONS length {} exceeds 2000",
+            MCP_INSTRUCTIONS.len()
+        );
+        assert!(
+            !MEMORY_PROTOCOL.contains("11. VERIFY BEFORE INGEST"),
+            "MEMORY_PROTOCOL must not mandate fact_check before ingest"
+        );
+        assert!(
+            !MEMORY_PROTOCOL.contains("fact_check"),
+            "MEMORY_PROTOCOL must not mandate calling MCP fact_check"
+        );
     }
 }

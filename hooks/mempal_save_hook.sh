@@ -19,7 +19,8 @@
 # WHEN to prompt.
 #
 # Philosophy: the hook is optional. mempal works fine without it — the
-# AI reads the memory protocol from mempal_admin (status) and should save proactively.
+# AI reads MCP_INSTRUCTIONS on connect (or full MEMORY_PROTOCOL via
+# mempal_admin status with include_protocol=true) and should save proactively.
 # This hook exists as a safety net for AIs that forget to save.
 
 set -euo pipefail

@@ -95,6 +95,48 @@ pub fn push_with_receipt(
     content: String,
     pushed_at: String,
 ) -> Result<PushOutcome, InboxError> {
+    push_from_client_with_receipt(
+        mempal_home,
+        Some(caller),
+        caller.dir_name(),
+        target,
+        cwd,
+        content,
+        pushed_at,
+    )
+}
+
+/// Receipt-tracked push supporting non-Claude/Codex MCP clients (P122).
+///
+/// When `caller_tool` is `Some(tool)`, self-push (`tool == target`) is rejected
+/// with [`InboxError::SelfPush`] and `tool.dir_name()` is recorded as `from`.
+/// When `caller_tool` is `None`, the sanitized `caller_label` (falling back to
+/// `"mcp-client"` when blank) is recorded as `from` in both the inbox message
+/// and the queued receipt event.
+///
+/// # Errors
+///
+/// Returns [`InboxError`] when self-push, size, path, or backpressure checks
+/// fail or when the inbox message cannot be written.
+pub fn push_from_client_with_receipt(
+    mempal_home: &Path,
+    caller_tool: Option<Tool>,
+    caller_label: &str,
+    target: Tool,
+    cwd: &Path,
+    content: String,
+    pushed_at: String,
+) -> Result<PushOutcome, InboxError> {
+    if let Some(caller) = caller_tool
+        && caller == target
+    {
+        return Err(InboxError::SelfPush(caller));
+    }
+    let from = match caller_tool {
+        Some(caller) => caller.dir_name().to_string(),
+        None => sanitize_caller_label(caller_label),
+    };
+
     // Hold the per-project receipts lock across id selection, the inbox
     // write, AND the queued receipt append: without it two concurrent
     // identical pushes can both read the same used-id set and pick the
@@ -105,7 +147,7 @@ pub fn push_with_receipt(
     // keeps the same API shape but does not serialize id selection.
     let id_selection_is_serialized = guard.is_some() && cfg!(unix);
 
-    let base_id = build_message_id(&pushed_at, caller.dir_name(), &content);
+    let base_id = build_message_id(&pushed_at, &from, &content);
     // `pushed_at` is second-precision, so same-second identical pushes
     // would collide. Uniquify against handles already visible in the
     // receipts log and the live inboxes (best-effort: an unreadable
@@ -116,9 +158,9 @@ pub fn push_with_receipt(
     } else {
         next_unserialized_message_id(&base_id, &used_ids)
     };
-    let (inbox_path, inbox_size_after) = push_message(
+    let (inbox_path, inbox_size_after) = push_message_from_label(
         mempal_home,
-        caller,
+        &from,
         target,
         cwd,
         content,
@@ -129,7 +171,7 @@ pub fn push_with_receipt(
     let event = super::receipts::ReceiptEvent {
         event: super::receipts::EVENT_QUEUED.to_string(),
         message_id: Some(message_id.clone()),
-        from: caller.dir_name().to_string(),
+        from,
         to: target.dir_name().to_string(),
         at: pushed_at,
         injected_as: None,
@@ -143,6 +185,26 @@ pub fn push_with_receipt(
         inbox_size_after,
         message_id,
     })
+}
+
+fn sanitize_caller_label(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else if (ch.is_whitespace() || ch == '/') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "mcp-client".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn next_serialized_message_id(
@@ -305,12 +367,33 @@ fn push_message(
     pushed_at: String,
     message_id: Option<String>,
 ) -> Result<(PathBuf, u64), InboxError> {
-    use std::fs;
-    use std::io::Write;
-
     if caller == target {
         return Err(InboxError::SelfPush(caller));
     }
+    push_message_from_label(
+        mempal_home,
+        caller.dir_name(),
+        target,
+        cwd,
+        content,
+        pushed_at,
+        message_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_message_from_label(
+    mempal_home: &Path,
+    from: &str,
+    target: Tool,
+    cwd: &Path,
+    content: String,
+    pushed_at: String,
+    message_id: Option<String>,
+) -> Result<(PathBuf, u64), InboxError> {
+    use std::fs;
+    use std::io::Write;
+
     if content.len() > MAX_MESSAGE_SIZE {
         return Err(InboxError::MessageTooLarge(content.len()));
     }
@@ -333,7 +416,7 @@ fn push_message(
 
     let msg = InboxMessage {
         pushed_at,
-        from: caller.dir_name().to_string(),
+        from: from.to_string(),
         content,
         thread_id: None,
         channel: None,
@@ -994,5 +1077,39 @@ mod tests {
     fn format_codex_hook_json_empty_returns_empty_string() {
         let out = format_codex_hook_json(Tool::Claude, &[]).unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn push_from_client_with_receipt_records_sanitized_label_and_fallback() {
+        let tmp_home = TempDir::new().expect("tempdir");
+        let (_t, repo) = tmpdir_with_git();
+        let first = push_from_client_with_receipt(
+            tmp_home.path(),
+            None,
+            "  antigravity/worker\n ",
+            Tool::Claude,
+            &repo,
+            "first note".into(),
+            rfc3339(),
+        )
+        .expect("named third-party push");
+        assert!(first.message_id.starts_with("msg_"));
+
+        let second = push_from_client_with_receipt(
+            tmp_home.path(),
+            None,
+            "   ",
+            Tool::Claude,
+            &repo,
+            "fallback note".into(),
+            rfc3339(),
+        )
+        .expect("blank label push");
+        assert!(second.message_id.starts_with("msg_"));
+
+        let drained = drain(tmp_home.path(), Tool::Claude, &repo).expect("drain");
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].from, "antigravity-worker");
+        assert_eq!(drained[1].from, "mcp-client");
     }
 }

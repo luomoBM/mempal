@@ -50,8 +50,12 @@ to run any time.
 ## Run (human path)
 
 Same binary interactively; `./target/debug/mempal --help` lists the full
-command tree (search/context/brief/phase3/cowork-*/kg/tunnels/...).
-`mempal serve --mcp` speaks MCP over stdio for client integration.
+Offline Governance Surface CLI command tree (`search`, `context`, `brief`,
+`knowledge`, `knowledge-card`, `phase3`, `cowork-*`, `kg`, `tunnels`,
+`fact-check`, `taxonomy`, `field-taxonomy`, ...). `mempal serve --mcp` speaks
+MCP over stdio and exposes the 6-tool Online MCP Surface (`mempal_search`,
+`mempal_context`, `mempal_resume`, `mempal_ingest`, `mempal_cowork`,
+`mempal_admin`).
 
 ## Deploy (local install to ~/.cargo/bin)
 
@@ -114,8 +118,10 @@ Full suite. See Gotchas for the MCP-server test binaries.
 - **Long-lived MCP clients cache the binary**: after rebuilding/reinstalling,
   a running `mempal serve --mcp` process keeps the old code. Restart the MCP
   client to pick up the new binary.
-- `mempal status` prints the entire embedded MEMORY_PROTOCOL (~10 KB) — pipe
-  through `head`/`grep` unless you want all of it.
+- CLI `mempal status` prints the entire embedded MEMORY_PROTOCOL (~10 KB) —
+  pipe through `head`/`grep` (via a file; see below) unless you want all of it.
+  Over MCP, `mempal_admin(action="status")` omits the protocol by default (~1 KB)
+  unless `include_protocol=true` is passed.
 - **Piping into `grep -q` / `head` crashes mempal**: early pipe close gives
   `failed printing to stdout: Broken pipe` + panic exit 101 (Rust ignores
   SIGPIPE). Capture to a file first, then grep/head the file — the smoke

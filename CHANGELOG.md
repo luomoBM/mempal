@@ -8,14 +8,21 @@ the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [0.10.0] — 2026-12-12
 
-**Breaking release: the MCP surface shrinks from 26 tools to 9 domain tools
-(P118-P121).** Old tool names are removed outright: no aliases and no legacy
-profile. Update agent rules, prompts, and client allow-lists that reference them.
-CLI subcommands, storage, and schema (v9) are unchanged; no DB migration.
+**Breaking release: the Online MCP Surface shrinks from 26 tools down to 6
+fast-path tools (P118–P122), separating online session memory from offline CLI
+governance.** All 24 removed historical and intermediate MCP tool names are
+dropped outright with no aliases and no legacy profile—update agent rules,
+prompts, and client allow-lists that reference them. Every offline governance
+capability (`knowledge`, `knowledge-card`, `kg`, `tunnels`, `fact-check`,
+`phase3`, multi-agent `cowork-*` bus, `taxonomy`, `field-taxonomy`), runtime
+crate, and SQLite schema (v9) remains intact on the `mempal` CLI with zero DB
+migration.
 
-Measured on a live `mempal serve --mcp` probe: `tools/list` drops from 83,024 to
-at most 15,000 compact chars, and the pushed `instructions` from 21,915 to at
-most 3,000 chars.
+Measured on a live `mempal serve --mcp` probe: `tools/list` drops from 83,024
+chars (v0.9.1) and 14,033 chars (P121) to at most 6,500 compact chars (>= 92%
+reduction), `initialize.instructions` (`MCP_INSTRUCTIONS`) drops from 21,915 to
+at most 2,000 chars, and default `mempal_admin(action="status")` drops from
+~30,104 chars to ~1 KB (`include_protocol=true` opt-in).
 
 ### Changed
 
@@ -24,7 +31,7 @@ most 3,000 chars.
   tools advertise no `outputSchema`. Input schemas are compressed. Tool results
   were previously sent twice (text + structured).
 - **Compact read payloads by default (P119).** `mempal_search`, `mempal_context`
-  (including `mode=brief`) and `mempal_resume` prune `null`, empty arrays and
+  (including `mode=brief`), and `mempal_resume` prune `null`, empty arrays, and
   empty objects, round `similarity` to 3 decimals, hoist the per-query `route`
   to the top level, and shrink brief summary counts. Pass `verbose=true` to get
   the exact pre-0.10 field set. Behavior change to note:
@@ -33,60 +40,85 @@ most 3,000 chars.
     compact mode `topics` is dropped and empty signals are omitted.
   - The P110 always-on-wire `tunnel_hints` now holds only in verbose mode.
   - `drawer_id` and `source_file` are never removed.
-- **Short instructions contract (P120).** MCP `instructions` is now a short
-  (at most 3,000 chars) `WHEN -> CALL -> VERIFY / WRITE_GATE` contract instead of
-  the full 21,915-char `MEMORY_PROTOCOL`. The full protocol is still returned by
-  `mempal_admin` (action `status`, the default).
-- **26 tools consolidated into 9 (P121).** Actions are selected with an `action`
-  field (plus `mode` on `mempal_context`). Missing fields return `invalid_params`
-  of the form `<tool> action=<action> requires: <field>, ...`; an unknown action
-  lists the valid ones. Write gates are unchanged: `promote` / `card_promote`
-  still require a passing gate, `demote` still requires evidence refs, and the
-  dry-run defaults of distill, publish_anchor, capture and phase3 `execute` are
-  unchanged.
+- **Short instructions contract & slim default `status` (P120, P122).** MCP
+  `initialize.instructions` (`MCP_INSTRUCTIONS`) is now at most 2,000 chars of
+  `WHEN -> CALL -> VERIFY / WRITE_GATE` rules referencing only the 6 online MCP
+  tools. Default `mempal_admin(action="status")` omits `memory_protocol` and
+  `aaak_spec` (~1 KB payload); pass `include_protocol=true` to retrieve both
+  full strings on demand. `MEMORY_PROTOCOL` also drops the pre-ingest
+  `fact_check` mandate (former Rule 11).
+- **Empirical MCP pruning to 6 online tools + offline CLI governance boundary
+  (P121–P122, ADR 0001).** `mempal_knowledge`, `mempal_graph`, `mempal_phase3`,
+  the 20 `cowork_bus` actions, `taxonomy_list` / `taxonomy_edit` /
+  `field_taxonomy`, and the 6 mind-model governance filters on `mempal_search`
+  are removed from MCP and served exclusively via the `mempal` CLI:
+  - `mempal_search` exposes 6 parameters (`query`, `wing`, `room`, `top_k`,
+    `with_neighbors`, `verbose`).
+  - **Unblinded `mempal_context` (7 parameters: `query`, `mode` [`pack|brief`],
+    `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`).** On
+    MCP, both `pack` and `brief` match drawers and active cards across all
+    `field` values (fixing the `WHERE field = 'general'` blindness while
+    preserving CLI `mempal context --field <f>` explicit filtering), `pack`
+    defaults `include_evidence=true` so cold-start projects return relevant
+    evidence instead of empty `sections: []` (pass `include_evidence=false` for
+    knowledge/cards only), and `distill_suggestions` is disabled on MCP.
+  - `mempal_resume` exposes 4 parameters (`query`, `evidence_limit`,
+    `candidate_limit`, `verbose`); omit `query` to list all projects.
+  - **Evidence-only `mempal_ingest` (8 parameters: `content`, `wing`, `room`,
+    `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`).** All 16
+    mind-model governance and anchor fields are removed from the MCP schema;
+    legacy callers passing stray governance fields (`status`, `memory_kind`,
+    `statement`, `tier`, etc.) silently deserialize and write a standard
+    `evidence` drawer (`memory_kind="evidence"`, `domain="project"`,
+    `field="general"`). Governed knowledge creation runs via CLI
+    `mempal knowledge distill`.
+  - **Pair-focused `mempal_cowork` with third-party client `push` (3 actions:
+    `peek_partner`, `session_peek`, `push`; 7 parameters).** Claude Code and
+    Codex clients keep automatic partner inference and self-push rejection;
+    other MCP clients (Antigravity, Alma, Magpie bridge) can now push to Claude
+    or Codex inboxes when `target_tool` (`"claude"` or `"codex"`) is explicit,
+    recording sanitized `ClientInfo.name` (fallback `"mcp-client"`) as `from`
+    and returning a receipt `message_id`.
+  - **3-action `mempal_admin` (`status` default, `doctor`, `delete`; 3
+    parameters: `action`, `drawer_id`, `include_protocol`).** `doctor` now
+    reports the 6 online MCP tools and pruned 3-action `cowork` / `admin`
+    surfaces.
 - Workspace crates and internal path dependencies bumped to 0.10.0.
 
-### Migration: old tool -> new tool + action
+### Migration: 0.9.x (and intermediate P121) -> 0.10.0 surface
 
-| Old tool | New tool | Action / parameter |
-|----------|----------|--------------------|
-| `mempal_search` | `mempal_search` | unchanged (add `verbose=true` for the old full shape) |
-| `mempal_ingest` | `mempal_ingest` | unchanged |
-| `mempal_phase3` | `mempal_phase3` | unchanged (same 18 actions) |
-| `mempal_context` | `mempal_context` | `mode=pack` (default) |
-| `mempal_brief` | `mempal_context` | `mode=brief` |
-| `mempal_resume` | `mempal_resume` | `query` required to resolve a project |
-| `mempal_projects` | `mempal_resume` | omit `query` |
-| `mempal_knowledge_distill` | `mempal_knowledge` | `action=distill` |
-| `mempal_knowledge_gate` | `mempal_knowledge` | `action=gate` |
-| `mempal_knowledge_policy` | `mempal_knowledge` | `action=policy` |
-| `mempal_knowledge_promote` | `mempal_knowledge` | `action=promote` |
-| `mempal_knowledge_demote` | `mempal_knowledge` | `action=demote` |
-| `mempal_knowledge_publish_anchor` | `mempal_knowledge` | `action=publish_anchor` |
-| `mempal_knowledge_cards` (list) | `mempal_knowledge` | `action=card_list` |
-| `mempal_knowledge_cards` (get) | `mempal_knowledge` | `action=card_get` |
-| `mempal_knowledge_cards` (retrieve) | `mempal_knowledge` | `action=card_retrieve` |
-| `mempal_knowledge_cards` (events) | `mempal_knowledge` | `action=card_events` |
-| `mempal_knowledge_cards` (gate) | `mempal_knowledge` | `action=card_gate` |
-| `mempal_knowledge_cards` (promote) | `mempal_knowledge` | `action=card_promote` |
-| `mempal_knowledge_cards` (demote) | `mempal_knowledge` | `action=card_demote` |
-| `mempal_kg` (add / query / invalidate / timeline / stats) | `mempal_graph` | `action=kg_add` / `kg_query` / `kg_invalidate` / `kg_timeline` / `kg_stats` |
-| `mempal_tunnels` (discover / list / add / delete / follow) | `mempal_graph` | `action=tunnel_discover` / `tunnel_list` / `tunnel_add` / `tunnel_delete` / `tunnel_follow` |
-| `mempal_fact_check` | `mempal_graph` | `action=fact_check` |
-| `mempal_cowork_bus` | `mempal_cowork` | same 20 action names (`register`, `list`, `send`, `broadcast`, `drain`, `events`, `deliveries`, `ack`, `heartbeat`, `channel_set`, `channel_list`, `channel_send`, `tmux_peek`, `doctor`, `session_create`, `session_list`, `session_status`, `session_close`, `handoff`, `capture`) |
-| `mempal_cowork_push` | `mempal_cowork` | `action=push` |
-| `mempal_peek_partner` | `mempal_cowork` | `action=peek_partner` |
-| `mempal_session_peek` | `mempal_cowork` | `action=session_peek` |
-| `mempal_status` | `mempal_admin` | `action=status` (default when `action` is omitted) |
-| `mempal_doctor` | `mempal_admin` | `action=doctor` |
-| `mempal_taxonomy` (list / edit) | `mempal_admin` | `action=taxonomy_list` / `taxonomy_edit` |
-| `mempal_field_taxonomy` | `mempal_admin` | `action=field_taxonomy` |
-| `mempal_delete` | `mempal_admin` | `action=delete` |
+| Old MCP tool | 0.10.0 surface (Online MCP or Offline CLI) | Action / parameter / flags |
+|--------------|--------------------------------------------|----------------------------|
+| `mempal_search` | MCP `mempal_search` | 6 params (`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`); mind-model filters use CLI `mempal search` |
+| `mempal_ingest` | MCP `mempal_ingest` | 8 params (raw `evidence` / `diary_rollup` only; stray governance fields ignored) |
+| `mempal_context` | MCP `mempal_context` | `mode=pack` (default; matches all `field`s, `include_evidence=true` default); explicit `--field` on CLI `mempal context` |
+| `mempal_brief` | MCP `mempal_context` | `mode=brief` (matches all `field`s) or CLI `mempal brief` |
+| `mempal_resume` | MCP `mempal_resume` | `query` resolves a project |
+| `mempal_projects` | MCP `mempal_resume` | omit `query` (or CLI `mempal projects`) |
+| `mempal_peek_partner` | MCP `mempal_cowork` | `action=peek_partner` (optional `cwd`) |
+| `mempal_session_peek` | MCP `mempal_cowork` | `action=session_peek` (`tool` + `cwd`) |
+| `mempal_cowork_push` | MCP `mempal_cowork` | `action=push` (`target_tool` optional for Claude/Codex, required for third-party MCP clients) |
+| `mempal_status` | MCP `mempal_admin` | `action=status` (default; slim ~1 KB summary, add `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`) |
+| `mempal_doctor` | MCP `mempal_admin` | `action=doctor` (or CLI `mempal doctor`) |
+| `mempal_delete` | MCP `mempal_admin` | `action=delete` (`drawer_id`) |
+| `mempal_knowledge_distill` / `mempal_knowledge` (`distill`) | CLI `mempal knowledge distill` | `--tier`, `--statement`, `--supporting-ref`, ... |
+| `mempal_knowledge_gate` / `mempal_knowledge` (`gate`) | CLI `mempal knowledge gate` | `<DRAWER_ID> [--target-status ...] [--format json]` |
+| `mempal_knowledge_policy` / `mempal_knowledge` (`policy`) | CLI `mempal knowledge policy` | `[--format json]` |
+| `mempal_knowledge_promote` / `mempal_knowledge` (`promote`) | CLI `mempal knowledge promote` | `<DRAWER_ID> --status ... --verification-ref ...` |
+| `mempal_knowledge_demote` / `mempal_knowledge` (`demote`) | CLI `mempal knowledge demote` | `<DRAWER_ID> --status ... --evidence-ref ...` |
+| `mempal_knowledge_publish_anchor` / `mempal_knowledge` (`publish_anchor`) | CLI `mempal knowledge publish-anchor` | `<DRAWER_ID> --to <repo\|global> --reason ...` |
+| `mempal_knowledge_cards` / `mempal_knowledge` (`card_*`) | CLI `mempal knowledge-card` | `list` / `get` / `retrieve` / `events` / `gate` / `promote` / `demote` |
+| `mempal_kg` / `mempal_graph` (`kg_*`) | CLI `mempal kg` | `add` / `query` / `invalidate` / `timeline` / `stats` |
+| `mempal_tunnels` / `mempal_graph` (`tunnel_*`) | CLI `mempal tunnels` | discover (default) / `list` / `add` / `delete` / `follow` |
+| `mempal_fact_check` / `mempal_graph` (`fact_check`) | CLI `mempal fact-check` | `[PATH\|-] [--wing W] [--room R]` |
+| `mempal_phase3` | CLI `mempal phase3` | `adoption` / `gate` / `readiness` / `default-proposal` / `default-control` / `rollback-control` / `evaluator` / `research-*` |
+| `mempal_cowork_bus` / `mempal_cowork` (20 bus actions) | CLI `mempal cowork-*` | `cowork-register`, `cowork-agents`, `cowork-send`, `cowork-broadcast`, `cowork-agent-drain`, `cowork-events`, `cowork-deliveries`, `cowork-ack`, `cowork-heartbeat`, `cowork-channel-*`, `cowork-tmux-peek`, `cowork-doctor`, `cowork-session-*`, `cowork-handoff`, `cowork-capture` |
+| `mempal_taxonomy` / `mempal_admin` (`taxonomy_*`) | CLI `mempal taxonomy` | `list` / `edit <WING> <ROOM> --keywords ...` |
+| `mempal_field_taxonomy` / `mempal_admin` (`field_taxonomy`) | CLI `mempal field-taxonomy` | `[--format json]` |
 
-Result: `mempal_search`, `mempal_context`, `mempal_resume`, `mempal_ingest`,
-`mempal_knowledge`, `mempal_graph`, `mempal_cowork`, `mempal_phase3`,
-`mempal_admin`. Restart MCP clients after upgrading so they respawn the server
-and re-read `tools/list`.
+Online MCP result (6 tools): `mempal_search`, `mempal_context`, `mempal_resume`,
+`mempal_ingest`, `mempal_cowork`, `mempal_admin`. Restart MCP clients after
+upgrading so they respawn the server and re-read `tools/list`.
 
 ## [0.8.0] — 2026-07-08
 

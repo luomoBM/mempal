@@ -1,7 +1,10 @@
 # Multi-Agent Cowork Runbook
 
 This runbook describes the operational workflow for using mempal with more
-than two live agent instances in the same project.
+than two live agent instances in the same project. Multi-agent `agent_id` bus
+orchestration runs exclusively on the `mempal` CLI (Offline Governance
+Surface); active coding turns over MCP use the lightweight 3-action
+`mempal_cowork` tool (`peek_partner`, `session_peek`, `push`).
 
 ## 1. Register Concrete Agents
 

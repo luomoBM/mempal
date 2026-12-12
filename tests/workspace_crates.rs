@@ -344,6 +344,7 @@ fn test_p114_publishable_crates_and_root_package_are_preserved() {
 const REMOVED_TOOL_NAMES: &[&str] = &[
     "mempal_brief",
     "mempal_projects",
+    "mempal_knowledge",
     "mempal_knowledge_distill",
     "mempal_knowledge_gate",
     "mempal_knowledge_policy",
@@ -351,9 +352,11 @@ const REMOVED_TOOL_NAMES: &[&str] = &[
     "mempal_knowledge_demote",
     "mempal_knowledge_publish_anchor",
     "mempal_knowledge_cards",
+    "mempal_graph",
     "mempal_kg",
     "mempal_tunnels",
     "mempal_fact_check",
+    "mempal_phase3",
     "mempal_cowork_bus",
     "mempal_cowork_push",
     "mempal_peek_partner",
@@ -407,6 +410,7 @@ fn test_live_docs_use_only_new_tool_names() {
         root.join("README_zh.md"),
         root.join("AGENTS.md"),
         root.join("CLAUDE.md"),
+        root.join("GLOSSARY.md"),
         root.join("docs/COWORK-RUNBOOK.md"),
         root.join("docs/MAINTENANCE-RUNBOOK.md"),
         root.join("docs/usage.md"),
@@ -423,9 +427,12 @@ fn test_live_docs_use_only_new_tool_names() {
             Some("AGENTS.md" | "CLAUDE.md")
         );
         for (number, line) in content.lines().enumerate() {
-            // The completed-spec table and plan list in AGENTS.md / CLAUDE.md are
-            // historical records of P0-P117 and keep the tool names of their time.
-            if is_agent_doc && (line.starts_with("| `specs/") || line.starts_with("- `docs/plans/"))
+            // The completed/draft spec inventory and plan list in AGENTS.md / CLAUDE.md
+            // are historical records of P0-P122 and keep the tool names of their time.
+            if is_agent_doc
+                && (line.starts_with("| `specs/")
+                    || line.starts_with("- `specs/")
+                    || line.starts_with("- `docs/plans/"))
             {
                 continue;
             }

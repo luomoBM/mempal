@@ -226,29 +226,15 @@ or `tier=qi`. `dao_tian` and `shu` are intentionally excluded from candidate
 distill because the current P12 status policy does not allow candidate states
 for those tiers. Use `promote` only after review.
 
-P17 adds manual lifecycle commands for Stage-1 knowledge drawers. P19 hardens
-those commands so lifecycle refs must be existing evidence drawers, not arbitrary
-ids or other knowledge drawers:
+P17 adds manual lifecycle commands for Stage-1 knowledge drawers, and P19
+hardens those commands so lifecycle refs must be existing evidence drawers, not
+arbitrary ids or other knowledge drawers. Knowledge distillation, promotion
+gates, lifecycle mutations, anchor publication, and Phase-2 cards belong to the
+offline CLI governance surface (`mempal knowledge` and `mempal knowledge-card`),
+keeping online MCP `mempal_ingest` focused strictly on raw evidence and diary
+rollups.
 
-P18 adds deterministic CLI distill. MCP agents invoke the same operation via
-`mempal_knowledge` (`action="distill"`): create candidate `dao_ren` / `qi` knowledge from
-existing evidence refs without LLM summarization or auto-promotion. Lifecycle mutations run via
-`mempal_knowledge` (`action="promote"` and `action="demote"`): MCP promotion is gate-enforced, and demotion requires
-counterexample evidence.
-
-Equivalent MCP distill request (`mempal_knowledge`):
-
-```json
-{
-  "action": "distill",
-  "statement": "Prefer evidence first",
-  "content": "Use cited evidence before asserting project facts.",
-  "tier": "dao_ren",
-  "supporting_refs": ["drawer_evidence"]
-}
-```
-
-P20 adds a read-only promotion gate report. P27 exposes the current Stage-1
+P20 adds a read-only promotion gate report, and P27 exposes the current Stage-1
 policy table directly:
 
 ```bash
@@ -257,9 +243,7 @@ mempal knowledge policy --format json
 
 Use `gate` before `promote` to check the minimum deterministic policy against a
 specific drawer without changing status, refs, vectors, schema, or the audit
-log. MCP agents invoke the drawer-specific gate via
-`mempal_knowledge` (`action="gate"`), and the policy table via
-`mempal_knowledge` (`action="policy"`).
+log:
 
 ```bash
 mempal knowledge gate drawer_knowledge --format json
@@ -277,8 +261,7 @@ mempal knowledge publish-anchor drawer_knowledge \
 
 Supported publication chain is `worktree -> repo -> global`. Publishing to
 `global` requires `domain=global` and an explicit `--target-anchor-id
-global://...`. MCP agents invoke the same metadata-only operation via
-`mempal_knowledge` (`action="publish_anchor"`).
+global://...`.
 
 For `dao_tian -> canonical`, provide a reviewer for the advisory gate:
 
@@ -287,17 +270,6 @@ mempal knowledge gate drawer_dao_tian \
   --target-status canonical \
   --reviewer human \
   --format json
-```
-
-Equivalent MCP request (`mempal_knowledge`):
-
-```json
-{
-  "action": "gate",
-  "drawer_id": "drawer_dao_tian",
-  "target_status": "canonical",
-  "reviewer": "human"
-}
 ```
 
 ```bash
@@ -316,12 +288,14 @@ mempal knowledge demote drawer_knowledge \
   --reason-type contradicted
 ```
 
-Lifecycle commands only update existing `memory_kind=knowledge` drawers. They validate that `--verification-ref` / `--evidence-ref` values start with `drawer_`, exist, and point to `memory_kind=evidence`. They do not change content, re-embed vectors, bump schema, or add Phase-2 `knowledge_cards`. Successful distill and lifecycle changes append JSONL audit entries.
+Lifecycle commands only update existing `memory_kind=knowledge` drawers. They validate that `--verification-ref` / `--evidence-ref` values start with `drawer_`, exist, and point to `memory_kind=evidence`. They do not change content, re-embed vectors, or bump schema. Successful distill and lifecycle changes append JSONL audit entries.
 
-Phase-2 knowledge card tables exist in schema v8, but user-facing card runtime
-APIs are not implemented yet. `drawers` remain the active evidence/citation
-root, while `knowledge_cards`, `knowledge_evidence_links`, and
-`knowledge_events` are reserved for the Phase-2 runtime.
+Phase-2 knowledge card tables (`knowledge_cards`, `knowledge_evidence_links`,
+and `knowledge_events`) live alongside `drawers` in `palace.db` (schema v9) and
+are managed on the CLI via `mempal knowledge-card` (`create`, `get`, `list`,
+`retrieve`, `link`, `events`, `gate`, `promote`, `demote`), with active cards
+optionally included in context assembly via `--include-cards` /
+`include_cards=true`.
 
 ### 4. Search
 
@@ -604,19 +578,18 @@ mempal serve --mcp
 
 If `mempal` was built without the `rest` feature, plain `mempal serve` behaves the same way.
 
-The MCP server exposes nine domain tools (each returning a single compact JSON text payload; pass `verbose=true` on `mempal_search` / `mempal_context` / `mempal_resume` for the full pre-0.10 field set):
+The MCP server exposes six online fast-path tools (`tools/list` ≤ 6,500 compact chars; each result is a single compact JSON text payload, and passing `verbose=true` on `mempal_search` / `mempal_context` / `mempal_resume` returns the full pre-0.10 field set):
 
-- `mempal_search` — hybrid search (BM25 + vector + RRF) with citations; compact by default, `verbose=true` adds `tunnel_hints` and full AAAK-derived structured signals (`entities` / `topics` / `flags` / `emotions` / `importance_stars`)
-- `mempal_context` — `mode="pack"` (default): mind-model runtime context pack (`dao_tian -> dao_ren -> shu -> qi`, evidence opt-in, `dao_tian_limit` default 1) that guides workflow / skill / tool choice without executing skills; `mode="brief"`: deterministic citation-first cognitive brief
-- `mempal_resume` — resolve a project by fuzzy `query` and return path, recent decisions, in-flight candidates, and next steps; omit `query` to list all projects
-- `mempal_ingest` — store evidence memories with optional importance (0-5) and `dry_run`
-- `mempal_knowledge` — Stage-1 knowledge lifecycle (`distill`, `gate`, `policy`, `promote`, `demote`, `publish_anchor`) and Phase-2 knowledge cards (`card_list`, `card_get`, `card_retrieve`, `card_events`, `card_gate`, `card_promote`, `card_demote`); deterministic and gate-enforced
-- `mempal_graph` — knowledge graph (`kg_add`, `kg_query`, `kg_invalidate`, `kg_timeline`, `kg_stats`), cross-wing tunnels (`tunnel_discover`, `tunnel_list`, `tunnel_add`, `tunnel_delete`, `tunnel_follow`), and offline contradiction detection (`fact_check`)
-- `mempal_cowork` — partner handoff (`push`, ≤ 8 KB, delivered at next UserPromptSubmit), live session reads (`peek_partner`, `session_peek` by explicit `tool + cwd`), and the multi-agent concrete-`agent_id` cowork bus (`register`, `list`, `send`, `broadcast`, `drain`, `events`, `deliveries`, `ack`, `heartbeat`, `channel_set`, `channel_list`, `channel_send`, `tmux_peek`, `doctor`, `session_create`, `session_list`, `session_status`, `session_close`, `handoff`, `capture`)
-- `mempal_phase3` — runtime adoption evidence, readiness/default gates, evaluator advisories, and research ingest planning
-- `mempal_admin` — `status` (default when `action` is omitted; palace state + full `MEMORY_PROTOCOL` + AAAK spec), `doctor`, routing keywords (`taxonomy_list`, `taxonomy_edit`), recommended typed-memory `field` values (`field_taxonomy`), and soft-delete with audit (`delete`)
+- `mempal_search` (6 params: `query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`) — hybrid search (BM25 + vector + RRF) with citations; compact by default, `verbose=true` adds `tunnel_hints` and full AAAK-derived structured signals (`entities` / `topics` / `flags` / `emotions` / `importance_stars`)
+- `mempal_context` (7 params: `query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`) — matches across all `field` values on MCP and omits `distill_suggestions`; `mode="pack"` (default, `include_evidence=true` by default): mind-model runtime context pack (`dao_tian -> dao_ren -> shu -> qi -> evidence`) that guides workflow / skill / tool choice without executing skills; `mode="brief"`: deterministic citation-first cognitive brief
+- `mempal_resume` (4 params: `query`, `evidence_limit`, `candidate_limit`, `verbose`) — resolve a project by fuzzy `query` and return path, recent decisions, in-flight candidates, and next steps; omit `query` to list all projects
+- `mempal_ingest` (8 params: `content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`) — store raw evidence or daily diary rollup drawers with optional importance (0-5) and `dry_run` (stray legacy governance fields are silently ignored and stored as evidence)
+- `mempal_cowork` (3 actions: `peek_partner`, `session_peek`, `push`; 7 params: `action`, `tool`, `target_tool`, `cwd`, `content`, `limit`, `since`) — live partner session peek (`peek_partner`), explicit local session peek by `tool + cwd` (`session_peek`), and receipt-tracked pair handoff (`push`, ≤ 8 KB, delivered at next UserPromptSubmit; Claude/Codex auto-infer partner while third-party MCP clients pass explicit `target_tool`)
+- `mempal_admin` (3 actions: `status`, `doctor`, `delete`; 3 params: `action`, `drawer_id`, `include_protocol`) — `status` (default when `action` is omitted; compact ~1 KB palace summary by default, pass `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`), `doctor` (install/schema + 6-tool MCP runtime diagnostics), and soft-delete with audit (`delete`)
 
-The server sends a short `WHEN -> CALL -> VERIFY / WRITE_GATE` contract (≤ 3,000 chars) in MCP `initialize.instructions` so any MCP client learns the core invariants on connect; calling `mempal_admin` (`action="status"`, the default) returns the full `MEMORY_PROTOCOL`. The protocol treats `wake-up` as an L0/L1 refresh surface, `mempal_context` as typed guidance for choosing an approach, workflow, skill, or tool, `mempal_admin` (`action="field_taxonomy"`) as guidance for choosing typed-memory `field` values, and `trigger_hints` as bias metadata only. These hints never override system, user, repo, or client-native skill rules.
+Offline governance workflows run exclusively through the `mempal` CLI: governed knowledge distillation/gates/promotion and Phase-2 cards (`mempal knowledge`, `mempal knowledge-card`), knowledge graph, explicit tunnels, and offline fact-checking (`mempal kg`, `mempal tunnels`, `mempal fact-check`), Phase-3 adoption evidence (`mempal phase3`), the concrete-`agent_id` multi-agent cowork bus (`mempal cowork-*`), and routing/field taxonomy (`mempal taxonomy`, `mempal field-taxonomy`).
+
+The server sends a short `WHEN -> CALL -> VERIFY / WRITE_GATE` contract (`MCP_INSTRUCTIONS`, ≤ 2,000 chars) in MCP `initialize.instructions` so any MCP client learns the core invariants on connect; calling `mempal_admin` with `action="status"` and `include_protocol=true` returns the full `MEMORY_PROTOCOL` and `aaak_spec`. The protocol treats `wake-up` as an L0/L1 refresh surface, `mempal_context` as typed guidance for choosing an approach, workflow, skill, or tool, CLI `mempal field-taxonomy` as guidance for choosing typed-memory `field` values, and `trigger_hints` as bias metadata only. These hints never override system, user, repo, or client-native skill rules.
 
 Example request shapes (`mempal_search` and `mempal_ingest`):
 
@@ -658,18 +631,16 @@ Soft-delete a drawer (`mempal_admin`):
 }
 ```
 
-Edit routing keywords (`mempal_admin`):
+Fetch the full self-describing memory protocol and AAAK specification on demand (`mempal_admin`):
 
 ```json
 {
-  "action": "taxonomy_edit",
-  "wing": "myapp",
-  "room": "auth",
-  "keywords": ["auth", "login", "clerk"]
+  "action": "status",
+  "include_protocol": true
 }
 ```
 
-`mempal_admin` (with `action="status"` or no `action`) returns the full self-describing memory protocol and a dynamically generated AAAK spec so AI clients can inspect every rule on demand.
+Default `mempal_admin` (`action="status"` or no `action`) omits `memory_protocol` and `aaak_spec` so routine status checks stay ~1 KB; pass `include_protocol: true` whenever an AI client needs to inspect the full rule text. Edit routing keywords on the CLI via `mempal taxonomy edit <WING> <ROOM> --keywords ...`.
 
 ## Agent Cowork (peek + push)
 
@@ -709,7 +680,7 @@ Lists both inbox targets (`claude` and `codex`) for the given cwd along with mes
 - **Codex `codex_hooks` feature flag**: Codex's hooks runtime is gated behind the `codex_hooks` feature flag ("under development" in current shipped `codex-cli`). If the flag is off, Codex silently ignores `~/.codex/hooks.json`. `install-hooks` detects this and prints an activation prompt (`codex features enable codex_hooks`).
 - **TUI restart required on Codex side**: Codex caches `config.toml` + `hooks.json` at TUI startup only. After changing the feature flag or running `install-hooks`, fully quit and relaunch Codex before new hooks take effect.
 - **MCP server re-spawn required in Claude Code**: Claude Code spawns the mempal MCP server at client startup. After upgrading the mempal binary, restart Claude Code so the MCP server respawns with the updated tool surface (notably `mempal_cowork` `action="push"`).
-- **Claude ↔ Codex scope**: `mempal_cowork` `action="push"` requires the MCP client to identify itself as `claude-code` or `codex` (or their recognized aliases). Generic MCP clients cannot push because caller identity is required to fill the message `from` field and enforce self-push rejection. This is by design for the Claude ↔ Codex pair.
+- **Partner inference vs. third-party MCP clients**: `mempal_cowork` `action="push"` auto-infers the recipient and rejects same-tool self-push when the MCP client identifies itself as `claude-code` or `codex` (or their recognized aliases). Other MCP clients (such as Antigravity or Alma) can push to either inbox by passing an explicit `target_tool` (`"claude"` or `"codex"`), recording their sanitized client name as `from`.
 - **At-next-submit, not real-time**: a push is visible on the partner's *next* user prompt turn — never mid-turn. Codex's TUI will not re-render to inject a message on an external trigger.
 
 ## REST Server
@@ -844,7 +815,7 @@ The difference: a future agent reading the good version knows what was omitted, 
 
 - **Codex**: Configure in `~/.codex/instructions.md` — add "After every commit, call mempal_ingest with decision context"
 - **Cursor**: Add to `.cursorrules` — same instruction
-- **Any MCP client**: Both the short `initialize.instructions` contract and the full `MEMORY_PROTOCOL` returned by `mempal_admin` (`action="status"`) include Rule 4; the hook is a reinforcement for clients that sometimes skip it
+- **Any MCP client**: Both the short `initialize.instructions` contract and the full `MEMORY_PROTOCOL` returned by `mempal_admin` (`action="status", include_protocol=true`) include Rule 4; the hook is a reinforcement for clients that sometimes skip it
 
 ## Auto-Dream Integration
 

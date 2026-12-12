@@ -6,7 +6,14 @@ use serde::Serialize;
 
 use crate::core::db::CURRENT_SCHEMA_VERSION;
 
-pub const REQUIRED_MCP_TOOLS: &[&str] = &["mempal_context", "mempal_phase3", "mempal_cowork"];
+pub const REQUIRED_MCP_TOOLS: &[&str] = &[
+    "mempal_search",
+    "mempal_context",
+    "mempal_resume",
+    "mempal_ingest",
+    "mempal_cowork",
+    "mempal_admin",
+];
 
 pub const CONTEXT_MODES: &[&str] = &["pack", "brief"];
 
@@ -40,14 +47,7 @@ pub const GRAPH_ACTIONS: &[&str] = &[
     "fact_check",
 ];
 
-pub const ADMIN_ACTIONS: &[&str] = &[
-    "status",
-    "doctor",
-    "taxonomy_list",
-    "taxonomy_edit",
-    "field_taxonomy",
-    "delete",
-];
+pub const ADMIN_ACTIONS: &[&str] = &["status", "doctor", "delete"];
 
 pub const PHASE3_ACTIONS: &[&str] = &[
     "guidance",
@@ -96,7 +96,7 @@ pub const COWORK_BUS_ACTIONS: &[&str] = &[
     "session_peek",
 ];
 
-pub const COWORK_ACTIONS: &[&str] = COWORK_BUS_ACTIONS;
+pub const COWORK_ACTIONS: &[&str] = &["peek_partner", "session_peek", "push"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {

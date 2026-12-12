@@ -45,28 +45,27 @@ pub struct SearchRequest {
     #[schemars(with = "Option<i64>")]
     pub top_k: Option<usize>,
 
-    /// Optional memory kind filter (`evidence` or `knowledge`).
-    pub memory_kind: Option<String>,
-
-    /// Optional domain filter (`project`, `agent`, `skill`, `global`).
-    pub domain: Option<String>,
-
-    /// Optional bootstrap field filter.
-    pub field: Option<String>,
-
-    /// Optional knowledge tier filter.
-    pub tier: Option<String>,
-
-    /// Optional knowledge status filter.
-    pub status: Option<String>,
-
-    /// Optional anchor kind filter (`global`, `repo`, `worktree`).
-    pub anchor_kind: Option<String>,
-
     /// Include prev/next chunks from the same source when top_k <= 10.
     pub with_neighbors: Option<bool>,
 
     /// Return the full unpruned response (default false).
+    pub verbose: Option<bool>,
+}
+
+/// Internal full-filter search request retained for non-MCP domain unit tests.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FullSearchRequest {
+    pub query: String,
+    pub wing: Option<String>,
+    pub room: Option<String>,
+    pub top_k: Option<usize>,
+    pub memory_kind: Option<String>,
+    pub domain: Option<String>,
+    pub field: Option<String>,
+    pub tier: Option<String>,
+    pub status: Option<String>,
+    pub anchor_kind: Option<String>,
+    pub with_neighbors: Option<bool>,
     pub verbose: Option<bool>,
 }
 
@@ -77,23 +76,36 @@ pub struct SearchResponse {
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ContextRequest {
+    /// Task or question to assemble context for.
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "context_mode_schema")]
     pub mode: Option<String>,
+    /// Working directory used to resolve worktree/repo anchors.
+    pub cwd: Option<String>,
+    /// Include matching evidence drawers in mode=pack (default true).
+    pub include_evidence: Option<bool>,
+    /// Include active Phase-2 knowledge cards (defaults to config).
+    pub include_cards: Option<bool>,
+    /// Maximum total items across sections (default 12).
+    #[schemars(with = "Option<i64>")]
+    pub max_items: Option<usize>,
+    /// Return the full unpruned response (default false).
+    pub verbose: Option<bool>,
+}
+
+/// Internal full-parameter context request retained for non-MCP domain unit tests.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FullContextRequest {
+    pub query: String,
     pub field: Option<String>,
     pub domain: Option<String>,
     pub cwd: Option<String>,
     pub include_evidence: Option<bool>,
     pub include_cards: Option<bool>,
-    #[schemars(with = "Option<i64>")]
     pub max_items: Option<usize>,
-    /// Max `dao_tian` items (default 1; 0 omits `dao_tian`).
-    #[schemars(with = "Option<i64>")]
     pub dao_tian_limit: Option<usize>,
-    /// Include read-only `distill_suggestions` signal (default true).
     pub include_distill_suggestions: Option<bool>,
-    /// Return the full unpruned response (default false).
     pub verbose: Option<bool>,
 }
 
@@ -165,11 +177,7 @@ pub struct DoctorInstallDto {
 pub struct DoctorMcpDto {
     pub required_tools: Vec<DoctorToolDto>,
     pub context_modes: Vec<String>,
-    pub knowledge_actions: Vec<String>,
-    pub graph_actions: Vec<String>,
     pub cowork_actions: Vec<String>,
-    pub cowork_bus_actions: Vec<String>,
-    pub phase3_actions: Vec<String>,
     pub admin_actions: Vec<String>,
 }
 
@@ -552,14 +560,14 @@ fn graph_action_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 fn cowork_action_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     string_enum_schema(
         crate::doctor::COWORK_ACTIONS,
-        "Partner push/peek or cowork bus action.",
+        "Cowork action: peek_partner, session_peek, or push.",
     )
 }
 
 fn admin_action_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     string_enum_schema(
         crate::doctor::ADMIN_ACTIONS,
-        "Admin action (defaults to status when omitted).",
+        "Admin action: status (default), doctor, or delete.",
     )
 }
 
@@ -1481,44 +1489,48 @@ pub struct RouteDecisionDto {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct IngestRequest {
+    /// Verbatim decision, rationale, or debugging finding to persist.
+    pub content: String,
+    /// Project wing name (or "agent-diary" for daily agent journals).
+    pub wing: String,
+    /// Optional topic room within wing; omit to leave unscoped.
+    pub room: Option<String>,
+    /// Provenance path or URI for citation.
+    pub source: Option<String>,
+    /// Importance 0-5 (default 0; use 3-5 for key decisions).
+    pub importance: Option<i32>,
+    /// Roll up into one UTC-day drawer (requires wing="agent-diary" and room).
+    pub diary_rollup: Option<bool>,
+    /// Preview drawer_id without writing (default false).
+    pub dry_run: Option<bool>,
+    /// Working directory used to derive worktree/repo anchor metadata.
+    pub cwd: Option<String>,
+}
+
+/// Internal full-metadata ingest request retained for typed fixture tests.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FullIngestRequest {
     pub content: String,
     pub wing: String,
     pub room: Option<String>,
     pub source: Option<String>,
-
-    /// Preview drawer_id without writing (default false).
     pub dry_run: Option<bool>,
-
-    /// Roll up into one UTC-day drawer (requires wing="agent-diary" and room).
     pub diary_rollup: Option<bool>,
-
-    /// Importance 0-5 (default 0; use 3-5 for key decisions).
     pub importance: Option<i32>,
-
-    /// Defaults to "evidence"; "knowledge" requires statement/tier/status/supporting_refs.
     pub memory_kind: Option<String>,
     pub domain: Option<String>,
     pub field: Option<String>,
     pub provenance: Option<String>,
-    /// Knowledge-only; rejected on evidence. Use mempal_knowledge action=distill.
     pub statement: Option<String>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub tier: Option<String>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub status: Option<String>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub supporting_refs: Option<Vec<String>>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub counterexample_refs: Option<Vec<String>>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub teaching_refs: Option<Vec<String>>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub verification_refs: Option<Vec<String>>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub scope_constraints: Option<String>,
-    /// Knowledge-only (requires memory_kind="knowledge").
     pub trigger_hints: Option<TriggerHintsDto>,
     pub anchor_kind: Option<String>,
     pub anchor_id: Option<String>,
@@ -1578,8 +1590,10 @@ pub struct StatusResponse {
     pub db_size_bytes: i64,
     pub diary_rollup_days: i32,
     pub scopes: Vec<ScopeCount>,
-    pub aaak_spec: String,
-    pub memory_protocol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aaak_spec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -2380,91 +2394,44 @@ pub struct GraphToolRequest {
     pub now: Option<String>,
 }
 
-/// P121: aggregated `mempal_cowork` request.
+/// P122: online pair-cowork `mempal_cowork` request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CoworkToolRequest {
     #[schemars(schema_with = "cowork_action_schema")]
     pub action: String,
-    /// Project directory (normalized to git root; pass another project for cross-project/same-tool peek).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
     /// Agent tool ("auto", "claude", or "codex"; concrete tool required for same-tool session_peek).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Target agent ("claude" or "codex") for push; omit to infer partner on Claude/Codex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_tool: Option<String>,
+    /// Project directory (normalized to git root; pass another project for cross-project/same-tool peek).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Plain-text handoff note for action=push (max 8 KB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux_target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agents: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
+    /// Max messages returned by peek actions (default 30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<i64>")]
     pub limit: Option<usize>,
+    /// RFC3339 timestamp cutoff for peek actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub now: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seen_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<i64>")]
-    pub lines: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_tmux: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wing: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execute: Option<bool>,
+    pub since: Option<String>,
 }
 
-/// P121: aggregated `mempal_admin` request (`status` when `action` is omitted).
+/// P122: slim `mempal_admin` request (`status` when `action` is omitted).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AdminToolRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "admin_action_schema")]
     pub action: Option<String>,
+    /// Drawer ID to soft-delete when action=delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawer_id: Option<String>,
+    /// Include full MEMORY_PROTOCOL and AAAK spec on status (default false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wing: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keywords: Option<Vec<String>>,
+    pub include_protocol: Option<bool>,
 }
 
 impl SearchResultDto {

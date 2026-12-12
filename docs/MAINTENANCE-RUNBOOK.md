@@ -1,7 +1,9 @@
 # Maintenance Runbook
 
 This runbook describes the governed maintenance loop for mempal's mind-model
-and self-evolution substrate. It is a checklist, not an autonomous daemon.
+and self-evolution substrate. It is a checklist on the `mempal` CLI (Offline
+Governance Surface), not an autonomous daemon and not part of the 6-tool Online
+MCP Surface (`mempal_ingest` over MCP captures raw evidence only).
 
 ## 1. Gather External Evidence
 

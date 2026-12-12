@@ -114,23 +114,22 @@ Use `--ignore-file <PATH>` to add one or more extra ignore files for a run. Use
 file ingest remains explicit: `mempal ingest path/to/file --wing <W>` still ingests
 that file even if the project ignore rules would skip it during directory traversal.
 
-## MCP Server (9 tools)
+## MCP Server (6 tools)
 
-`mempal serve --mcp` exposes nine domain tools via Model Context Protocol. Tools with several functions take an `action` field; each result is a single compact JSON text payload (pass `verbose=true` to `mempal_search` / `mempal_context` / `mempal_resume` for the full field set).
+`mempal serve --mcp` exposes six online fast-path tools via Model Context Protocol (`tools/list` ≤ 6,500 compact chars). Multi-action tools take an `action` field (`mode` on `mempal_context`); each result is a single compact JSON text payload (pass `verbose=true` to `mempal_search` / `mempal_context` / `mempal_resume` for the full field set).
 
 | Tool | Purpose |
 |------|---------|
-| `mempal_search` | Hybrid search (BM25 + vector + RRF) with citations; compact by default, `verbose=true` adds tunnel hints and AAAK-derived structured signals |
-| `mempal_context` | Mind-model context pack (`mode=pack`, default) or deterministic citation-first brief (`mode=brief`) |
-| `mempal_resume` | Resolve a project by fuzzy name and return path + recent decisions + next steps; omit `query` to list all projects |
-| `mempal_ingest` | Store memories with optional importance (0-5) and dry_run; reports `lock_wait_ms` when concurrent ingest was observed |
-| `mempal_knowledge` | Knowledge pipeline: `distill` / `gate` / `policy` / `promote` / `demote` / `publish_anchor` plus Phase-2 cards (`card_list` / `card_get` / `card_retrieve` / `card_events` / `card_gate` / `card_promote` / `card_demote`) |
-| `mempal_graph` | Knowledge graph (`kg_add` / `kg_query` / `kg_invalidate` / `kg_timeline` / `kg_stats`), tunnels (`tunnel_discover` / `tunnel_list` / `tunnel_add` / `tunnel_delete` / `tunnel_follow`), and `fact_check` |
-| `mempal_cowork` | Agent cowork: partner `push` / `peek_partner` / `session_peek`, plus the concrete-`agent_id` bus (register, send, broadcast, drain, deliveries, ack, channels, sessions, handoff, capture, ...) |
-| `mempal_phase3` | Runtime adoption evidence, gates, and research ingest planning |
-| `mempal_admin` | `status` (default; state + full protocol + AAAK spec), `doctor`, `taxonomy_list` / `taxonomy_edit`, `field_taxonomy`, `delete` (soft-delete with audit trail) |
+| `mempal_search` | 6 params (`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`): hybrid search (BM25 + vector + RRF) with citations; compact by default, `verbose=true` adds tunnel hints and AAAK-derived structured signals |
+| `mempal_context` | 7 params (`query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`): matches across all `field` values; Context Pack (`mode=pack`, default, `include_evidence=true`) or deterministic citation-first Cognitive Brief (`mode=brief`) |
+| `mempal_resume` | 4 params (`query`, `evidence_limit`, `candidate_limit`, `verbose`): resolve a project by fuzzy name and return path + recent decisions + next steps; omit `query` to list all projects |
+| `mempal_ingest` | 8 params (`content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`): store raw Evidence or Diary Rollup drawers (silently ignoring stray legacy governance fields); reports `lock_wait_ms` on contention |
+| `mempal_cowork` | 3 actions (`peek_partner`, `session_peek`, `push`), 7 params: live partner transcript peek, explicit local session peek, and receipt-tracked Pair Handoff (`push` auto-infers Claude↔Codex or accepts explicit `target_tool` from third-party MCP clients) |
+| `mempal_admin` | 3 actions (`status` default, `doctor`, `delete`), 3 params (`action`, `drawer_id`, `include_protocol`): slim ~1 KB status by default (`include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`), runtime doctor, and audited soft-delete |
 
-The server sends a short WHEN → CALL → VERIFY contract (at most 3,000 chars) in the MCP `initialize.instructions` field; the full MEMORY_PROTOCOL (11 behavioral rules) is returned by `mempal_admin` (action `status`, the default). Upgrading from 0.9.x? See the migration table in [CHANGELOG.md](CHANGELOG.md).
+Offline governance workflows run via the `mempal` CLI rather than MCP: governed knowledge distillation/gates/promotion and cards (`mempal knowledge`, `mempal knowledge-card`), knowledge graph, tunnels, and offline fact-checking (`mempal kg`, `mempal tunnels`, `mempal fact-check`), Phase-3 adoption evidence (`mempal phase3`), the multi-agent cowork bus (`mempal cowork-*`), and routing/field taxonomy (`mempal taxonomy`, `mempal field-taxonomy`).
+
+The server sends a short `WHEN -> CALL -> VERIFY / WRITE_GATE` contract (`MCP_INSTRUCTIONS`, at most 2,000 chars) in MCP `initialize.instructions`; the full `MEMORY_PROTOCOL` and `aaak_spec` are returned on demand via `mempal_admin(action="status", include_protocol=true)`. Upgrading from 0.9.x? See the migration table in [CHANGELOG.md](CHANGELOG.md).
 
 ## Memory Protocol
 
@@ -141,13 +140,12 @@ mempal teaches agents these rules through self-description:
 2. **VERIFY BEFORE ASSERTING** — search before stating project facts
 3. **QUERY WHEN UNCERTAIN** — search on "why did we...", "last time we..."
 3a. **TRANSLATE TO ENGLISH** — translate non-English queries before searching
-4. **SAVE AFTER DECISIONS** — persist rationale, not just outcomes
+4. **SAVE AFTER DECISIONS** — persist rationale as raw evidence, not just outcomes
 5. **CITE EVERYTHING** — reference drawer_id and source_file
 5a. **KEEP A DIARY** — record behavioral observations in wing="agent-diary"
 8. **PARTNER AWARENESS** — use `mempal_cowork` action `peek_partner` for live partner-agent session, action `session_peek` for explicit same-tool/cross-project local sessions, and mempal search only for crystallized drawers
-9. **DECISION CAPTURE** — `mempal_ingest` is for firm decisions only; include partner input when peek informed the call
+9. **DECISION CAPTURE** — `mempal_ingest` is for firm evidence decisions only; include partner input when peek informed the call
 10. **COWORK PUSH** — use `mempal_cowork` action `push` as the SEND primitive in the SEND/READ/PERSIST triad; at-next-submit delivery, not real-time
-11. **VERIFY BEFORE INGEST** — call `mempal_graph` action `fact_check` before persisting a decision that asserts entity relationships; it catches similar-name typos, relation mismatches against the KG, and stale facts with expired `valid_to`
 
 ## Agent Cowork (P6 peek + P8 push)
 
@@ -179,8 +177,8 @@ mempal cowork-status --cwd "$PWD"
 - **Codex feature flag dependency**: Codex's hooks runtime is gated behind the `codex_hooks` feature flag (currently "under development" in shipped `codex-cli`). If the flag is off, Codex silently ignores `~/.codex/hooks.json`. `install-hooks` detects this and prints a warning with the activation command: `codex features enable codex_hooks`.
 - **Two Claude-side artifacts**: Claude Code does not auto-discover hook scripts by filename. Both `.claude/hooks/user-prompt-submit.sh` and the matching entry in `.claude/settings.json` are required. `install-hooks` writes both; do not remove either by hand.
 - **TUI restart needed after config changes on the Codex side**: Codex reads `config.toml` + `hooks.json` at process startup only. After enabling the feature flag or running `install-hooks`, fully quit and relaunch the Codex TUI before expecting hooks to fire.
-- **MCP server re-spawn**: Claude Code spawns the mempal MCP server at client startup. After upgrading the mempal binary (`cargo install ...`), restart Claude Code so the MCP server respawns and exposes newly added tools and actions like `mempal_cowork` `push` or `mempal_graph` `fact_check`.
-- **Bidirectional scope**: `mempal_cowork` action `push` currently requires an MCP client identifying itself as `claude-code` or `codex` (or their aliases). Generic MCP clients cannot push because caller identity is required to fill the `from` field and enforce self-push rejection. This is by design for the Claude ↔ Codex pair.
+- **MCP server re-spawn**: Claude Code spawns the mempal MCP server at client startup. After upgrading the mempal binary (`cargo install ...`), restart Claude Code so the MCP server respawns with the updated 6-tool surface and actions like `mempal_cowork` `push`.
+- **Target inference vs. third-party clients**: `mempal_cowork` action `push` auto-infers the partner inbox and rejects same-tool self-push when the MCP client identifies as `claude-code` or `codex` (or their aliases). Other MCP clients (such as Antigravity or Alma) can push to either inbox by passing an explicit `target_tool` (`"claude"` or `"codex"`), recording their sanitized client name as `from`.
 
 ## Concurrent Ingest Safety (P9-B)
 
@@ -194,7 +192,7 @@ Two agents writing to the same source simultaneously used to be a TOCTOU race: b
 
 ## Offline Fact Checking (P9-A)
 
-`mempal_graph` action `fact_check` — and its CLI counterpart `mempal fact-check` — compare a text blob against the existing KG `triples` + the entity registry derived from recent drawers. It flags three issue classes, all deterministic and zero-LLM:
+The CLI command `mempal fact-check` compares a text blob against the existing KG `triples` + the entity registry derived from recent drawers. It flags three issue classes, all deterministic and zero-LLM:
 
 | Issue | Trigger |
 |-------|---------|
@@ -204,7 +202,7 @@ Two agents writing to the same source simultaneously used to be a TOCTOU race: b
 
 Extracted triples today cover three narrow patterns: "X is Y's ROLE", "X works at / for Y", and "X is [the|a|an] ROLE of Y". Unknown sentence shapes are silently ignored, so the tool errs toward under-reporting rather than false positives.
 
-Protocol Rule 11 guides agents to run this before ingesting a decision that asserts entity relationships. See `specs/p9-fact-checker.spec.md` for the full contract.
+Fact checking runs on the offline CLI governance surface when curating KG triples and project decisions. See `specs/p9-fact-checker.spec.md` for the full contract.
 
 ## Search Architecture
 

@@ -34,8 +34,8 @@ use crate::cowork::{
     PeekRequest as CoworkPeekRequest, Tool, peek_partner,
 };
 use crate::doctor::{
-    ADMIN_ACTIONS, CONTEXT_MODES, COWORK_ACTIONS, COWORK_BUS_ACTIONS, GRAPH_ACTIONS,
-    KNOWLEDGE_ACTIONS, PHASE3_ACTIONS, REQUIRED_MCP_TOOLS, build_doctor_report,
+    ADMIN_ACTIONS, CONTEXT_MODES, COWORK_ACTIONS, GRAPH_ACTIONS, KNOWLEDGE_ACTIONS,
+    REQUIRED_MCP_TOOLS, build_doctor_report,
 };
 use crate::embed::EmbedderFactory;
 use crate::field_taxonomy::field_taxonomy;
@@ -86,19 +86,19 @@ use super::tools::{
     CoworkBusResponse, CoworkBusSessionDto, CoworkBusTmuxPeekDto, CoworkBusTmuxProbeDto,
     CoworkPushRequest, CoworkPushResponse, CoworkToolRequest, DeleteRequest, DeleteResponse,
     DoctorMcpDto, DoctorRequest, DoctorResponse, DoctorToolDto, DuplicateWarning, FactCheckRequest,
-    FactCheckResponse, FieldTaxonomyEntryDto, FieldTaxonomyResponse, GraphToolRequest,
-    IngestRequest, IngestResponse, KgRequest, KgResponse, KgStatsDto, KnowledgeCardDto,
-    KnowledgeCardEventDto, KnowledgeCardsRequest, KnowledgeCardsResponse, KnowledgeDemoteRequest,
-    KnowledgeDemoteResponse, KnowledgeDistillRequest, KnowledgeDistillResponse,
-    KnowledgeGateRequest, KnowledgeGateResponse, KnowledgePolicyResponse, KnowledgePromoteRequest,
-    KnowledgePromoteResponse, KnowledgePublishAnchorRequest, KnowledgePublishAnchorResponse,
-    KnowledgeToolRequest, PeekMessageDto, PeekPartnerRequest, PeekPartnerResponse, Phase3GateDto,
-    Phase3Request, Phase3Response, ProjectsResponse, ResearchAdapterPlanDto, ResearchIngestPlanDto,
-    ResumeRequest, ResumeResponse, RetrievedKnowledgeCardDto, RuntimeAdoptionEventDto,
-    RuntimeAdoptionStatsDto, ScopeCount, SearchRequest, SearchResponse, SearchResultDto,
-    SessionPeekRequest, SessionPeekResponse, StatusResponse, TaxonomyEntryDto, TaxonomyRequest,
-    TaxonomyResponse, TriggerHintsDto, TripleDto, TunnelDto, TunnelEndpointDto, TunnelsRequest,
-    TunnelsResponse,
+    FactCheckResponse, FieldTaxonomyEntryDto, FieldTaxonomyResponse, FullContextRequest,
+    FullIngestRequest, FullSearchRequest, GraphToolRequest, IngestRequest, IngestResponse,
+    KgRequest, KgResponse, KgStatsDto, KnowledgeCardDto, KnowledgeCardEventDto,
+    KnowledgeCardsRequest, KnowledgeCardsResponse, KnowledgeDemoteRequest, KnowledgeDemoteResponse,
+    KnowledgeDistillRequest, KnowledgeDistillResponse, KnowledgeGateRequest, KnowledgeGateResponse,
+    KnowledgePolicyResponse, KnowledgePromoteRequest, KnowledgePromoteResponse,
+    KnowledgePublishAnchorRequest, KnowledgePublishAnchorResponse, KnowledgeToolRequest,
+    PeekMessageDto, PeekPartnerRequest, PeekPartnerResponse, Phase3GateDto, Phase3Request,
+    Phase3Response, ProjectsResponse, ResearchAdapterPlanDto, ResearchIngestPlanDto, ResumeRequest,
+    ResumeResponse, RetrievedKnowledgeCardDto, RuntimeAdoptionEventDto, RuntimeAdoptionStatsDto,
+    ScopeCount, SearchRequest, SearchResponse, SearchResultDto, SessionPeekRequest,
+    SessionPeekResponse, StatusResponse, TaxonomyEntryDto, TaxonomyRequest, TaxonomyResponse,
+    TriggerHintsDto, TripleDto, TunnelDto, TunnelEndpointDto, TunnelsRequest, TunnelsResponse,
 };
 
 struct PreInitTolerantTransport<T> {
@@ -255,6 +255,15 @@ impl MempalMcpServer {
             .map(|response| response.0)
     }
 
+    pub async fn ingest_internal_for_test(
+        &self,
+        value: Value,
+    ) -> std::result::Result<IngestResponse, ErrorData> {
+        let request: FullIngestRequest = serde_json::from_value(value)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        self.ingest_full(request).await.map(|response| response.0)
+    }
+
     pub async fn search_json_for_test(
         &self,
         value: Value,
@@ -266,6 +275,15 @@ impl MempalMcpServer {
             .map(|response| response.0)
     }
 
+    pub async fn search_internal_for_test(
+        &self,
+        value: Value,
+    ) -> std::result::Result<SearchResponse, ErrorData> {
+        let request: FullSearchRequest = serde_json::from_value(value)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        self.search_full(request).await.map(|response| response.0)
+    }
+
     pub async fn context_json_for_test(
         &self,
         value: Value,
@@ -273,6 +291,17 @@ impl MempalMcpServer {
         let request = serde_json::from_value(value)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         self.mempal_context_pack(Parameters(request))
+            .await
+            .map(|response| response.0)
+    }
+
+    pub async fn context_internal_for_test(
+        &self,
+        value: Value,
+    ) -> std::result::Result<ContextResponse, ErrorData> {
+        let request: FullContextRequest = serde_json::from_value(value)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        self.context_pack_full(request)
             .await
             .map(|response| response.0)
     }
@@ -325,6 +354,17 @@ impl MempalMcpServer {
         let request = serde_json::from_value(value)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         self.mempal_cowork(Parameters(request))
+            .await
+            .map(|response| response.0)
+    }
+
+    pub async fn cowork_bus_json_for_test(
+        &self,
+        value: Value,
+    ) -> std::result::Result<CoworkBusResponse, ErrorData> {
+        let request = serde_json::from_value(value)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        self.mempal_cowork_bus(Parameters(request))
             .await
             .map(|response| response.0)
     }
@@ -426,7 +466,7 @@ impl MempalMcpServer {
     }
 
     pub async fn status_json_for_test(&self) -> std::result::Result<StatusResponse, ErrorData> {
-        self.mempal_status().await.map(|response| response.0)
+        self.mempal_status(false).await.map(|response| response.0)
     }
 
     pub async fn session_peek_json_for_test(
@@ -474,6 +514,17 @@ impl MempalMcpServer {
         &self,
     ) -> std::result::Result<FieldTaxonomyResponse, ErrorData> {
         self.mempal_field_taxonomy()
+            .await
+            .map(|response| response.0)
+    }
+
+    pub async fn taxonomy_json_for_test(
+        &self,
+        value: Value,
+    ) -> std::result::Result<TaxonomyResponse, ErrorData> {
+        let request = serde_json::from_value(value)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        self.mempal_taxonomy(Parameters(request))
             .await
             .map(|response| response.0)
     }
@@ -554,7 +605,7 @@ fn resolve_session_peek_cwd(cwd: &str) -> std::result::Result<PathBuf, ErrorData
 }
 
 fn validate_ingest_request(
-    request: &IngestRequest,
+    request: &FullIngestRequest,
     source_type: &SourceType,
 ) -> std::result::Result<ValidatedIngestMetadata, ErrorData> {
     let memory_kind =
@@ -592,7 +643,7 @@ fn validate_ingest_request(
                     "evidence drawer does not allow knowledge-only fields \
                      (statement, tier, status, supporting_refs, counterexample_refs, \
                      teaching_refs, verification_refs, scope_constraints, trigger_hints); \
-                     omit them for an evidence drawer, or use mempal_knowledge action=\"distill\" \
+                     omit them for an evidence drawer, or use `mempal knowledge distill` \
                      to create governed knowledge from existing evidence",
                     None,
                 ));
@@ -682,7 +733,7 @@ fn validate_ingest_request(
 }
 
 fn validate_anchor_metadata(
-    request: &IngestRequest,
+    request: &FullIngestRequest,
     domain: &MemoryDomain,
     source_type: &SourceType,
 ) -> std::result::Result<DerivedAnchor, ErrorData> {
@@ -1185,7 +1236,7 @@ fn convert_action_request<T: serde::de::DeserializeOwned>(
 impl MempalMcpServer {
     #[tool(
         name = "mempal_context",
-        description = "Read-only. Assemble mind-model context (mode=pack, default: dao_tian -> dao_ren -> shu -> qi with citations and trigger_hints bias) or a deterministic citation-first cognitive brief (mode=brief: summary, key facts, evidence, cards, uncertainty, next actions). Never executes skills or writes."
+        description = "Read-only. Assemble mind-model context across all fields (mode=pack, default: dao_tian -> dao_ren -> shu -> qi + evidence with citations and trigger_hints bias) or a citation-first cognitive brief (mode=brief: summary, key facts, evidence, cards, uncertainty, next actions). Never executes skills or writes."
     )]
     async fn mempal_context(
         &self,
@@ -1200,11 +1251,11 @@ impl MempalMcpServer {
             "brief" => {
                 let brief_request = BriefMcpRequest {
                     query: request.query,
-                    field: request.field,
-                    domain: request.domain,
+                    field: Some("*".to_string()),
+                    domain: None,
                     cwd: request.cwd,
                     max_items: request.max_items,
-                    dao_tian_limit: request.dao_tian_limit,
+                    dao_tian_limit: None,
                     verbose: request.verbose,
                 };
                 self.mempal_brief(Parameters(brief_request))
@@ -1247,10 +1298,6 @@ impl MempalMcpServer {
         }
     }
 
-    #[tool(
-        name = "mempal_knowledge",
-        description = "Stage-1 knowledge pipeline and Phase-2 knowledge cards. Read-only: gate, policy, card_list, card_get, card_retrieve, card_events, card_gate (plus distill with dry_run=true). Mutating: distill, promote (gate-enforced), demote (evidence-backed), publish_anchor, card_promote, card_demote. Actions: distill/gate/policy/promote/demote/publish_anchor and card_*."
-    )]
     async fn mempal_knowledge(
         &self,
         Parameters(request): Parameters<KnowledgeToolRequest>,
@@ -1409,10 +1456,6 @@ impl MempalMcpServer {
         }
     }
 
-    #[tool(
-        name = "mempal_graph",
-        description = "Knowledge graph triples, cross-wing tunnels, and deterministic fact-checking. Read-only: kg_query, kg_timeline, kg_stats, tunnel_discover, tunnel_list, tunnel_follow, fact_check. Mutating: kg_add, kg_invalidate, tunnel_add, tunnel_delete. Actions: kg_*, tunnel_*, fact_check."
-    )]
     async fn mempal_graph(
         &self,
         Parameters(request): Parameters<GraphToolRequest>,
@@ -1515,7 +1558,7 @@ impl MempalMcpServer {
 
     #[tool(
         name = "mempal_cowork",
-        description = "Cross-agent cowork: partner push/peeks and concrete agent_id bus. Read-only: peek_partner, session_peek, list, events, deliveries, channel_list, tmux_peek, doctor, session_list, handoff (and capture with execute=false). Mutating: push, register, send, broadcast, drain, ack, heartbeat, channel_set, channel_send, session_create, session_status, session_close, capture."
+        description = "Cross-agent pair cowork. Read-only: peek_partner (live partner transcript, tool=auto|claude|codex) and session_peek (same-tool or cross-project transcript, concrete tool + cwd). Mutating: push (queue a <=8 KB handoff note to claude or codex inbox with receipt message_id)."
     )]
     async fn mempal_cowork(
         &self,
@@ -1552,40 +1595,13 @@ impl MempalMcpServer {
                     .await?
                     .into_value()
             }
-            bus_action => {
-                let required: &[&str] = match bus_action {
-                    "register" => &["cwd", "agent_id", "tool"],
-                    "list" | "events" | "deliveries" | "channel_list" | "doctor"
-                    | "session_list" | "handoff" | "capture" => &["cwd"],
-                    "send" | "broadcast" => &["cwd", "from", "to", "message"],
-                    "drain" | "heartbeat" | "tmux_peek" => &["cwd", "agent_id"],
-                    "ack" => &["cwd", "agent_id", "message_id"],
-                    "channel_set" => &["cwd", "channel", "agents"],
-                    "channel_send" => &["cwd", "from", "channel", "message"],
-                    "session_create" => &["cwd", "session_id", "title", "agents"],
-                    "session_status" => &["cwd", "session_id", "status"],
-                    "session_close" => &["cwd", "session_id"],
-                    other => {
-                        return Err(unknown_action_error("mempal_cowork", other, COWORK_ACTIONS));
-                    }
-                };
-                let inner: CoworkBusRequest = convert_action_request(
-                    "mempal_cowork",
-                    bus_action,
-                    map,
-                    Some(bus_action),
-                    required,
-                )?;
-                self.mempal_cowork_bus(Parameters(inner))
-                    .await?
-                    .into_value()
-            }
+            other => Err(unknown_action_error("mempal_cowork", other, COWORK_ACTIONS)),
         }
     }
 
     #[tool(
         name = "mempal_admin",
-        description = "Meta, diagnostics, taxonomy, and soft-delete. Read-only: status (default when action is omitted; returns schema, counts, AAAK spec, and full MEMORY_PROTOCOL), doctor, taxonomy_list, field_taxonomy. Mutating: taxonomy_edit, delete. Actions: status/doctor/taxonomy_*/field_taxonomy/delete."
+        description = "Lightweight Palace diagnostics and soft-delete. Read-only: status (default when action is omitted; schema, drawer counts, and scopes; set include_protocol=true for full MEMORY_PROTOCOL and AAAK spec) and doctor (binary/schema/MCP surface check). Mutating: delete (soft-delete drawer_id)."
     )]
     async fn mempal_admin(
         &self,
@@ -1594,29 +1610,14 @@ impl MempalMcpServer {
         let action = trim_to_option(request.action.as_deref())
             .unwrap_or("status")
             .to_string();
+        let include_protocol = request.include_protocol.unwrap_or(false);
         let map = request_to_map(&request)?;
         match action.as_str() {
-            "status" => self.mempal_status().await?.into_value(),
+            "status" => self.mempal_status(include_protocol).await?.into_value(),
             "doctor" => self
                 .mempal_doctor(Parameters(DoctorRequest::default()))
                 .await?
                 .into_value(),
-            "taxonomy_list" => {
-                let inner: TaxonomyRequest =
-                    convert_action_request("mempal_admin", &action, map, Some("list"), &[])?;
-                self.mempal_taxonomy(Parameters(inner)).await?.into_value()
-            }
-            "taxonomy_edit" => {
-                let inner: TaxonomyRequest = convert_action_request(
-                    "mempal_admin",
-                    &action,
-                    map,
-                    Some("edit"),
-                    &["wing", "room", "keywords"],
-                )?;
-                self.mempal_taxonomy(Parameters(inner)).await?.into_value()
-            }
-            "field_taxonomy" => self.mempal_field_taxonomy().await?.into_value(),
             "delete" => {
                 let inner: DeleteRequest =
                     convert_action_request("mempal_admin", &action, map, None, &["drawer_id"])?;
@@ -1626,7 +1627,10 @@ impl MempalMcpServer {
         }
     }
 
-    async fn mempal_status(&self) -> std::result::Result<McpOut<StatusResponse>, ErrorData> {
+    async fn mempal_status(
+        &self,
+        include_protocol: bool,
+    ) -> std::result::Result<McpOut<StatusResponse>, ErrorData> {
         let db = self.open_db()?;
         let schema_version = db.schema_version().map_err(db_error)?;
         let stale_drawer_count = db
@@ -1646,6 +1650,14 @@ impl MempalMcpServer {
                 drawer_count,
             })
             .collect();
+        let (aaak_spec, memory_protocol) = if include_protocol {
+            (
+                Some(crate::aaak::generate_spec()),
+                Some(crate::core::protocol::MEMORY_PROTOCOL.to_string()),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(McpOut::plain(StatusResponse {
             schema_version: i32::try_from(schema_version).map_err(|_| {
@@ -1666,8 +1678,8 @@ impl MempalMcpServer {
                 ErrorData::internal_error("diary_rollup_days does not fit in i32", None)
             })?,
             scopes,
-            aaak_spec: crate::aaak::generate_spec(),
-            memory_protocol: crate::core::protocol::MEMORY_PROTOCOL.to_string(),
+            aaak_spec,
+            memory_protocol,
         }))
     }
 
@@ -1678,6 +1690,22 @@ impl MempalMcpServer {
     async fn mempal_search(
         &self,
         Parameters(request): Parameters<SearchRequest>,
+    ) -> std::result::Result<McpOut<SearchResponse>, ErrorData> {
+        self.search_full(FullSearchRequest {
+            query: request.query,
+            wing: request.wing,
+            room: request.room,
+            top_k: request.top_k,
+            with_neighbors: request.with_neighbors,
+            verbose: request.verbose,
+            ..FullSearchRequest::default()
+        })
+        .await
+    }
+
+    async fn search_full(
+        &self,
+        request: FullSearchRequest,
     ) -> std::result::Result<McpOut<SearchResponse>, ErrorData> {
         let verbose = request.verbose;
         let filters = SearchFilters {
@@ -1734,6 +1762,25 @@ impl MempalMcpServer {
     async fn mempal_context_pack(
         &self,
         Parameters(request): Parameters<ContextRequest>,
+    ) -> std::result::Result<McpOut<ContextResponse>, ErrorData> {
+        self.context_pack_full(FullContextRequest {
+            query: request.query,
+            field: Some("*".to_string()),
+            domain: None,
+            cwd: request.cwd,
+            include_evidence: Some(request.include_evidence.unwrap_or(true)),
+            include_cards: request.include_cards,
+            max_items: request.max_items,
+            dao_tian_limit: None,
+            include_distill_suggestions: Some(false),
+            verbose: request.verbose,
+        })
+        .await
+    }
+
+    async fn context_pack_full(
+        &self,
+        request: FullContextRequest,
     ) -> std::result::Result<McpOut<ContextResponse>, ErrorData> {
         let verbose = request.verbose;
         let max_items = request.max_items.unwrap_or(12);
@@ -1817,11 +1864,7 @@ impl MempalMcpServer {
                 })
                 .collect(),
             context_modes: to_strings(CONTEXT_MODES),
-            knowledge_actions: to_strings(KNOWLEDGE_ACTIONS),
-            graph_actions: to_strings(GRAPH_ACTIONS),
             cowork_actions: to_strings(COWORK_ACTIONS),
-            cowork_bus_actions: to_strings(COWORK_BUS_ACTIONS),
-            phase3_actions: to_strings(PHASE3_ACTIONS),
             admin_actions: to_strings(ADMIN_ACTIONS),
         };
         Ok(McpOut::plain(DoctorResponse::from_report(
@@ -1875,9 +1918,7 @@ impl MempalMcpServer {
             crate::context::ContextRequest {
                 query: request.query,
                 domain,
-                field: request
-                    .field
-                    .unwrap_or_else(|| anchor::DEFAULT_FIELD.to_string()),
+                field: request.field.unwrap_or_else(|| "*".to_string()),
                 cwd,
                 include_evidence: true,
                 include_cards: true,
@@ -2202,10 +2243,6 @@ impl MempalMcpServer {
         }
     }
 
-    #[tool(
-        name = "mempal_phase3",
-        description = "Phase-3 runtime adoption evidence and readiness gates. Read-only except record, record_checked, and capture/rollback_control with execute=true. Actions: guidance/instrumentation_policy/prepare_record/capture/evaluator_advise/default_proposal/rollback_control/check_record/record_checked/review/readiness/analytics/record/list/stats/gate/research_validate_plan/research_ingest_plan."
-    )]
     async fn mempal_phase3(
         &self,
         Parameters(request): Parameters<Phase3Request>,
@@ -3067,11 +3104,29 @@ impl MempalMcpServer {
 
     #[tool(
         name = "mempal_ingest",
-        description = "Mutating (dry_run=true is read-only). Persist a decision, bug fix, or finding. Writes a raw EVIDENCE drawer by default (pass content + wing/room/importance/source; knowledge-only fields are rejected on evidence). To distill evidence into a governed rule, use mempal_knowledge action=distill."
+        description = "Mutating (dry_run=true is read-only). Persist a decision, bug fix, or finding as a raw EVIDENCE drawer (or UTC-day agent-diary rollup when diary_rollup=true). Offline knowledge distillation runs via the mempal CLI (mempal knowledge distill)."
     )]
     async fn mempal_ingest(
         &self,
         Parameters(request): Parameters<IngestRequest>,
+    ) -> std::result::Result<McpOut<IngestResponse>, ErrorData> {
+        self.ingest_full(FullIngestRequest {
+            content: request.content,
+            wing: request.wing,
+            room: request.room,
+            source: request.source,
+            importance: request.importance,
+            diary_rollup: request.diary_rollup,
+            dry_run: request.dry_run,
+            cwd: request.cwd,
+            ..FullIngestRequest::default()
+        })
+        .await
+    }
+
+    async fn ingest_full(
+        &self,
+        request: FullIngestRequest,
     ) -> std::result::Result<McpOut<IngestResponse>, ErrorData> {
         let room = request.room.as_deref();
         if request.diary_rollup.unwrap_or(false) {
@@ -3661,35 +3716,32 @@ impl MempalMcpServer {
         Parameters(request): Parameters<CoworkPushRequest>,
     ) -> std::result::Result<McpOut<CoworkPushResponse>, ErrorData> {
         let caller_name = self.client_name.lock().ok().and_then(|g| g.clone());
-        let caller_tool = caller_name
-            .as_deref()
-            .and_then(Tool::from_str_ci)
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    "cannot infer caller tool from MCP client info (client_name missing or unrecognized)",
-                    None,
-                )
-            })?;
+        let caller_tool = caller_name.as_deref().and_then(Tool::from_target_str);
 
-        let target = match request.target_tool.as_deref() {
+        let target = match trim_to_option(request.target_tool.as_deref()) {
             Some(name) => Tool::from_target_str(name).ok_or_else(|| {
                 ErrorData::invalid_params(
                     format!("unknown target_tool `{name}`: expected claude|codex"),
                     None,
                 )
             })?,
-            None => caller_tool.partner().ok_or_else(|| {
-                ErrorData::invalid_params("caller tool has no partner (tool=auto or unknown)", None)
+            None => caller_tool.and_then(Tool::partner).ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "cannot infer partner from MCP client info; pass explicit target_tool (\"claude\" or \"codex\")",
+                    None,
+                )
             })?,
         };
 
         let mempal_home = crate::cowork::inbox::mempal_home();
         let cwd = PathBuf::from(&request.cwd);
         let pushed_at = current_rfc3339();
+        let caller_label = caller_name.as_deref().unwrap_or("");
 
-        let outcome = crate::cowork::inbox::push_with_receipt(
+        let outcome = crate::cowork::inbox::push_from_client_with_receipt(
             &mempal_home,
             caller_tool,
+            caller_label,
             target,
             &cwd,
             request.content,
@@ -5121,12 +5173,6 @@ mod tests {
                 wing: wing.map(str::to_string),
                 room: room.map(str::to_string),
                 top_k: Some(top_k),
-                memory_kind: None,
-                domain: None,
-                field: None,
-                tier: None,
-                status: None,
-                anchor_kind: None,
                 with_neighbors: None,
                 verbose: None,
             }))
@@ -5306,7 +5352,8 @@ mod tests {
             .await
             .expect("context should succeed");
         assert_eq!(response.domain, "project");
-        assert_eq!(response.field, "general");
+        assert_eq!(response.field, "*");
+        assert!(response.distill_suggestions.is_empty());
         assert!(!response.anchors.is_empty());
         assert!(
             response
@@ -5477,7 +5524,7 @@ mod tests {
         );
 
         let response = server
-            .context_json_for_test(serde_json::json!({
+            .context_internal_for_test(serde_json::json!({
                 "query": "debug",
                 "dao_tian_limit": 0
             }))
@@ -5509,7 +5556,7 @@ mod tests {
     async fn test_mcp_context_rejects_unsupported_domain() {
         let (_tempdir, _db_path, server) = setup_server();
         let error = server
-            .context_json_for_test(serde_json::json!({
+            .context_internal_for_test(serde_json::json!({
                 "query": "debug",
                 "domain": "invalid"
             }))
@@ -5619,10 +5666,19 @@ mod tests {
             .admin_json_for_test(serde_json::json!({ "action": "doctor" }))
             .await
             .expect("mempal_admin action=doctor should succeed");
-        let required = raw["mcp"]["required_tools"]
+        let mcp = raw["mcp"].as_object().expect("mcp object");
+        let required = mcp["required_tools"]
             .as_array()
             .expect("required_tools array");
-        for expected in ["mempal_context", "mempal_phase3", "mempal_cowork"] {
+        assert_eq!(required.len(), 6);
+        for expected in [
+            "mempal_search",
+            "mempal_context",
+            "mempal_resume",
+            "mempal_ingest",
+            "mempal_cowork",
+            "mempal_admin",
+        ] {
             assert!(
                 required.iter().any(|tool| {
                     tool["name"].as_str() == Some(expected)
@@ -5631,16 +5687,24 @@ mod tests {
                 "required_tools must advertise {expected}: {required:?}"
             );
         }
-        for cowork_field in ["cowork_actions", "cowork_bus_actions"] {
-            let actions = raw["mcp"][cowork_field]
-                .as_array()
-                .expect("cowork actions array");
-            for expected in ["push", "peek_partner", "session_peek"] {
-                assert!(
-                    actions.iter().any(|item| item.as_str() == Some(expected)),
-                    "{cowork_field} must include {expected}: {actions:?}"
-                );
-            }
+        assert_eq!(
+            mcp["cowork_actions"],
+            serde_json::json!(["peek_partner", "session_peek", "push"])
+        );
+        assert_eq!(
+            mcp["admin_actions"],
+            serde_json::json!(["status", "doctor", "delete"])
+        );
+        for pruned in [
+            "knowledge_actions",
+            "graph_actions",
+            "phase3_actions",
+            "cowork_bus_actions",
+        ] {
+            assert!(
+                !mcp.contains_key(pruned),
+                "doctor.mcp must not expose pruned {pruned}: {mcp:?}"
+            );
         }
     }
 
@@ -5761,11 +5825,12 @@ mod tests {
             .find(|tool| tool.name == "mempal_admin")
             .expect("mempal_admin tool exists");
         assert!(
-            admin_tool
+            !admin_tool
                 .description
                 .as_deref()
                 .unwrap_or_default()
-                .contains("field_taxonomy")
+                .contains("field_taxonomy"),
+            "P122: field_taxonomy moved to offline CLI surface"
         );
     }
 
@@ -5832,16 +5897,9 @@ mod tests {
     fn test_mcp_tool_registry_includes_mempal_knowledge_policy() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let knowledge_tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_knowledge")
-            .expect("mempal_knowledge tool exists");
         assert!(
-            knowledge_tool
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .contains("policy")
+            !tools.iter().any(|tool| tool.name == "mempal_knowledge"),
+            "P122: mempal_knowledge moved to offline CLI surface"
         );
     }
 
@@ -6925,38 +6983,9 @@ mod tests {
     fn test_mcp_tool_registry_and_protocol_include_phase3_runtime_surface() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_phase3")
-            .expect("mempal_phase3 tool exists");
-        let description = tool.description.as_deref().unwrap_or_default();
-        assert!(description.contains("Phase-3 runtime adoption evidence"));
-        assert!(description.contains(
-            "Actions: guidance/instrumentation_policy/prepare_record/capture/evaluator_advise/default_proposal/rollback_control/check_record/record_checked/review/readiness/analytics/record/list/stats/gate/research_validate_plan/research_ingest_plan"
-        ));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_phase3"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=guidance"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=instrumentation_policy"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=readiness"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=analytics"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=capture"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=evaluator_advise"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=default_proposal"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("action=rollback_control"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("record_checked"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("research_ingest_plan"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("live instrumentation is opt-in"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("checked capture"));
         assert!(
-            crate::core::protocol::MEMORY_PROTOCOL
-                .contains("used when guidance was actually consumed")
-        );
-        assert!(
-            crate::core::protocol::MEMORY_PROTOCOL.contains("rollback when behavior was reverted")
-        );
-        assert!(
-            crate::core::protocol::MEMORY_PROTOCOL.contains("runtime adoption"),
-            "protocol should explain the Phase-3 runtime evidence surface"
+            !tools.iter().any(|tool| tool.name == "mempal_phase3"),
+            "P122: mempal_phase3 moved to offline CLI surface"
         );
     }
 
@@ -6967,16 +6996,10 @@ mod tests {
     // `serde_json::Value`.
     #[test]
     fn test_phase3_free_form_fields_advertise_object_schema() {
-        let (_tempdir, _db_path, server) = setup_server();
-        let tools = server.tool_router.list_all();
-        let tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_phase3")
-            .expect("mempal_phase3 tool exists");
-        let json = serde_json::to_value(tool).expect("serialize tool");
+        let json = serde_json::to_value(rmcp::schemars::schema_for!(Phase3Request))
+            .expect("serialize Phase3Request schema");
         let properties = json
-            .get("inputSchema")
-            .and_then(|schema| schema.get("properties"))
+            .get("properties")
             .and_then(|props| props.as_object())
             .expect("phase3 input schema has properties");
 
@@ -7000,16 +7023,10 @@ mod tests {
     fn test_mcp_tool_registry_and_protocol_include_knowledge_cards_lifecycle() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_knowledge")
-            .expect("mempal_knowledge tool exists");
-        let description = tool.description.as_deref().unwrap_or_default();
-        assert!(description.contains("Phase-2 knowledge cards"));
-        assert!(description.contains("card_retrieve"));
-        assert!(description.contains("card_promote"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_knowledge"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("Phase-2 knowledge card"));
+        assert!(
+            !tools.iter().any(|tool| tool.name == "mempal_knowledge"),
+            "P122: mempal_knowledge moved to offline CLI surface"
+        );
     }
 
     #[tokio::test]
@@ -7286,39 +7303,32 @@ mod tests {
     fn test_mcp_tool_registry_and_protocol_include_mempal_knowledge_distill() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let knowledge_tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_knowledge")
-            .expect("mempal_knowledge tool exists");
         assert!(
-            knowledge_tool
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .contains("distill")
+            !tools.iter().any(|tool| tool.name == "mempal_knowledge"),
+            "P122: mempal_knowledge moved to offline CLI surface"
         );
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_knowledge"));
         assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("distill"));
     }
 
-    // P107: ingest entrypoint discoverability — evidence vs knowledge boundary
-    // must be visible on push-based surfaces before a first-time agent fails.
+    // P107 + P122: ingest entrypoint discoverability — online MCP ingest is
+    // strictly evidence-only and silently ignores stray governance fields, while
+    // internal typed validation steers offline knowledge creation to CLI distill.
 
     #[tokio::test]
     async fn test_mcp_ingest_evidence_rejects_knowledge_fields_with_remedy() {
         let (_tempdir, _db_path, server) = setup_server();
         let err = server
-            .ingest_json_for_test(serde_json::json!({
+            .ingest_internal_for_test(serde_json::json!({
                 "wing": "mempal",
                 "room": "review",
                 "content": "a raw decision recorded as evidence",
                 "statement": "this knowledge-only field must be rejected",
             }))
             .await
-            .expect_err("evidence ingest carrying a knowledge-only field must be rejected");
+            .expect_err("typed evidence ingest carrying a knowledge-only field must be rejected");
         assert!(
-            err.message.contains("mempal_knowledge") && err.message.contains("distill"),
-            "P107: rejection must steer to mempal_knowledge distill, got: {}",
+            err.message.contains("mempal knowledge distill"),
+            "rejection must steer to CLI mempal knowledge distill, got: {}",
             err.message
         );
     }
@@ -7334,11 +7344,11 @@ mod tests {
         let description = ingest.description.as_deref().unwrap_or_default();
         assert!(
             description.contains("EVIDENCE drawer"),
-            "P107: ingest description must state the evidence-drawer default"
+            "ingest description must state the evidence-drawer behavior"
         );
         assert!(
-            description.contains("mempal_knowledge") && description.contains("distill"),
-            "P107: ingest description must steer to mempal_knowledge action=distill"
+            description.contains("mempal knowledge distill"),
+            "P122: ingest description must steer offline rules to CLI mempal knowledge distill"
         );
     }
 
@@ -7350,28 +7360,35 @@ mod tests {
             .iter()
             .find(|tool| tool.name == "mempal_ingest")
             .expect("mempal_ingest tool exists");
-        let schema = serde_json::to_string(&ingest.input_schema)
-            .expect("serialize mempal_ingest input schema");
-        assert!(
-            schema.contains("Knowledge-only"),
-            "P107: input schema must mark knowledge-only fields"
-        );
-        assert!(
-            schema.contains("mempal_knowledge") && schema.contains("distill"),
-            "P107: input schema must steer to mempal_knowledge action=distill"
-        );
+        let props = ingest
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("mempal_ingest properties");
+        for pruned in [
+            "memory_kind",
+            "statement",
+            "tier",
+            "status",
+            "supporting_refs",
+        ] {
+            assert!(
+                !props.contains_key(pruned),
+                "P122: mempal_ingest schema must not expose governance field `{pruned}`"
+            );
+        }
     }
 
     #[test]
     fn test_mcp_protocol_documents_evidence_vs_knowledge_entrypoint() {
         let protocol = crate::core::protocol::MEMORY_PROTOCOL;
         assert!(
-            protocol.contains("EVIDENCE drawer by default"),
-            "P107: protocol must state default ingest writes evidence"
+            protocol.contains("EVIDENCE drawer"),
+            "P107: protocol must state ingest writes evidence"
         );
         assert!(
-            protocol.contains("mempal_knowledge") && protocol.contains("distill"),
-            "P107: protocol must direct distilling evidence to mempal_knowledge action=distill"
+            protocol.contains("mempal knowledge distill"),
+            "P122: protocol must direct distilling evidence to CLI mempal knowledge distill"
         );
     }
 
@@ -7768,18 +7785,10 @@ mod tests {
     fn test_mcp_tool_registry_and_protocol_include_mempal_knowledge_gate() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let knowledge_tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_knowledge")
-            .expect("mempal_knowledge tool exists");
         assert!(
-            knowledge_tool
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .contains("gate")
+            !tools.iter().any(|tool| tool.name == "mempal_knowledge"),
+            "P122: mempal_knowledge moved to offline CLI surface"
         );
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_knowledge"));
     }
 
     #[tokio::test]
@@ -8061,15 +8070,10 @@ mod tests {
     fn test_mcp_tool_registry_and_protocol_include_knowledge_lifecycle_tools() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let knowledge_tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_knowledge")
-            .expect("mempal_knowledge tool exists");
-        let desc = knowledge_tool.description.as_deref().unwrap_or_default();
-        assert!(desc.contains("promote") && desc.contains("gate-enforced"));
-        assert!(desc.contains("demote") && desc.contains("evidence-backed"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_knowledge"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("MCP promotion is gate-enforced"));
+        assert!(
+            !tools.iter().any(|tool| tool.name == "mempal_knowledge"),
+            "P122: mempal_knowledge moved to offline CLI surface"
+        );
     }
 
     #[tokio::test]
@@ -8284,18 +8288,10 @@ mod tests {
     fn test_mcp_tool_registry_and_protocol_include_knowledge_publish_anchor() {
         let (_tempdir, _db_path, server) = setup_server();
         let tools = server.tool_router.list_all();
-        let knowledge_tool = tools
-            .iter()
-            .find(|tool| tool.name == "mempal_knowledge")
-            .expect("mempal_knowledge tool exists");
         assert!(
-            knowledge_tool
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .contains("publish_anchor")
+            !tools.iter().any(|tool| tool.name == "mempal_knowledge"),
+            "P122: mempal_knowledge moved to offline CLI surface"
         );
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_knowledge"));
         assert!(
             crate::core::protocol::MEMORY_PROTOCOL
                 .contains("Anchor publication is separate from tier/status promotion")
@@ -8401,22 +8397,6 @@ mod tests {
                 importance: None,
                 dry_run: None,
                 diary_rollup: None,
-                memory_kind: None,
-                domain: None,
-                field: None,
-                provenance: None,
-                statement: None,
-                tier: None,
-                status: None,
-                supporting_refs: None,
-                counterexample_refs: None,
-                teaching_refs: None,
-                verification_refs: None,
-                scope_constraints: None,
-                trigger_hints: None,
-                anchor_kind: None,
-                anchor_id: None,
-                parent_anchor_id: None,
                 cwd: None,
             }))
             .await
@@ -8715,7 +8695,6 @@ mod tests {
         assert!(protocol.contains("mempal_cowork"));
         assert!(protocol.contains("session_peek"));
         assert!(protocol.contains("peek_partner"));
-        assert!(protocol.contains("tmux_peek"));
     }
 
     #[tokio::test]
@@ -9489,10 +9468,11 @@ mod tests {
             .find(|tool| tool.name == "mempal_cowork")
             .expect("mempal_cowork tool exists");
         let description = tool.description.as_deref().unwrap_or_default();
-        assert!(description.contains("agent_id"));
-        assert!(description.contains("register") && description.contains("drain"));
+        assert!(
+            !description.contains("register") && !description.contains("drain"),
+            "P122: multi-agent bus actions moved to offline CLI surface"
+        );
         assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("mempal_cowork"));
-        assert!(crate::core::protocol::MEMORY_PROTOCOL.contains("concrete agent_id"));
     }
 
     #[tokio::test]
@@ -9678,8 +9658,8 @@ mod tests {
         serve_handle.await.unwrap();
     }
 
-    const SURFACE_BUDGET_CHARS: usize = 15_000;
-    const TOOL_DESCRIPTION_MAX_CHARS: usize = 400;
+    const SURFACE_BUDGET_CHARS: usize = 6_500;
+    const TOOL_DESCRIPTION_MAX_CHARS: usize = 350;
     const PARAM_DESCRIPTION_MAX_CHARS: usize = 100;
 
     // ---- P118: single-payload framing and surface budget ----
@@ -9752,7 +9732,7 @@ mod tests {
             expected
         );
 
-        let status = server.mempal_status().await.expect("status");
+        let status = server.mempal_status(false).await.expect("status");
         let expected: Value =
             serde_json::from_str(&serde_json::to_string(&status.0).expect("status json"))
                 .expect("status value");
@@ -9815,6 +9795,11 @@ mod tests {
             "tools/list is {total} chars, budget {SURFACE_BUDGET_CHARS}"
         );
         for tool in &tools {
+            assert!(
+                tool.output_schema.is_none(),
+                "tool {} must not advertise an outputSchema",
+                tool.name
+            );
             let desc = tool.description.as_deref().unwrap_or_default();
             assert!(
                 desc.chars().count() <= TOOL_DESCRIPTION_MAX_CHARS
@@ -9825,6 +9810,83 @@ mod tests {
             );
             let schema = Value::Object((*tool.input_schema).clone());
             assert_param_descriptions_within_limit(&tool.name, &schema);
+        }
+
+        let expected_props: &[(&str, &[&str])] = &[
+            (
+                "mempal_search",
+                &[
+                    "query",
+                    "room",
+                    "top_k",
+                    "verbose",
+                    "wing",
+                    "with_neighbors",
+                ],
+            ),
+            (
+                "mempal_context",
+                &[
+                    "cwd",
+                    "include_cards",
+                    "include_evidence",
+                    "max_items",
+                    "mode",
+                    "query",
+                    "verbose",
+                ],
+            ),
+            (
+                "mempal_resume",
+                &["candidate_limit", "evidence_limit", "query", "verbose"],
+            ),
+            (
+                "mempal_ingest",
+                &[
+                    "content",
+                    "cwd",
+                    "diary_rollup",
+                    "dry_run",
+                    "importance",
+                    "room",
+                    "source",
+                    "wing",
+                ],
+            ),
+            (
+                "mempal_cowork",
+                &[
+                    "action",
+                    "content",
+                    "cwd",
+                    "limit",
+                    "since",
+                    "target_tool",
+                    "tool",
+                ],
+            ),
+            ("mempal_admin", &["action", "drawer_id", "include_protocol"]),
+        ];
+        assert_eq!(tools.len(), expected_props.len());
+        for (tool_name, expected) in expected_props {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == *tool_name)
+                .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+            let mut actual: Vec<&str> = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{tool_name} missing properties"))
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(
+                actual.as_slice(),
+                *expected,
+                "unexpected property set on {tool_name}"
+            );
         }
     }
 
@@ -10392,8 +10454,8 @@ mod tests {
             .expect("ServerInfo must carry instructions");
         assert_eq!(instructions, crate::core::protocol::MCP_INSTRUCTIONS);
         assert!(
-            instructions.len() < 3001,
-            "instructions length {} exceeds 3000 budget",
+            instructions.len() <= 2000,
+            "instructions length {} exceeds 2000 budget",
             instructions.len()
         );
     }
@@ -10401,17 +10463,24 @@ mod tests {
     #[tokio::test]
     async fn test_status_still_returns_full_memory_protocol() {
         let (_tempdir, _db_path, server) = setup_server();
-        let status = server.status_json_for_test().await.expect("status");
+        let slim = server.status_json_for_test().await.expect("slim status");
+        assert!(slim.memory_protocol.is_none());
+        assert!(slim.aaak_spec.is_none());
+
+        let full = server
+            .admin_json_for_test(serde_json::json!({ "include_protocol": true }))
+            .await
+            .expect("opt-in status");
         assert_eq!(
-            status.memory_protocol,
-            crate::core::protocol::MEMORY_PROTOCOL
+            full["memory_protocol"].as_str(),
+            Some(crate::core::protocol::MEMORY_PROTOCOL)
         );
     }
 
-    // ---- P121: 9-tool consolidation, dispatch parity, and validation ----
+    // ---- P121 + P122: 6-tool online surface, dispatch parity, and validation ----
 
     #[test]
-    fn test_tool_surface_is_exactly_nine_domain_tools() {
+    fn test_tool_surface_is_exactly_six_online_tools() {
         let (_tempdir, _db_path, server) = setup_server();
         let mut names: Vec<String> = server
             .tool_router
@@ -10424,16 +10493,16 @@ mod tests {
             "mempal_admin".to_string(),
             "mempal_context".to_string(),
             "mempal_cowork".to_string(),
-            "mempal_graph".to_string(),
             "mempal_ingest".to_string(),
-            "mempal_knowledge".to_string(),
-            "mempal_phase3".to_string(),
             "mempal_resume".to_string(),
             "mempal_search".to_string(),
         ];
         expected.sort();
         assert_eq!(names, expected);
         for removed in [
+            "mempal_knowledge",
+            "mempal_graph",
+            "mempal_phase3",
             "mempal_brief",
             "mempal_projects",
             "mempal_knowledge_distill",
@@ -10458,6 +10527,325 @@ mod tests {
         ] {
             assert!(!names.iter().any(|name| name == removed));
         }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_ingest_ignores_stray_governance_fields_as_evidence() {
+        let (_tempdir, db_path, server) = setup_server();
+        let response = server
+            .ingest_json_for_test(serde_json::json!({
+                "content": "Decided to prune offline governance tools from MCP.",
+                "wing": "mempal",
+                "room": "mcp",
+                "status": "active",
+                "memory_kind": "knowledge",
+                "statement": "ignored",
+                "tier": "dao_ren"
+            }))
+            .await
+            .expect("stray governance fields must be ignored and stored as evidence");
+        let db = Database::open(&db_path).expect("open db");
+        let drawer = db
+            .get_drawer(&response.drawer_id)
+            .expect("load drawer")
+            .expect("drawer exists");
+        assert_eq!(drawer.memory_kind, MemoryKind::Evidence);
+        assert_eq!(drawer.domain, MemoryDomain::Project);
+        assert_eq!(drawer.field, "general");
+        assert_eq!(drawer.statement, None);
+        assert_eq!(drawer.tier, None);
+        assert_eq!(drawer.status, None);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_context_matches_all_fields_and_defaults_evidence() {
+        let (tempdir, db_path, server) = setup_server();
+        let cwd = tempdir.path().to_string_lossy().into_owned();
+        let db = Database::open(&db_path).expect("open db");
+
+        let mut promoted =
+            Drawer::new_bootstrap_evidence(crate::core::types::BootstrapEvidenceArgs {
+                id: "drawer_se_rule".to_string(),
+                content: "mcp tool schema governance rule".to_string(),
+                wing: "mempal".to_string(),
+                room: Some("mcp".to_string()),
+                source_file: Some(
+                    "knowledge://project/software-engineering/dao_ren/mcp".to_string(),
+                ),
+                source_type: SourceType::Manual,
+                added_at: "1710001000".to_string(),
+                chunk_index: Some(0),
+                importance: 5,
+            });
+        promoted.memory_kind = MemoryKind::Knowledge;
+        promoted.field = "software-engineering".to_string();
+        promoted.provenance = None;
+        promoted.statement = Some("Keep MCP tool schemas under 6500 chars.".to_string());
+        promoted.tier = Some(KnowledgeTier::DaoRen);
+        promoted.status = Some(KnowledgeStatus::Promoted);
+        promoted.supporting_refs = vec!["drawer_dbg_ev_0".to_string()];
+        db.insert_drawer(&promoted).expect("insert promoted");
+
+        let embedder = server.embedder_factory.build().await.expect("embedder");
+        let promoted_vec = embedder
+            .embed(&[promoted.content.as_str()])
+            .await
+            .expect("embed promoted")
+            .into_iter()
+            .next()
+            .expect("vec");
+        db.insert_vector(&promoted.id, &promoted_vec)
+            .expect("insert promoted vec");
+
+        // Insert 5 evidence drawers in `debugging` so distill_suggestions would fire if enabled.
+        for idx in 0..5 {
+            let mut ev =
+                Drawer::new_bootstrap_evidence(crate::core::types::BootstrapEvidenceArgs {
+                    id: format!("drawer_dbg_ev_{idx}"),
+                    content: format!("mcp tool schema debugging evidence {idx}"),
+                    wing: "mempal".to_string(),
+                    room: Some("mcp".to_string()),
+                    source_file: Some(format!("/tmp/dbg-{idx}.md")),
+                    source_type: SourceType::Manual,
+                    added_at: format!("171000200{idx}"),
+                    chunk_index: Some(0),
+                    importance: 3,
+                });
+            ev.field = "debugging".to_string();
+            db.insert_drawer(&ev).expect("insert evidence");
+            let vec = embedder
+                .embed(&[ev.content.as_str()])
+                .await
+                .expect("embed ev")
+                .into_iter()
+                .next()
+                .expect("vec");
+            db.insert_vector(&ev.id, &vec).expect("insert ev vec");
+        }
+        drop(db);
+
+        let pack = server
+            .context_tool_json_for_test(serde_json::json!({
+                "query": "mcp tool schema",
+                "cwd": cwd,
+                "verbose": true
+            }))
+            .await
+            .expect("mode=pack");
+        let sections = pack["sections"].as_array().expect("sections");
+        let all_ids: Vec<&str> = sections
+            .iter()
+            .flat_map(|s| s["items"].as_array().into_iter().flatten())
+            .filter_map(|item| item["drawer_id"].as_str())
+            .collect();
+        assert!(
+            all_ids.contains(&"drawer_se_rule"),
+            "pack must return promoted rule from field=software-engineering: {pack}"
+        );
+        assert!(
+            all_ids.iter().any(|id| id.starts_with("drawer_dbg_ev_")),
+            "pack must return evidence from field=debugging by default: {pack}"
+        );
+        assert_eq!(
+            pack["distill_suggestions"].as_array().map(Vec::len),
+            Some(0),
+            "MCP pack must disable distill_suggestions: {pack}"
+        );
+
+        let brief = server
+            .context_tool_json_for_test(serde_json::json!({
+                "query": "mcp tool schema",
+                "mode": "brief",
+                "cwd": cwd,
+                "verbose": true
+            }))
+            .await
+            .expect("mode=brief");
+        let fact_ids: Vec<&str> = brief["key_facts"]
+            .as_array()
+            .expect("key_facts")
+            .iter()
+            .filter_map(|fact| fact["citation"]["drawer_id"].as_str())
+            .collect();
+        assert!(
+            fact_ids.contains(&"drawer_se_rule"),
+            "mode=brief must include promoted rule across non-general fields: {brief}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mcp_context_respects_explicit_include_evidence_false() {
+        let (_tempdir, db_path, server) = setup_server();
+        insert_drawer(
+            &db_path,
+            "drawer_only_ev",
+            "cold-start evidence decision",
+            "mempal",
+            Some("mcp"),
+            "/tmp/ev.md",
+            3,
+        );
+        let pack = server
+            .context_tool_json_for_test(serde_json::json!({
+                "query": "cold-start evidence",
+                "include_evidence": false
+            }))
+            .await
+            .expect("context with include_evidence=false");
+        assert_eq!(pack["sections"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn test_cowork_push_allows_non_pair_client_with_explicit_target() {
+        let (tempdir, _db_path, server) = setup_server();
+        let (mempal_home, repo, _guard) = setup_cowork_home(&tempdir).await;
+        let cwd = repo.to_string_lossy().into_owned();
+        *server.client_name.lock().expect("client_name lock") = Some("antigravity".to_string());
+
+        let pushed = server
+            .cowork_json_for_test(serde_json::json!({
+                "action": "push",
+                "target_tool": "claude",
+                "cwd": cwd,
+                "content": "handoff from antigravity"
+            }))
+            .await
+            .expect("non-pair client push with explicit target_tool must succeed");
+        let message_id = pushed["message_id"]
+            .as_str()
+            .expect("message_id present")
+            .to_string();
+        assert!(message_id.starts_with("msg_"));
+        assert_eq!(pushed["target_tool"].as_str(), Some("claude"));
+
+        let events =
+            mempal_runtime::cowork::receipts::load_events(&mempal_home, &repo).expect("receipts");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].from, "antigravity");
+        assert_eq!(events[0].to, "claude");
+        assert_eq!(events[0].message_id.as_deref(), Some(message_id.as_str()));
+
+        let messages = mempal_runtime::cowork::inbox::drain(&mempal_home, Tool::Claude, &repo)
+            .expect("drain claude inbox");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].from, "antigravity");
+        assert_eq!(messages[0].content, "handoff from antigravity");
+        assert_eq!(messages[0].message_id.as_deref(), Some(message_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn test_cowork_push_rejects_unknown_client_without_target_tool() {
+        let (tempdir, _db_path, server) = setup_server();
+        let (_mempal_home, repo, _guard) = setup_cowork_home(&tempdir).await;
+        let cwd = repo.to_string_lossy().into_owned();
+        *server.client_name.lock().expect("client_name lock") = Some("antigravity".to_string());
+
+        let err = server
+            .cowork_json_for_test(serde_json::json!({
+                "action": "push",
+                "cwd": cwd,
+                "content": "missing target"
+            }))
+            .await
+            .expect_err("unknown client without target_tool must fail");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("target_tool"),
+            "error must name target_tool, got: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cowork_rejects_self_push_and_removed_bus_actions() {
+        let (tempdir, _db_path, server) = setup_server();
+        let (_mempal_home, repo, _guard) = setup_cowork_home(&tempdir).await;
+        let cwd = repo.to_string_lossy().into_owned();
+        *server.client_name.lock().expect("client_name lock") = Some("claude-code".to_string());
+
+        let self_push_err = server
+            .cowork_json_for_test(serde_json::json!({
+                "action": "push",
+                "target_tool": "claude",
+                "cwd": cwd,
+                "content": "self push"
+            }))
+            .await
+            .expect_err("claude-to-claude self push must fail");
+        assert_eq!(self_push_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        let bus_err = server
+            .cowork_json_for_test(serde_json::json!({
+                "action": "register",
+                "cwd": cwd
+            }))
+            .await
+            .expect_err("removed bus action must fail");
+        assert_eq!(bus_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        let (_, valid_cowork) = bus_err
+            .message
+            .split_once("valid actions: ")
+            .unwrap_or_else(|| panic!("missing valid actions list: {}", bus_err.message));
+        assert_eq!(valid_cowork, "peek_partner, session_peek, push");
+    }
+
+    #[tokio::test]
+    async fn test_admin_status_omits_protocol_by_default_and_supports_opt_in() {
+        let (_tempdir, _db_path, server) = setup_server();
+
+        let default_out = server
+            .mempal_admin(Parameters(AdminToolRequest::default()))
+            .await
+            .expect("default status");
+        let default_wire = only_text(&call_result_of(default_out));
+        assert!(
+            default_wire.len() < 4096,
+            "default status wire payload is {} chars, must be < 4096",
+            default_wire.len()
+        );
+        let default_json: Value = serde_json::from_str(&default_wire).expect("default status json");
+        assert!(
+            default_json.get("memory_protocol").is_none(),
+            "default status must omit memory_protocol: {default_json}"
+        );
+        assert!(
+            default_json.get("aaak_spec").is_none(),
+            "default status must omit aaak_spec: {default_json}"
+        );
+
+        let opt_in_out = server
+            .mempal_admin(Parameters(AdminToolRequest {
+                action: None,
+                drawer_id: None,
+                include_protocol: Some(true),
+            }))
+            .await
+            .expect("opt-in status");
+        let opt_in_wire = only_text(&call_result_of(opt_in_out));
+        let opt_in_json: Value = serde_json::from_str(&opt_in_wire).expect("opt-in status json");
+        assert_eq!(
+            opt_in_json["memory_protocol"].as_str(),
+            Some(crate::core::protocol::MEMORY_PROTOCOL)
+        );
+        assert_eq!(
+            opt_in_json["aaak_spec"].as_str(),
+            Some(crate::aaak::generate_spec().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admin_rejects_removed_taxonomy_actions() {
+        let (_tempdir, _db_path, server) = setup_server();
+        let err = server
+            .admin_json_for_test(serde_json::json!({ "action": "taxonomy_list" }))
+            .await
+            .expect_err("removed taxonomy_list must fail");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        let (_, valid_admin) = err
+            .message
+            .split_once("valid actions: ")
+            .unwrap_or_else(|| panic!("missing valid actions list: {}", err.message));
+        assert_eq!(valid_admin, "status, doctor, delete");
     }
 
     #[tokio::test]
@@ -10892,46 +11280,6 @@ mod tests {
         let cwd = repo.to_string_lossy().into_owned();
         *server.client_name.lock().expect("client_name lock") = Some("claude-code".to_string());
 
-        let _ = server
-            .cowork_json_for_test(serde_json::json!({
-                "action": "register",
-                "cwd": cwd,
-                "agent_id": "claude-a",
-                "tool": "claude"
-            }))
-            .await
-            .expect("register claude-a");
-        let _ = server
-            .cowork_json_for_test(serde_json::json!({
-                "action": "register",
-                "cwd": cwd,
-                "agent_id": "codex-b",
-                "tool": "codex"
-            }))
-            .await
-            .expect("register codex-b");
-        let sent = server
-            .cowork_json_for_test(serde_json::json!({
-                "action": "send",
-                "cwd": cwd,
-                "from": "claude-a",
-                "to": ["codex-b"],
-                "message": "handoff ready"
-            }))
-            .await
-            .expect("send");
-        assert_eq!(sent["delivered"].as_array().map(Vec::len), Some(1));
-
-        let drained = server
-            .cowork_json_for_test(serde_json::json!({
-                "action": "drain",
-                "cwd": cwd,
-                "agent_id": "codex-b"
-            }))
-            .await
-            .expect("drain");
-        assert_eq!(drained["messages"].as_array().map(Vec::len), Some(1));
-
         let pushed = server
             .cowork_json_for_test(serde_json::json!({
                 "action": "push",
@@ -10968,7 +11316,7 @@ mod tests {
         assert_eq!(session["tool"].as_str(), Some("codex"));
         assert!(
             !db_path.exists(),
-            "cowork bus/push/peeks without capture must not open palace.db"
+            "cowork push/peeks must not open palace.db"
         );
     }
 
@@ -10989,13 +11337,20 @@ mod tests {
             .admin_json_for_test(serde_json::json!({}))
             .await
             .expect("default status");
-        let explicit_status = server.status_json_for_test().await.expect("old status");
+        let explicit_status = server.status_json_for_test().await.expect("slim status");
         assert_eq!(
             default_status["drawer_count"].as_i64(),
             Some(explicit_status.drawer_count)
         );
+        assert!(default_status.get("memory_protocol").is_none());
+        assert!(default_status.get("aaak_spec").is_none());
+
+        let opt_in_status = server
+            .admin_json_for_test(serde_json::json!({ "include_protocol": true }))
+            .await
+            .expect("opt-in status");
         assert_eq!(
-            default_status["memory_protocol"].as_str(),
+            opt_in_status["memory_protocol"].as_str(),
             Some(crate::core::protocol::MEMORY_PROTOCOL)
         );
 
@@ -11004,29 +11359,6 @@ mod tests {
             .await
             .expect("doctor");
         assert!(doctor["mcp"]["required_tools"].is_array());
-
-        let edited = server
-            .admin_json_for_test(serde_json::json!({
-                "action": "taxonomy_edit",
-                "wing": "mempal",
-                "room": "ops",
-                "keywords": ["doctor", "status"]
-            }))
-            .await
-            .expect("taxonomy_edit");
-        assert_eq!(edited["action"].as_str(), Some("edit"));
-
-        let listed = server
-            .admin_json_for_test(serde_json::json!({ "action": "taxonomy_list" }))
-            .await
-            .expect("taxonomy_list");
-        assert_eq!(listed["entries"].as_array().map(Vec::len), Some(1));
-
-        let fields = server
-            .admin_json_for_test(serde_json::json!({ "action": "field_taxonomy" }))
-            .await
-            .expect("field_taxonomy");
-        assert!(fields["entries"].as_array().is_some_and(|e| !e.is_empty()));
 
         let deleted = server
             .admin_json_for_test(serde_json::json!({
@@ -11129,10 +11461,7 @@ mod tests {
         let tools = server.tool_router.list_all();
         let cases: &[(&str, &str, &[&str], bool)] = &[
             ("mempal_context", "mode", CONTEXT_MODES, false),
-            ("mempal_knowledge", "action", KNOWLEDGE_ACTIONS, true),
-            ("mempal_graph", "action", GRAPH_ACTIONS, true),
             ("mempal_cowork", "action", COWORK_ACTIONS, true),
-            ("mempal_phase3", "action", PHASE3_ACTIONS, true),
             ("mempal_admin", "action", ADMIN_ACTIONS, false),
         ];
         for (tool_name, prop_name, expected_values, is_required) in cases {

@@ -38,7 +38,7 @@ mempal 借鉴 MemPalace 的设计理念（verbatim 存储、Wing/Room 结构、A
 
 ### 已完成的 Spec（P0-P28）
 
-> 下表是历史记录：P0-P117 行保留当时的 MCP 工具名；P121 起的现行工具名见下文「MCP 工具（9 个）」与 CHANGELOG 0.10.0 迁移表。
+> 下表是历史记录：P0-P121 行保留当时的 MCP 工具名；P122 起的现行工具名见下文「MCP 工具（6 个）」与 CHANGELOG 0.10.0 迁移表。
 
 | Spec | 状态 | 范围 |
 |------|------|------|
@@ -176,6 +176,7 @@ mempal 借鉴 MemPalace 的设计理念（verbatim 存储、Wing/Room 结构、A
 | `specs/p119-compact-read-payloads.spec.md` | 完成 | P119 compact read payloads：search/brief/context/resume 默认紧凑输出，`verbose=true` 恢复全字段；P7 五信号与 P110 `tunnel_hints` 改为仅 verbose 上线 |
 | `specs/p120-mcp-instructions-contract.spec.md` | 完成 | P120 MCP instructions 契约化：`instructions` 改为 ≤ 3,000 chars 的 WHEN→CALL→VERIFY/WRITE_GATE 短契约，完整 `MEMORY_PROTOCOL` 经 `mempal_admin` status 返回 |
 | `specs/p121-mcp-tool-consolidation.spec.md` | 完成 | P121 MCP 工具聚合：26 → 9 个域工具（`search/context/resume/ingest/knowledge/graph/cowork/phase3/admin`），破坏性发布 0.10.0，`tools/list` ≤ 15,000 chars |
+| `specs/p122-empirical-mcp-pruning.spec.md` | 完成 | P122 实证 MCP 裁剪与在线/离线分层：基于 3,506 次调用审计将在线 MCP 面收敛至 6 个高频工具（移除 `mempal_knowledge` / `mempal_graph` / `mempal_phase3` 与 `cowork_bus` / `taxonomy` 的 MCP 暴露，保留全部 CLI 与 schema v9），`mempal_ingest` 收敛为 8 参数纯 Evidence（静默忽略遗留治理字段），`mempal_context` 改为全 `field` 匹配且 `pack` 默认 `include_evidence=true`，`mempal_cowork(push)` 放行显式 `target_tool` 的非 Claude/Codex 客户端，`mempal_admin(status)` 默认精简并通过 `include_protocol=true` 按需返回完整协议，`tools/list` ≤ 6,500 chars，配套 `GLOSSARY.md` 与 ADR 0001 |
 
 ### 当前 Spec（草稿，未实现）
 
@@ -302,6 +303,7 @@ mempal 借鉴 MemPalace 的设计理念（verbatim 存储、Wing/Room 结构、A
 - `docs/plans/2026-12-12-p119-compact-read-payloads.md` — P119 compact read payloads（已完成）
 - `docs/plans/2026-12-12-p120-mcp-instructions-contract.md` — P120 MCP instructions 短契约（已完成）
 - `docs/plans/2026-12-12-p121-mcp-tool-consolidation.md` — P121 MCP 工具聚合 26 → 9（已完成）
+- `docs/plans/2026-12-12-p122-empirical-mcp-pruning.md` — P122 实证 MCP 裁剪与在线/离线分层 9 → 6（已完成）
 
 ### Spec 使用方式
 
@@ -320,23 +322,22 @@ agent-spec lint specs/p6-cowork-peek-and-decide.spec.md --min-score 0.7
 - **搜索结果强制带引用**：`SearchResult` 包含 `source_file`、`drawer_id`、`tunnel_hints`
 - **知识图谱**：triples 表已激活（手动 CRUD），支持时态验证
 - **隧道**：动态跨 Wing 链接发现，内联到搜索结果
-- **自描述协议**：ServerInfo.instructions 只下发 ≤ 3,000 chars 的 WHEN→CALL→VERIFY 短契约（P120）；完整 MEMORY_PROTOCOL（17 条规则）经 `mempal_admin`（`status`，默认动作）获取
+- **自描述协议**：ServerInfo.instructions（`MCP_INSTRUCTIONS`）只下发 ≤ 2,000 chars 的 WHEN→CALL→VERIFY/WRITE_GATE 短契约（P120/P122）；默认 `mempal_admin(action="status")` 返回精简状态，完整 `MEMORY_PROTOCOL` 与 `aaak_spec` 经 `mempal_admin(action="status", include_protocol=true)` 按需获取
 
-## MCP 工具（9 个）
+## MCP 工具（6 个）
 
-P121 起 MCP 面为 9 个域工具；多功能工具用 `action` 字段（`mempal_context` 用 `mode`）选择动作，旧的 26 个工具名已移除（无 alias），迁移表见 CHANGELOG 0.10.0。结果为单份紧凑 JSON text（P118，无 outputSchema）；`mempal_search` / `mempal_context` / `mempal_resume` 默认紧凑输出，`verbose=true` 恢复全字段（P119）。
+P122 起在线 MCP 面（Online MCP Surface）收敛为 6 个高频工具（`tools/list` ≤ 6,500 chars）；多功能工具用 `action` 字段（`mempal_context` 用 `mode`）选择动作，24 个历史/过渡 MCP 工具名已移除（无 alias），迁移表见 CHANGELOG 0.10.0。结果为单份紧凑 JSON text（P118，无 outputSchema）；`mempal_search` / `mempal_context` / `mempal_resume` 默认紧凑输出，`verbose=true` 恢复全字段（P119）。
 
 | 工具 | 说明 |
 |------|------|
-| `mempal_search` | 混合检索（BM25 + 向量 + RRF）+ 引用；`verbose=true` 追加 tunnel hints 与 AAAK 结构化 signals（P7/P110/P119） |
-| `mempal_context` | `mode=pack`（默认）：mind-model runtime context，按 `dao_tian -> dao_ren -> shu -> qi` 组装指导性 context pack；`dao_tian_limit` 默认 1；辅助 workflow/skill/tool 选择但不自动执行（P15/P16/P26/P44）。`mode=brief`：deterministic citation-first cognitive brief，不调用 LLM、不写 DB（P102） |
-| `mempal_resume` | 按模糊名解析项目并返回路径 + 最近决策 + in-flight candidate + 下一步（P109）；省略 `query` 则列出所有项目（wing + worktree 路径 + 计数 + 最近活动） |
-| `mempal_ingest` | 写记忆（支持 dry_run；P9-B 暴露 `lock_wait_ms`）；默认写 evidence drawer，knowledge-only 字段被拒并引导至 `mempal_knowledge` `distill`（P107） |
-| `mempal_knowledge` | 知识流水线：`distill`（从 evidence refs 创建 candidate，P22）/ `gate`（只读提升检查，P21）/ `policy`（只读阈值表，P27）/ `promote`（gate-enforced，P23）/ `demote`（evidence-backed，P23）/ `publish_anchor`（metadata-only outward publication，P25）；Phase-2 cards：`card_list` / `card_get` / `card_retrieve` / `card_events` / `card_gate` / `card_promote` / `card_demote`（P35/P40/P45） |
-| `mempal_graph` | 知识图谱 `kg_add` / `kg_query` / `kg_invalidate` / `kg_timeline` / `kg_stats`；跨 Wing 链接 `tunnel_discover` / `tunnel_list` / `tunnel_add` / `tunnel_delete` / `tunnel_follow`（P10）；离线矛盾检测 `fact_check`（SimilarNameConflict / RelationContradiction / StaleFact，P9） |
-| `mempal_cowork` | 协作：`push`（投递 ephemeral handoff 到 partner inbox，at-next-submit）、`peek_partner`（读 partner live session，可选 `cwd` 跨项目，P108）、`session_peek`（按 `tool + cwd` 显式读本地 session，P112），以及 concrete `agent_id` 总线 20 个动作：register/list/send/broadcast/drain/events/deliveries/ack/heartbeat/channel_set/channel_list/channel_send/tmux_peek/doctor/session_create/session_list/session_status/session_close/handoff/capture（P85-P96/P101） |
-| `mempal_phase3` | Phase-3 runtime adoption evidence：guidance/instrumentation_policy/prepare_record/capture/evaluator_advise/default_proposal/rollback_control/check_record/record_checked/review/readiness/analytics/record/list/stats/gate/research_validate_plan/research_ingest_plan（P60/P61/P63/P64/P65/P66/P68/P69/P72/P73/P74/P77/P79/P103） |
-| `mempal_admin` | `status`（缺省动作；状态 + 完整 MEMORY_PROTOCOL + AAAK spec）、`doctor`（release/install + MCP runtime 诊断，P99）、`taxonomy_list` / `taxonomy_edit`（Wing/Room 路由关键词）、`field_taxonomy`（只读 field 指引，P28）、`delete`（soft-delete + audit） |
+| `mempal_search` | 6 参数（`query` / `wing` / `room` / `top_k` / `with_neighbors` / `verbose`）：混合检索（BM25 + 向量 + RRF）+ 引用；默认紧凑输出，`verbose=true` 追加 `tunnel_hints` 与完整 AAAK 结构化 signals（P7/P110/P119/P122） |
+| `mempal_context` | 7 参数（`query` / `mode` [`pack\|brief`，默认 `pack`] / `cwd` / `include_evidence` / `include_cards` / `max_items` / `verbose`）：MCP 路径全 `field` 匹配且不输出 `distill_suggestions`。`mode=pack` 默认 `include_evidence=true`，按 `dao_tian -> dao_ren -> shu -> qi -> evidence` 组装 Context Pack（P15/P16/P26/P44/P122）；`mode=brief` 生成确定性 citation-first Cognitive Brief，不调用 LLM、不写 DB（P102/P122） |
+| `mempal_resume` | 4 参数（`query` / `evidence_limit` / `candidate_limit` / `verbose`）：按模糊名解析项目并返回路径 + 最近决策 + in-flight candidate + 下一步（P109）；省略 `query` 则列出所有项目（wing + worktree 路径 + 计数 + 最近活动） |
+| `mempal_ingest` | 8 参数纯 Evidence / Diary Rollup 写入（`content` / `wing` / `room` / `source` / `importance` / `diary_rollup` / `dry_run` / `cwd`；P9-B 暴露 `lock_wait_ms`）；静默忽略遗留治理字段并始终落为 `evidence` drawer，受治理知识创建统一走 CLI `mempal knowledge distill`（P11/P122） |
+| `mempal_cowork` | 3 动作 / 7 参数（`action` / `tool` / `target_tool` / `cwd` / `content` / `limit` / `since`）：`peek_partner`（只读 partner live session，可选 `cwd` 跨项目，P6/P108）、`session_peek`（按 `tool + cwd` 显式只读本地 session，P112）、`push`（投递 ephemeral Pair Handoff 到目标 inbox 并返回回执 `message_id`；Claude/Codex 自动推断对端并拒绝 self-push，Antigravity/Alma 等非 Claude/Codex 客户端显式传 `target_tool="claude"\|"codex"` 即可投递，P8/P116/P122） |
+| `mempal_admin` | 3 动作 / 3 参数（`action` / `drawer_id` / `include_protocol`）：`status`（缺省动作；默认返回 ~1KB 精简状态，`include_protocol=true` 时附带完整 `MEMORY_PROTOCOL` 与 `aaak_spec`，P120/P122）、`doctor`（binary/PATH/schema 与 6 工具在线 MCP 诊断，P98/P99/P122）、`delete`（soft-delete + audit） |
+
+离线治理面（Offline Governance Surface，保留完整 CLI 与 SQLite schema v9，不暴露于在线 MCP）：知识蒸馏/门控/晋升与卡片走 `mempal knowledge` / `mempal knowledge-card`，知识图谱/隧道/离线事实核查走 `mempal kg` / `mempal tunnels` / `mempal fact-check`，Phase-3 采纳证据与门控走 `mempal phase3`，多智能体 `agent_id` 总线走 `mempal cowork-*`，路由关键词与领域词表走 `mempal taxonomy` / `mempal field-taxonomy`。
 
 ## mempal 检索纪律
 
@@ -417,4 +418,4 @@ Dream 是 mempal 的"REM 睡眠"——短期 session 记忆被整理为长期项
 2. **Codex 侧依赖 `codex_hooks` feature flag**：shipped `codex-cli ≤ 0.120.0` 该 flag 处于 "under development" 且默认 `false`，此时 Codex runtime 完全忽略 `~/.codex/hooks.json`。`install-hooks` 检测到会打印 warning + 激活命令 `codex features enable codex_hooks`。
 3. **Codex TUI 进程启动时一次性缓存 config**：改完 `config.toml` 或 `hooks.json`（含 feature flag / install-hooks）后，必须完全退出并重启 Codex TUI；已在跑的进程拿不到新配置。
 4. **Claude Code 的 MCP server 是 session startup spawn**：`cargo install` 升级 mempal binary 后，Claude Code 还在用旧 MCP server 进程，**不认识新加的工具或动作**（如 `mempal_cowork` 的 `push` 动作）。升级后重启 Claude Code，MCP server 会 respawn 到新 binary。
-5. **`mempal_cowork action=push` 依赖 MCP `ClientInfo.name` 被识别为 Claude/Codex 家族之一**（`src/cowork/peek.rs` `Tool::from_str_ci`）：caller_tool 推断基于 MCP `ClientInfo.name`，是 self-push 拒绝和 `InboxMessage.from` 填写的前提。当前识别名单（0.3.1）：`claude` / `claude-code` / `claude_code` / `codex` / `codex-cli` / `codex_cli` / `codex-tui` / `codex-mcp-client`（Codex 实际发送的字符串，源自 `codex-rs/codex-mcp/src/mcp_connection_manager.rs:1458`）。其它 MCP 客户端名字不在此列表时即使显式传 `target_tool` 也会被拒；这不是 by-design scope 限制，只是当前只覆盖 Claude↔Codex pair，遇到新家族继续扩名单即可。
+5. **`mempal_cowork action=push` 客户端识别与显式 `target_tool`（P122 更新）**：当 MCP `ClientInfo.name` 匹配 Claude/Codex 家族（`claude` / `claude-code` / `claude_code` / `codex` / `codex-cli` / `codex_cli` / `codex-tui` / `codex-mcp-client`）时，省略 `target_tool` 会自动推断对端并继续拒绝同端 self-push；对于 Antigravity、Alma、Magpie bridge 等其它 MCP 客户端，只要显式传入 `target_tool`（`"claude"` 或 `"codex"`）即可投递并以清洗后的 `ClientInfo.name`（缺省 `"mcp-client"`）记录 `from`，仅在既无法识别客户端又省略 `target_tool` 时返回 `invalid_params`。

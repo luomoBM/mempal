@@ -8,7 +8,7 @@ use std::thread;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mempal::context::{ContextRequest, assemble_context};
+use mempal::context::{ContextRequest, assemble_context, assemble_context_with_vector};
 use mempal::core::anchor;
 use mempal::core::db::Database;
 use mempal::core::types::{
@@ -1184,8 +1184,10 @@ fn active_drawer_total(db: &Database) -> i64 {
 async fn test_context_distill_signal_suggests_dense_field() {
     let (tmp, db) = new_db();
     for index in 0..5 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
+        insert_fixture(
+            &db,
+            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
+        );
     }
     let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
         .await
@@ -1204,8 +1206,10 @@ async fn test_context_distill_signal_suggests_dense_field() {
 async fn test_context_distill_signal_skips_promoted_field() {
     let (tmp, db) = new_db();
     for index in 0..5 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
+        insert_fixture(
+            &db,
+            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
+        );
     }
     db.insert_drawer(&promoted_knowledge_in_field("drawer_auth_k", "auth"))
         .expect("insert promoted knowledge");
@@ -1306,8 +1310,10 @@ async fn test_context_distill_signal_empty_db_no_error() {
 fn test_cli_context_json_includes_distill_suggestions() {
     let (home, db) = setup_cli_home();
     for index in 0..5 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
+        insert_fixture(
+            &db,
+            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
+        );
     }
     let json = run_context_json(home.path(), "debug", &[]);
     let suggestions = json
@@ -1326,18 +1332,104 @@ fn test_cli_context_json_includes_distill_suggestions() {
 async fn test_mcp_context_response_includes_distill_suggestions() {
     let (_tmp, db, server) = setup_mcp_server();
     for index in 0..5 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
+        insert_fixture(
+            &db,
+            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
+        );
     }
-    let response = server
-        .context_json_for_test(json!({ "query": "debug" }))
+    let internal = server
+        .context_internal_for_test(json!({ "query": "debug" }))
         .await
-        .expect("mcp context");
+        .expect("internal context");
     assert!(
-        response
+        internal
             .distill_suggestions
             .iter()
             .any(|s| s.field == "auth"),
-        "MCP ContextResponse must expose the auth distill suggestion"
+        "ContextResponse DTO mapping preserves distill_suggestions when enabled"
     );
+    let online = server
+        .context_json_for_test(json!({ "query": "debug" }))
+        .await
+        .expect("online mcp context");
+    assert!(
+        online.distill_suggestions.is_empty(),
+        "P122: online MCP mempal_context disables distill_suggestions"
+    );
+}
+
+#[test]
+fn test_context_assembler_explicit_field_still_filters() {
+    let (tmp, db) = new_db();
+    let general_kn = promoted_knowledge_in_field("drawer_kn_general", "general");
+    let debugging_kn = promoted_knowledge_in_field("drawer_kn_debugging", "debugging");
+    let general_ev = evidence_in_field("drawer_ev_general", "general");
+    let debugging_ev = evidence_in_field("drawer_ev_debugging", "debugging");
+    for drawer in [&general_kn, &debugging_kn, &general_ev, &debugging_ev] {
+        insert_fixture(&db, drawer);
+    }
+
+    let mut general_card = knowledge_card(
+        "card_general",
+        KnowledgeTier::Shu,
+        KnowledgeStatus::Promoted,
+        "general card statement",
+    );
+    general_card.field = "general".to_string();
+    let mut debugging_card = knowledge_card(
+        "card_debugging",
+        KnowledgeTier::Shu,
+        KnowledgeStatus::Promoted,
+        "debugging card statement",
+    );
+    debugging_card.field = "debugging".to_string();
+    insert_card(&db, &general_card);
+    insert_card(&db, &debugging_card);
+
+    let mut explicit_req = default_request("promoted content", tmp.path());
+    explicit_req.field = "debugging".to_string();
+    explicit_req.include_evidence = true;
+    explicit_req.include_cards = true;
+    let explicit_pack =
+        assemble_context_with_vector(&db, explicit_req, &vector()).expect("explicit field");
+    let explicit_ids: Vec<&str> = explicit_pack
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .map(|i| i.drawer_id.as_str())
+        .collect();
+    assert_eq!(
+        explicit_ids,
+        vec![
+            "drawer_kn_debugging",
+            "card_debugging",
+            "drawer_ev_debugging"
+        ]
+    );
+
+    let mut wildcard_req = default_request("promoted content", tmp.path());
+    wildcard_req.field = "*".to_string();
+    wildcard_req.include_evidence = true;
+    wildcard_req.include_cards = true;
+    let wildcard_pack =
+        assemble_context_with_vector(&db, wildcard_req, &vector()).expect("wildcard field");
+    let wildcard_ids: Vec<&str> = wildcard_pack
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .map(|i| i.drawer_id.as_str())
+        .collect();
+    for expected in [
+        "drawer_kn_general",
+        "drawer_kn_debugging",
+        "card_general",
+        "card_debugging",
+        "drawer_ev_general",
+        "drawer_ev_debugging",
+    ] {
+        assert!(
+            wildcard_ids.contains(&expected),
+            "field=\"*\" must include {expected}, got {wildcard_ids:?}"
+        );
+    }
 }

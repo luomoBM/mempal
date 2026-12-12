@@ -590,7 +590,7 @@ fn test_migration_backfills_legacy_drawers_with_bootstrap_defaults() {
 async fn test_global_anchor_rejected_for_non_global_domain() {
     let (_tmp, _db, server) = setup_mcp_server();
     let error = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "repo-local note",
             "wing": "mempal",
             "memory_kind": "evidence",
@@ -913,7 +913,7 @@ async fn test_bootstrap_identity_separates_same_content_with_different_anchors()
     let (_tmp, db, server) = setup_mcp_server();
     let content = "Same content must remain anchor-local.";
     let first = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": content,
             "wing": "mempal",
             "room": "identity",
@@ -924,7 +924,7 @@ async fn test_bootstrap_identity_separates_same_content_with_different_anchors()
         .await
         .expect("first anchored evidence should succeed");
     let second = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": content,
             "wing": "mempal",
             "room": "identity",
@@ -1397,7 +1397,7 @@ async fn test_knowledge_drawer_keeps_statement_separate_from_content() {
     let content = "Start from a concrete reproduction, then isolate scope before patching.";
 
     let response = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": content,
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1431,7 +1431,7 @@ async fn test_knowledge_drawer_keeps_statement_separate_from_content() {
 async fn test_evidence_drawer_rejects_knowledge_only_fields() {
     let (_tmp, _db, server) = setup_mcp_server();
     let error = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Evidence should not carry knowledge governance metadata",
             "wing": "mempal",
             "memory_kind": "evidence",
@@ -1451,7 +1451,7 @@ async fn test_evidence_drawer_rejects_knowledge_only_fields() {
 async fn test_knowledge_drawer_requires_statement_and_supporting_refs() {
     let (_tmp, _db, server) = setup_mcp_server();
     let error = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Knowledge body without the bootstrap metadata contract",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1478,7 +1478,7 @@ async fn test_knowledge_drawer_requires_statement_and_supporting_refs() {
 async fn test_knowledge_drawer_rejects_non_drawer_supporting_refs() {
     let (_tmp, _db, server) = setup_mcp_server();
     let error = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Knowledge body with malformed refs",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1502,7 +1502,7 @@ async fn test_knowledge_drawer_rejects_non_drawer_other_ref_lists() {
     let (_tmp, _db, server) = setup_mcp_server();
     for field in ["counterexample_refs", "teaching_refs", "verification_refs"] {
         let error = server
-            .ingest_json_for_test(json!({
+            .ingest_internal_for_test(json!({
                 "content": format!("Knowledge body with malformed {field}"),
                 "wing": "mempal",
                 "memory_kind": "knowledge",
@@ -1527,7 +1527,7 @@ async fn test_knowledge_drawer_rejects_non_drawer_other_ref_lists() {
 async fn test_dao_tian_rejects_noncanonical_status() {
     let (_tmp, _db, server) = setup_mcp_server();
     let error = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Canonical epistemic policy",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1552,7 +1552,7 @@ async fn test_dao_tian_rejects_noncanonical_status() {
 async fn test_mcp_ingest_same_content_different_anchors_stays_distinct() {
     let (_tmp, db, server) = setup_mcp_server();
     let first = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Anchor-local memory body",
             "wing": "mempal",
             "memory_kind": "evidence",
@@ -1562,7 +1562,7 @@ async fn test_mcp_ingest_same_content_different_anchors_stays_distinct() {
         .await
         .expect("first ingest should succeed");
     let second = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Anchor-local memory body",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1593,7 +1593,7 @@ async fn test_mcp_ingest_same_content_different_anchors_stays_distinct() {
 async fn test_mcp_ingest_rejects_malformed_explicit_anchor() {
     let (_tmp, _db, server) = setup_mcp_server();
     let error = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Malformed explicit anchor",
             "wing": "mempal",
             "anchor_kind": "worktree",
@@ -1613,7 +1613,7 @@ async fn test_mcp_ingest_rejects_malformed_explicit_anchor() {
 async fn test_evidence_drawer_accepts_explicit_runtime_or_research_provenance() {
     let (_tmp, db, server) = setup_mcp_server();
     let runtime = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Runtime evidence body",
             "wing": "mempal",
             "memory_kind": "evidence",
@@ -1624,7 +1624,7 @@ async fn test_evidence_drawer_accepts_explicit_runtime_or_research_provenance() 
         .await
         .expect("runtime provenance evidence should succeed");
     let research = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Research evidence body",
             "wing": "mempal",
             "memory_kind": "evidence",
@@ -1750,7 +1750,7 @@ async fn test_non_git_cwd_falls_back_to_standalone_worktree_anchor() {
 async fn test_knowledge_drawer_gets_synthetic_knowledge_source_uri() {
     let (_tmp, db, server) = setup_mcp_server();
     let response = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Use source-backed verification before load-bearing claims.",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1776,7 +1776,7 @@ async fn test_knowledge_drawer_gets_synthetic_knowledge_source_uri() {
 async fn test_bootstrap_identity_ignores_ref_and_hint_order() {
     let (_tmp, _db, server) = setup_mcp_server();
     let first = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Order-insensitive bootstrap identity",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1800,7 +1800,7 @@ async fn test_bootstrap_identity_ignores_ref_and_hint_order() {
         .await
         .expect("first dry-run-ish identity request should succeed");
     let second = server
-        .ingest_json_for_test(json!({
+        .ingest_internal_for_test(json!({
             "content": "Order-insensitive bootstrap identity",
             "wing": "mempal",
             "memory_kind": "knowledge",
@@ -1911,7 +1911,7 @@ async fn test_search_filters_by_memory_kind_and_tier_without_rerank_changes() {
         .await
         .expect("unfiltered search should succeed");
     let knowledge_only = server
-        .search_json_for_test(json!({
+        .search_internal_for_test(json!({
             "query": "alpha",
             "wing": "mempal",
             "room": "bootstrap",
@@ -1921,7 +1921,7 @@ async fn test_search_filters_by_memory_kind_and_tier_without_rerank_changes() {
         .await
         .expect("knowledge-only search should succeed");
     let shu_only = server
-        .search_json_for_test(json!({
+        .search_internal_for_test(json!({
             "query": "alpha",
             "wing": "mempal",
             "room": "bootstrap",
@@ -2087,7 +2087,7 @@ async fn test_search_filters_by_domain_field_status_and_anchor_kind() {
     }
 
     let domain_results = server
-        .search_json_for_test(json!({
+        .search_internal_for_test(json!({
             "query": "domain focus",
             "wing": "mempal",
             "room": "bootstrap",
@@ -2097,7 +2097,7 @@ async fn test_search_filters_by_domain_field_status_and_anchor_kind() {
         .await
         .expect("domain-filtered search should succeed");
     let field_results = server
-        .search_json_for_test(json!({
+        .search_internal_for_test(json!({
             "query": "field focus",
             "wing": "mempal",
             "room": "bootstrap",
@@ -2107,7 +2107,7 @@ async fn test_search_filters_by_domain_field_status_and_anchor_kind() {
         .await
         .expect("field-filtered search should succeed");
     let status_results = server
-        .search_json_for_test(json!({
+        .search_internal_for_test(json!({
             "query": "status focus",
             "wing": "mempal",
             "room": "bootstrap",
@@ -2117,7 +2117,7 @@ async fn test_search_filters_by_domain_field_status_and_anchor_kind() {
         .await
         .expect("status-filtered search should succeed");
     let anchor_results = server
-        .search_json_for_test(json!({
+        .search_internal_for_test(json!({
             "query": "anchor focus",
             "wing": "mempal",
             "room": "bootstrap",

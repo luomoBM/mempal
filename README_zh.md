@@ -113,23 +113,22 @@ ignore 规则。它们会尊重 `.gitignore`、`.git/info/exclude`、全局 Git 
 `mempal ingest path/to/file --wing <W>` 即使在目录遍历时会被 ignore 规则跳过，
 仍然会导入这个文件。
 
-## MCP 服务器（9 个工具）
+## MCP 服务器（6 个工具）
 
-`mempal serve --mcp` 通过 Model Context Protocol 暴露 9 个域工具。多功能工具用 `action` 字段选择动作；每次返回单份紧凑 JSON 文本（`mempal_search` / `mempal_context` / `mempal_resume` 传 `verbose=true` 可取回完整字段）。
+`mempal serve --mcp` 通过 Model Context Protocol 暴露 6 个在线高频工具（`tools/list` ≤ 6,500 紧凑字符）。多功能工具用 `action` 字段（`mempal_context` 用 `mode`）选择动作；每次返回单份紧凑 JSON 文本（`mempal_search` / `mempal_context` / `mempal_resume` 传 `verbose=true` 可取回完整字段）。
 
 | 工具 | 用途 |
 |------|------|
-| `mempal_search` | 混合检索（BM25 + 向量 + RRF）+ 引用；默认紧凑输出，`verbose=true` 追加 tunnel 提示与 AAAK 结构化 signals |
-| `mempal_context` | mind-model context pack（`mode=pack`，默认）或确定性 citation-first brief（`mode=brief`） |
-| `mempal_resume` | 按模糊名解析项目，返回路径 + 最近决策 + 下一步；省略 `query` 则列出所有项目 |
-| `mempal_ingest` | 存记忆（可选 importance 0-5 + dry_run）；并发写入时返回 `lock_wait_ms` |
-| `mempal_knowledge` | 知识流水线：`distill` / `gate` / `policy` / `promote` / `demote` / `publish_anchor`，以及 Phase-2 card（`card_list` / `card_get` / `card_retrieve` / `card_events` / `card_gate` / `card_promote` / `card_demote`） |
-| `mempal_graph` | 知识图谱（`kg_add` / `kg_query` / `kg_invalidate` / `kg_timeline` / `kg_stats`）、tunnel（`tunnel_discover` / `tunnel_list` / `tunnel_add` / `tunnel_delete` / `tunnel_follow`）与 `fact_check` |
-| `mempal_cowork` | Agent 协作：partner `push` / `peek_partner` / `session_peek`，以及 concrete `agent_id` 总线（register、send、broadcast、drain、deliveries、ack、channel、session、handoff、capture 等） |
-| `mempal_phase3` | runtime adoption evidence、gate 与 research ingest 计划 |
-| `mempal_admin` | `status`（默认；状态 + 完整协议 + AAAK spec）、`doctor`、`taxonomy_list` / `taxonomy_edit`、`field_taxonomy`、`delete`（软删除 + 审计） |
+| `mempal_search` | 6 参数（`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`）：混合检索（BM25 + 向量 + RRF）+ 引用；默认紧凑输出，`verbose=true` 追加 tunnel 提示与 AAAK 结构化 signals |
+| `mempal_context` | 7 参数（`query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`）：MCP 全 `field` 匹配；Context Pack（`mode=pack`，默认，`include_evidence=true`）或确定性 citation-first Cognitive Brief（`mode=brief`） |
+| `mempal_resume` | 4 参数（`query`, `evidence_limit`, `candidate_limit`, `verbose`）：按模糊名解析项目，返回路径 + 最近决策 + 下一步；省略 `query` 则列出所有项目 |
+| `mempal_ingest` | 8 参数（`content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`）：写入纯 Evidence 或 Diary Rollup drawer（静默忽略遗留治理字段）；并发写入时返回 `lock_wait_ms` |
+| `mempal_cowork` | 3 动作（`peek_partner`, `session_peek`, `push`）、7 参数：只读 partner live session、显式按 `tool + cwd` 读本地 session、带回执投递 Pair Handoff（`push` 对 Claude/Codex 自动推断对端，第三方 MCP 客户端显式传 `target_tool` 即可投递） |
+| `mempal_admin` | 3 动作（`status` 默认, `doctor`, `delete`）、3 参数（`action`, `drawer_id`, `include_protocol`）：默认返回 ~1KB 精简状态（`include_protocol=true` 按需返回完整 `MEMORY_PROTOCOL` 与 `aaak_spec`）、运行时诊断与带审计软删除 |
 
-服务器在 MCP `initialize.instructions` 中只下发 ≤ 3,000 字符的 WHEN → CALL → VERIFY 短契约；完整 MEMORY_PROTOCOL（11 条行为规则）由 `mempal_admin`（`status`，默认动作）返回。从 0.9.x 升级请见 [CHANGELOG.md](CHANGELOG.md) 的迁移表。
+离线治理能力保留在 `mempal` CLI（不暴露于在线 MCP）：受治理知识流水线与卡片（`mempal knowledge`、`mempal knowledge-card`）、知识图谱/隧道/离线事实核查（`mempal kg`、`mempal tunnels`、`mempal fact-check`）、Phase-3 采纳证据与门控（`mempal phase3`）、多智能体 `agent_id` 总线（`mempal cowork-*`），以及路由与领域词表（`mempal taxonomy`、`mempal field-taxonomy`）。
+
+服务器在 MCP `initialize.instructions` 中只下发 ≤ 2,000 字符的 `WHEN -> CALL -> VERIFY / WRITE_GATE` 短契约（`MCP_INSTRUCTIONS`）；完整 `MEMORY_PROTOCOL` 与 `aaak_spec` 可通过 `mempal_admin(action="status", include_protocol=true)` 按需获取。从 0.9.x 升级请见 [CHANGELOG.md](CHANGELOG.md) 的迁移表。
 
 ## 记忆协议
 
@@ -140,13 +139,12 @@ mempal 通过自描述教 agent 这些规则：
 2. **断言前验证** — 陈述项目事实前先搜索
 3. **不确定时查询** — "我们为什么..."、"上次我们..."
 3a. **翻译为英文** — 非英文查询先翻译再搜索
-4. **决策后保存** — 保存理由，不仅是结果
+4. **决策后保存** — 以原始 evidence 保存理由，不仅是结果
 5. **引用一切** — 引用 drawer_id 和 source_file
 5a. **记日记** — session 结束时在 `wing="agent-diary"` 下记行为观察
 8. **Partner 感知** — 问 partner 当前状态用 `mempal_cowork` 的 `peek_partner`（live session），明确同工具/跨项目本地 session 用 `session_peek`，问已沉淀决策才用 `mempal_search`
-9. **决策沉淀** — `mempal_ingest` 只存已达成的硬决策；partner 参与时要把 partner 的关键贡献带进 drawer 正文
+9. **决策沉淀** — `mempal_ingest` 只存已达成的硬决策 evidence；partner 参与时要把 partner 的关键贡献带进 drawer 正文
 10. **COWORK PUSH** — `mempal_cowork` 的 `push` 动作是 SEND 原语，at-next-submit 交付、非实时；别用它做该 ingest 的事
-11. **入库前校验** — 在 ingest 含 entity 关系断言的决策前调 `mempal_graph` 的 `fact_check`，它抓相似名拼错、KG 关系矛盾、以及 `valid_to` 已过期的 stale fact
 
 ## 并发 Ingest 安全（P9-B）
 
@@ -160,7 +158,7 @@ mempal 通过自描述教 agent 这些规则：
 
 ## 离线事实核查（P9-A）
 
-`mempal_graph` 的 `fact_check` 动作（以及 CLI `mempal fact-check`）对一段文本在现有 KG `triples` + 最近 drawer 聚合的 entity registry 上做比对，标记三类确定性问题（不调 LLM、不走网络）：
+CLI 命令 `mempal fact-check` 对一段文本在现有 KG `triples` + 最近 drawer 聚合的 entity registry 上做比对，标记三类确定性问题（不调 LLM、不走网络）：
 
 | 问题类型 | 触发条件 |
 |----------|---------|
@@ -168,7 +166,7 @@ mempal 通过自描述教 agent 这些规则：
 | `RelationContradiction` | 文本断言的 predicate 与 KG 中同 `(subject, object)` 的现存 triple 在不兼容字典中 |
 | `StaleFact` | 文本断言的三元组在 KG 中 `valid_to < now`（Unix 秒） |
 
-文本 → 三元组当前支持三种窄模式："X is Y's ROLE"、"X works at / for Y"、"X is [the|a|an] ROLE of Y"。不认得的句型静默返回空，倾向少报不多报。协议 Rule 11 指导 agent 在 ingest 含实体关系断言的决策前跑一次。完整契约见 `specs/p9-fact-checker.spec.md`。
+文本 → 三元组当前支持三种窄模式："X is Y's ROLE"、"X works at / for Y"、"X is [the|a|an] ROLE of Y"。不认得的句型静默返回空，倾向少报不多报。事实核查属于离线 CLI 治理面，供人工或 dream 维护知识图谱时使用。完整契约见 `specs/p9-fact-checker.spec.md`。
 
 ## 检索架构
 

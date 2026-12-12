@@ -411,6 +411,15 @@ fn dedup_anchors(anchors: Vec<AnchorCandidate>) -> Vec<AnchorCandidate> {
         .collect()
 }
 
+fn optional_field_filter(field: &str) -> Option<String> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn search_context_candidates(
     db: &Database,
     query: CandidateQuery<'_>,
@@ -418,7 +427,7 @@ fn search_context_candidates(
     let filters = SearchFilters {
         memory_kind: Some(memory_kind_slug(&query.memory_kind).to_string()),
         domain: Some(domain_slug(&query.anchor.domain).to_string()),
-        field: Some(query.request.field.clone()),
+        field: optional_field_filter(&query.request.field),
         tier: query.tier.as_ref().map(tier_slug).map(str::to_string),
         status: query.status.as_ref().map(status_slug).map(str::to_string),
         anchor_kind: Some(anchor_kind_slug(&query.anchor.anchor_kind).to_string()),
@@ -488,7 +497,7 @@ fn append_card_context_items(
                     tier: Some(tier.clone()),
                     status: Some(status.clone()),
                     domain: Some(anchor.domain.clone()),
-                    field: Some(request.field.clone()),
+                    field: optional_field_filter(&request.field),
                     anchor_kind: Some(anchor.anchor_kind.clone()),
                     anchor_id: Some(anchor.anchor_id.clone()),
                 })
