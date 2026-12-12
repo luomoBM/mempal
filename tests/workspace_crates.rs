@@ -340,3 +340,149 @@ fn test_p114_publishable_crates_and_root_package_are_preserved() {
         );
     }
 }
+
+const REMOVED_TOOL_NAMES: &[&str] = &[
+    "mempal_brief",
+    "mempal_projects",
+    "mempal_knowledge_distill",
+    "mempal_knowledge_gate",
+    "mempal_knowledge_policy",
+    "mempal_knowledge_promote",
+    "mempal_knowledge_demote",
+    "mempal_knowledge_publish_anchor",
+    "mempal_knowledge_cards",
+    "mempal_kg",
+    "mempal_tunnels",
+    "mempal_fact_check",
+    "mempal_cowork_bus",
+    "mempal_cowork_push",
+    "mempal_peek_partner",
+    "mempal_session_peek",
+    "mempal_status",
+    "mempal_doctor",
+    "mempal_taxonomy",
+    "mempal_field_taxonomy",
+    "mempal_delete",
+];
+
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        let mut entries = fs::read_dir(path)
+            .expect("read dir")
+            .map(|entry| entry.expect("dir entry").path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for entry in entries {
+            collect_files(&entry, out);
+        }
+    } else if path.is_file() {
+        out.push(path.to_path_buf());
+    }
+}
+
+fn removed_tool_names_in(line: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while let Some(offset) = line[index..].find("mempal_") {
+        let start = index + offset;
+        let mut end = start + "mempal_".len();
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        let token = &line[start..end];
+        if let Some(name) = REMOVED_TOOL_NAMES.iter().find(|name| **name == token) {
+            found.push(*name);
+        }
+        index = end;
+    }
+    found
+}
+
+#[test]
+fn test_live_docs_use_only_new_tool_names() {
+    let root = workspace_root();
+    let mut files = vec![
+        root.join("README.md"),
+        root.join("README_zh.md"),
+        root.join("AGENTS.md"),
+        root.join("CLAUDE.md"),
+        root.join("docs/COWORK-RUNBOOK.md"),
+        root.join("docs/MAINTENANCE-RUNBOOK.md"),
+        root.join("docs/usage.md"),
+    ];
+    collect_files(&root.join("hooks"), &mut files);
+    collect_files(&root.join(".claude/skills/run-mempal"), &mut files);
+
+    let mut offenders = Vec::new();
+    for file in files {
+        let content = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        let is_agent_doc = matches!(
+            file.file_name().and_then(|name| name.to_str()),
+            Some("AGENTS.md" | "CLAUDE.md")
+        );
+        for (number, line) in content.lines().enumerate() {
+            // The completed-spec table and plan list in AGENTS.md / CLAUDE.md are
+            // historical records of P0-P117 and keep the tool names of their time.
+            if is_agent_doc && (line.starts_with("| `specs/") || line.starts_with("- `docs/plans/"))
+            {
+                continue;
+            }
+            for name in removed_tool_names_in(line) {
+                offenders.push(format!("{}:{}: {name}", file.display(), number + 1));
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "removed MCP tool names found in live docs:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn test_workspace_members_share_release_version() {
+    const RELEASE_VERSION: &str = "0.10.0";
+    let root = workspace_root();
+    let root_manifest = read_manifest(root.join("Cargo.toml"));
+    let members = root_manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml::Value::as_array)
+        .expect("workspace members")
+        .iter()
+        .map(|value| value.as_str().expect("member string").to_string())
+        .collect::<Vec<_>>();
+    assert!(members.len() >= 8, "root plus seven crates expected");
+
+    let version_of = |manifest: &toml::Value| {
+        manifest
+            .get("package")
+            .and_then(|package| package.get("version"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+    };
+    assert_eq!(version_of(&root_manifest).as_deref(), Some(RELEASE_VERSION));
+
+    for member in &members {
+        let manifest = read_manifest(root.join(member).join("Cargo.toml"));
+        assert_eq!(
+            version_of(&manifest).as_deref(),
+            Some(RELEASE_VERSION),
+            "{member} package version"
+        );
+        let deps = manifest.get("dependencies").and_then(toml::Value::as_table);
+        for (name, dep) in deps.into_iter().flatten() {
+            if !name.starts_with("mempal-") {
+                continue;
+            }
+            assert_eq!(
+                dep.get("version").and_then(toml::Value::as_str),
+                Some(RELEASE_VERSION),
+                "{member} dependency {name} version"
+            );
+        }
+    }
+}

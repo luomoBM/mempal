@@ -296,30 +296,36 @@ fn test_delete_explicit_tunnel_soft_delete() {
 async fn test_add_and_list_explicit_tunnel() {
     let (_tmp, _db, server) = setup_mcp_server();
     let add = server
-        .tunnels_json_for_test(json!({
-            "action": "add",
+        .graph_json_for_test(json!({
+            "action": "tunnel_add",
             "left": {"wing": "mempal", "room": "auth"},
             "right": {"wing": "robrix2", "room": "matrix-routing"},
             "label": "both handle user auth"
         }))
         .await
         .expect("add explicit tunnel");
-    let tunnel_id = add.tunnels[0].tunnel_id.clone();
+    let tunnel_id = add["tunnels"][0]["tunnel_id"]
+        .as_str()
+        .expect("tunnel_id")
+        .to_string();
 
     let list = server
-        .tunnels_json_for_test(json!({
-            "action": "list",
+        .graph_json_for_test(json!({
+            "action": "tunnel_list",
             "wing": "mempal",
             "kind": "explicit"
         }))
         .await
         .expect("list explicit tunnels");
 
-    assert_eq!(list.tunnels.len(), 1);
-    assert_eq!(list.tunnels[0].tunnel_id, tunnel_id);
-    assert_eq!(list.tunnels[0].kind, "explicit");
+    assert_eq!(list["tunnels"].as_array().map(Vec::len), Some(1));
     assert_eq!(
-        list.tunnels[0].label.as_deref(),
+        list["tunnels"][0]["tunnel_id"].as_str(),
+        Some(tunnel_id.as_str())
+    );
+    assert_eq!(list["tunnels"][0]["kind"].as_str(), Some("explicit"));
+    assert_eq!(
+        list["tunnels"][0]["label"].as_str(),
         Some("both handle user auth")
     );
 }

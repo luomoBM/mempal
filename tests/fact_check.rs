@@ -1,4 +1,4 @@
-//! Integration tests for P9-A fact checker (mempal_fact_check MCP tool + CLI).
+//! Integration tests for P9-A fact checker (mempal_graph action=fact_check MCP tool + CLI).
 
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -228,7 +228,7 @@ fn collect_used_message_ids(
 /// Resolve ~/.mempal using the HOME env var. Matches the existing
 /// `expand_home` pattern at src/main.rs:949-957. Used by both the CLI
 /// subcommands (cowork-drain / cowork-status / cowork-install-hooks)
-/// and the MCP server handler (mempal_cowork_push).
+/// and the MCP server handler (mempal_cowork action=push).
 ///
 /// No `dirs` crate dependency — P8 explicitly promises zero new runtime deps.
 pub fn mempal_home() -> PathBuf {

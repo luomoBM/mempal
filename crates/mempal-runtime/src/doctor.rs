@@ -6,12 +6,47 @@ use serde::Serialize;
 
 use crate::core::db::CURRENT_SCHEMA_VERSION;
 
-pub const REQUIRED_MCP_TOOLS: &[&str] = &[
-    "mempal_context",
-    "mempal_brief",
-    "mempal_phase3",
-    "mempal_session_peek",
-    "mempal_cowork_bus",
+pub const REQUIRED_MCP_TOOLS: &[&str] = &["mempal_context", "mempal_phase3", "mempal_cowork"];
+
+pub const CONTEXT_MODES: &[&str] = &["pack", "brief"];
+
+pub const KNOWLEDGE_ACTIONS: &[&str] = &[
+    "distill",
+    "gate",
+    "policy",
+    "promote",
+    "demote",
+    "publish_anchor",
+    "card_list",
+    "card_get",
+    "card_retrieve",
+    "card_events",
+    "card_gate",
+    "card_promote",
+    "card_demote",
+];
+
+pub const GRAPH_ACTIONS: &[&str] = &[
+    "kg_add",
+    "kg_query",
+    "kg_invalidate",
+    "kg_timeline",
+    "kg_stats",
+    "tunnel_discover",
+    "tunnel_list",
+    "tunnel_add",
+    "tunnel_delete",
+    "tunnel_follow",
+    "fact_check",
+];
+
+pub const ADMIN_ACTIONS: &[&str] = &[
+    "status",
+    "doctor",
+    "taxonomy_list",
+    "taxonomy_edit",
+    "field_taxonomy",
+    "delete",
 ];
 
 pub const PHASE3_ACTIONS: &[&str] = &[
@@ -56,7 +91,12 @@ pub const COWORK_BUS_ACTIONS: &[&str] = &[
     "session_close",
     "handoff",
     "capture",
+    "push",
+    "peek_partner",
+    "session_peek",
 ];
+
+pub const COWORK_ACTIONS: &[&str] = COWORK_BUS_ACTIONS;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {

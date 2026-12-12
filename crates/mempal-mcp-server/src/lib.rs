@@ -6,6 +6,7 @@ pub use mempal_runtime::{
     knowledge_distill, knowledge_gate, knowledge_lifecycle, projects, search,
 };
 
+mod output;
 mod server;
 mod tools;
 

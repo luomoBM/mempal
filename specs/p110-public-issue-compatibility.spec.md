@@ -33,7 +33,10 @@ and stricter MCP clients such as opencode.
 - MCP `StatusResponse` schema avoids unsigned integer JSON Schema formats for
   fields exposed to clients that warn on `uint32` / `uint64`.
 - MCP `SearchResultDto.tunnel_hints` is always serialized, even when empty, so
-  the response shape matches the tool output schema.
+  the response shape matches the tool output schema. (Amended by P119: after
+  P118 removed `outputSchema`, always-on-wire `tunnel_hints` in MCP
+  `mempal_search` applies in `verbose=true` mode; default compact mode prunes
+  empty nested arrays while `SearchResultDto` itself still serializes the field.)
 
 ## Boundaries
 

@@ -6,6 +6,88 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps introduce new features, PATCH bumps are bug-fix only).
 
+## [0.10.0] — 2026-12-12
+
+**Breaking release: the MCP surface shrinks from 26 tools to 9 domain tools
+(P118-P121).** Old tool names are removed outright: no aliases and no legacy
+profile. Update agent rules, prompts, and client allow-lists that reference them.
+CLI subcommands, storage, and schema (v9) are unchanged; no DB migration.
+
+Measured on a live `mempal serve --mcp` probe: `tools/list` drops from 83,024 to
+at most 15,000 compact chars, and the pushed `instructions` from 21,915 to at
+most 3,000 chars.
+
+### Changed
+
+- **Single text payload, no `outputSchema` (P118).** Every tool result is one
+  compact JSON text content block; `structuredContent` is no longer sent and the
+  tools advertise no `outputSchema`. Input schemas are compressed. Tool results
+  were previously sent twice (text + structured).
+- **Compact read payloads by default (P119).** `mempal_search`, `mempal_context`
+  (including `mode=brief`) and `mempal_resume` prune `null`, empty arrays and
+  empty objects, round `similarity` to 3 decimals, hoist the per-query `route`
+  to the top level, and shrink brief summary counts. Pass `verbose=true` to get
+  the exact pre-0.10 field set. Behavior change to note:
+  - The P7 five AAAK-derived signals (`entities` / `topics` / `flags` /
+    `emotions` / `importance_stars`) now ship in full only in verbose mode; in
+    compact mode `topics` is dropped and empty signals are omitted.
+  - The P110 always-on-wire `tunnel_hints` now holds only in verbose mode.
+  - `drawer_id` and `source_file` are never removed.
+- **Short instructions contract (P120).** MCP `instructions` is now a short
+  (at most 3,000 chars) `WHEN -> CALL -> VERIFY / WRITE_GATE` contract instead of
+  the full 21,915-char `MEMORY_PROTOCOL`. The full protocol is still returned by
+  `mempal_admin` (action `status`, the default).
+- **26 tools consolidated into 9 (P121).** Actions are selected with an `action`
+  field (plus `mode` on `mempal_context`). Missing fields return `invalid_params`
+  of the form `<tool> action=<action> requires: <field>, ...`; an unknown action
+  lists the valid ones. Write gates are unchanged: `promote` / `card_promote`
+  still require a passing gate, `demote` still requires evidence refs, and the
+  dry-run defaults of distill, publish_anchor, capture and phase3 `execute` are
+  unchanged.
+- Workspace crates and internal path dependencies bumped to 0.10.0.
+
+### Migration: old tool -> new tool + action
+
+| Old tool | New tool | Action / parameter |
+|----------|----------|--------------------|
+| `mempal_search` | `mempal_search` | unchanged (add `verbose=true` for the old full shape) |
+| `mempal_ingest` | `mempal_ingest` | unchanged |
+| `mempal_phase3` | `mempal_phase3` | unchanged (same 18 actions) |
+| `mempal_context` | `mempal_context` | `mode=pack` (default) |
+| `mempal_brief` | `mempal_context` | `mode=brief` |
+| `mempal_resume` | `mempal_resume` | `query` required to resolve a project |
+| `mempal_projects` | `mempal_resume` | omit `query` |
+| `mempal_knowledge_distill` | `mempal_knowledge` | `action=distill` |
+| `mempal_knowledge_gate` | `mempal_knowledge` | `action=gate` |
+| `mempal_knowledge_policy` | `mempal_knowledge` | `action=policy` |
+| `mempal_knowledge_promote` | `mempal_knowledge` | `action=promote` |
+| `mempal_knowledge_demote` | `mempal_knowledge` | `action=demote` |
+| `mempal_knowledge_publish_anchor` | `mempal_knowledge` | `action=publish_anchor` |
+| `mempal_knowledge_cards` (list) | `mempal_knowledge` | `action=card_list` |
+| `mempal_knowledge_cards` (get) | `mempal_knowledge` | `action=card_get` |
+| `mempal_knowledge_cards` (retrieve) | `mempal_knowledge` | `action=card_retrieve` |
+| `mempal_knowledge_cards` (events) | `mempal_knowledge` | `action=card_events` |
+| `mempal_knowledge_cards` (gate) | `mempal_knowledge` | `action=card_gate` |
+| `mempal_knowledge_cards` (promote) | `mempal_knowledge` | `action=card_promote` |
+| `mempal_knowledge_cards` (demote) | `mempal_knowledge` | `action=card_demote` |
+| `mempal_kg` (add / query / invalidate / timeline / stats) | `mempal_graph` | `action=kg_add` / `kg_query` / `kg_invalidate` / `kg_timeline` / `kg_stats` |
+| `mempal_tunnels` (discover / list / add / delete / follow) | `mempal_graph` | `action=tunnel_discover` / `tunnel_list` / `tunnel_add` / `tunnel_delete` / `tunnel_follow` |
+| `mempal_fact_check` | `mempal_graph` | `action=fact_check` |
+| `mempal_cowork_bus` | `mempal_cowork` | same 20 action names (`register`, `list`, `send`, `broadcast`, `drain`, `events`, `deliveries`, `ack`, `heartbeat`, `channel_set`, `channel_list`, `channel_send`, `tmux_peek`, `doctor`, `session_create`, `session_list`, `session_status`, `session_close`, `handoff`, `capture`) |
+| `mempal_cowork_push` | `mempal_cowork` | `action=push` |
+| `mempal_peek_partner` | `mempal_cowork` | `action=peek_partner` |
+| `mempal_session_peek` | `mempal_cowork` | `action=session_peek` |
+| `mempal_status` | `mempal_admin` | `action=status` (default when `action` is omitted) |
+| `mempal_doctor` | `mempal_admin` | `action=doctor` |
+| `mempal_taxonomy` (list / edit) | `mempal_admin` | `action=taxonomy_list` / `taxonomy_edit` |
+| `mempal_field_taxonomy` | `mempal_admin` | `action=field_taxonomy` |
+| `mempal_delete` | `mempal_admin` | `action=delete` |
+
+Result: `mempal_search`, `mempal_context`, `mempal_resume`, `mempal_ingest`,
+`mempal_knowledge`, `mempal_graph`, `mempal_cowork`, `mempal_phase3`,
+`mempal_admin`. Restart MCP clients after upgrading so they respawn the server
+and re-read `tools/list`.
+
 ## [0.8.0] — 2026-07-08
 
 Feature release covering the post-0.7.0 public compatibility and agent runtime

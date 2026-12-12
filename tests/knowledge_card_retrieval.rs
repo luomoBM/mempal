@@ -349,20 +349,23 @@ async fn test_mcp_knowledge_cards_retrieve_action() {
     );
 
     let response = server
-        .knowledge_cards_json_for_test(json!({
-            "action": "retrieve",
+        .knowledge_json_for_test(json!({
+            "action": "card_retrieve",
             "query": "alpha mcp",
             "top_k": 3,
             "cwd": tmp.path().to_string_lossy()
         }))
         .await
-        .expect("mcp retrieve");
+        .expect("mcp card_retrieve");
 
-    assert_eq!(response.retrieved.len(), 1);
-    assert_eq!(response.retrieved[0].card.id, "card_mcp");
+    assert_eq!(response["retrieved"].as_array().map(Vec::len), Some(1));
     assert_eq!(
-        response.retrieved[0].evidence_citations[0].evidence_drawer_id,
-        "drawer_ev_mcp"
+        response["retrieved"][0]["card"]["id"].as_str(),
+        Some("card_mcp")
+    );
+    assert_eq!(
+        response["retrieved"][0]["evidence_citations"][0]["evidence_drawer_id"].as_str(),
+        Some("drawer_ev_mcp")
     );
 }
 

@@ -9,7 +9,7 @@
 
 Coding agent 的项目记忆工具。单二进制，`cargo install mempal`，10 秒内带出处找回历史决策。
 
-最新版本：**v0.9.1**（2026-08-19）。
+最新版本：**v0.10.0**（2026-12-12）。
 
 ## 做什么
 
@@ -28,7 +28,7 @@ Agent 写代码 → 提交 → mempal 保存决策上下文
 ## 快速开始
 
 ```bash
-cargo install mempal --version 0.9.1 --locked
+cargo install mempal --version 0.10.0 --locked
 
 mempal init ~/code/myapp
 mempal ingest ~/code/myapp --wing myapp
@@ -39,7 +39,7 @@ mempal wake-up
 启用 REST 支持：
 
 ```bash
-cargo install mempal --version 0.9.1 --locked --features rest
+cargo install mempal --version 0.10.0 --locked --features rest
 ```
 
 从源码 checkout 安装：
@@ -113,31 +113,29 @@ ignore 规则。它们会尊重 `.gitignore`、`.git/info/exclude`、全局 Git 
 `mempal ingest path/to/file --wing <W>` 即使在目录遍历时会被 ignore 规则跳过，
 仍然会导入这个文件。
 
-## MCP 服务器（10 个工具）
+## MCP 服务器（9 个工具）
 
-`mempal serve --mcp` 通过 Model Context Protocol 暴露：
+`mempal serve --mcp` 通过 Model Context Protocol 暴露 9 个域工具。多功能工具用 `action` 字段选择动作；每次返回单份紧凑 JSON 文本（`mempal_search` / `mempal_context` / `mempal_resume` 传 `verbose=true` 可取回完整字段）。
 
 | 工具 | 用途 |
 |------|------|
-| `mempal_status` | 状态 + 协议 + AAAK spec（首次调用即教会 agent） |
-| `mempal_search` | 混合检索 + tunnel 提示 + 引用 + P7 的 AAAK 结构化 signals |
+| `mempal_search` | 混合检索（BM25 + 向量 + RRF）+ 引用；默认紧凑输出，`verbose=true` 追加 tunnel 提示与 AAAK 结构化 signals |
+| `mempal_context` | mind-model context pack（`mode=pack`，默认）或确定性 citation-first brief（`mode=brief`） |
+| `mempal_resume` | 按模糊名解析项目，返回路径 + 最近决策 + 下一步；省略 `query` 则列出所有项目 |
 | `mempal_ingest` | 存记忆（可选 importance 0-5 + dry_run）；并发写入时返回 `lock_wait_ms` |
-| `mempal_delete` | 软删除 + 审计 |
-| `mempal_taxonomy` | 路由关键词管理 |
-| `mempal_kg` | 知识图谱：add/query/invalidate/timeline/stats |
-| `mempal_tunnels` | 跨 Wing room 发现 |
-| `mempal_peek_partner` | 读 partner agent 当前 session（Claude ↔ Codex），纯只读 |
-| `mempal_session_peek` | 按明确 `tool + cwd` 读取本地 Claude/Codex session，支持同工具跨项目读取 |
-| `mempal_cowork_push` | 向 partner agent inbox 投递短消息（at-next-submit 交付） |
-| `mempal_fact_check` | 离线矛盾检测（相似名 / 关系对立 / 时态失效，纯本地无 LLM） |
+| `mempal_knowledge` | 知识流水线：`distill` / `gate` / `policy` / `promote` / `demote` / `publish_anchor`，以及 Phase-2 card（`card_list` / `card_get` / `card_retrieve` / `card_events` / `card_gate` / `card_promote` / `card_demote`） |
+| `mempal_graph` | 知识图谱（`kg_add` / `kg_query` / `kg_invalidate` / `kg_timeline` / `kg_stats`）、tunnel（`tunnel_discover` / `tunnel_list` / `tunnel_add` / `tunnel_delete` / `tunnel_follow`）与 `fact_check` |
+| `mempal_cowork` | Agent 协作：partner `push` / `peek_partner` / `session_peek`，以及 concrete `agent_id` 总线（register、send、broadcast、drain、deliveries、ack、channel、session、handoff、capture 等） |
+| `mempal_phase3` | runtime adoption evidence、gate 与 research ingest 计划 |
+| `mempal_admin` | `status`（默认；状态 + 完整协议 + AAAK spec）、`doctor`、`taxonomy_list` / `taxonomy_edit`、`field_taxonomy`、`delete`（软删除 + 审计） |
 
-服务器在 MCP `initialize.instructions` 中嵌入 MEMORY_PROTOCOL（11 条行为规则），任何 MCP 客户端自动接收。
+服务器在 MCP `initialize.instructions` 中只下发 ≤ 3,000 字符的 WHEN → CALL → VERIFY 短契约；完整 MEMORY_PROTOCOL（11 条行为规则）由 `mempal_admin`（`status`，默认动作）返回。从 0.9.x 升级请见 [CHANGELOG.md](CHANGELOG.md) 的迁移表。
 
 ## 记忆协议
 
 mempal 通过自描述教 agent 这些规则：
 
-0. **首次设置** — 调用 `mempal_status` 发现 wing 名称
+0. **首次设置** — 调用 `mempal_admin`（status）发现 wing 名称
 1. **唤醒** — 不同客户端有不同的预加载机制
 2. **断言前验证** — 陈述项目事实前先搜索
 3. **不确定时查询** — "我们为什么..."、"上次我们..."
@@ -145,10 +143,10 @@ mempal 通过自描述教 agent 这些规则：
 4. **决策后保存** — 保存理由，不仅是结果
 5. **引用一切** — 引用 drawer_id 和 source_file
 5a. **记日记** — session 结束时在 `wing="agent-diary"` 下记行为观察
-8. **Partner 感知** — 问 partner 当前状态用 `mempal_peek_partner`（live session），明确同工具/跨项目本地 session 用 `mempal_session_peek`，问已沉淀决策才用 `mempal_search`
+8. **Partner 感知** — 问 partner 当前状态用 `mempal_cowork` 的 `peek_partner`（live session），明确同工具/跨项目本地 session 用 `session_peek`，问已沉淀决策才用 `mempal_search`
 9. **决策沉淀** — `mempal_ingest` 只存已达成的硬决策；partner 参与时要把 partner 的关键贡献带进 drawer 正文
-10. **COWORK PUSH** — `mempal_cowork_push` 是 SEND 原语，at-next-submit 交付、非实时；别用它做该 ingest 的事
-11. **入库前校验** — 在 ingest 含 entity 关系断言的决策前调 `mempal_fact_check`，它抓相似名拼错、KG 关系矛盾、以及 `valid_to` 已过期的 stale fact
+10. **COWORK PUSH** — `mempal_cowork` 的 `push` 动作是 SEND 原语，at-next-submit 交付、非实时；别用它做该 ingest 的事
+11. **入库前校验** — 在 ingest 含 entity 关系断言的决策前调 `mempal_graph` 的 `fact_check`，它抓相似名拼错、KG 关系矛盾、以及 `valid_to` 已过期的 stale fact
 
 ## 并发 Ingest 安全（P9-B）
 
@@ -162,7 +160,7 @@ mempal 通过自描述教 agent 这些规则：
 
 ## 离线事实核查（P9-A）
 
-`mempal_fact_check`（以及 CLI `mempal fact-check`）对一段文本在现有 KG `triples` + 最近 drawer 聚合的 entity registry 上做比对，标记三类确定性问题（不调 LLM、不走网络）：
+`mempal_graph` 的 `fact_check` 动作（以及 CLI `mempal fact-check`）对一段文本在现有 KG `triples` + 最近 drawer 聚合的 entity registry 上做比对，标记三类确定性问题（不调 LLM、不走网络）：
 
 | 问题类型 | 触发条件 |
 |----------|---------|

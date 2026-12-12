@@ -60,7 +60,7 @@ checkout as the machine's `mempal` — the one MCP clients spawn:
 
 ```bash
 cargo install --path . --locked --force
-mempal doctor    # expect current_version=0.9.1 and no PATH warning
+mempal doctor    # expect current_version=0.10.0 and no PATH warning
 ```
 
 Then restart the MCP client (see Gotchas: long-lived clients keep the old

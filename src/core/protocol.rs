@@ -1,6 +1,6 @@
 #![warn(clippy::all)]
 
-pub use mempal_mcp_protocol::{DEFAULT_IDENTITY_HINT, MEMORY_PROTOCOL};
+pub use mempal_mcp_protocol::{DEFAULT_IDENTITY_HINT, MCP_INSTRUCTIONS, MEMORY_PROTOCOL};
 
 #[cfg(test)]
 mod tests {
@@ -17,12 +17,12 @@ mod tests {
             "MEMORY_PROTOCOL must include Rule 9 DECISION CAPTURE"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_peek_partner"),
-            "MEMORY_PROTOCOL must mention the mempal_peek_partner tool"
+            MEMORY_PROTOCOL.contains("mempal_cowork with action=\"peek_partner\""),
+            "MEMORY_PROTOCOL must mention mempal_cowork action=peek_partner"
         );
         assert!(
-            MEMORY_PROTOCOL.contains("mempal_session_peek"),
-            "MEMORY_PROTOCOL must mention the mempal_session_peek tool"
+            MEMORY_PROTOCOL.contains("action=\"session_peek\""),
+            "MEMORY_PROTOCOL must mention mempal_cowork action=session_peek"
         );
         assert!(
             MEMORY_PROTOCOL.contains("same-tool") && MEMORY_PROTOCOL.contains("cwd"),
