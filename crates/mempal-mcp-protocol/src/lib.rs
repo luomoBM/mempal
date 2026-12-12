@@ -190,7 +190,7 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    When one project has more than two agent instances (e.g. claude-main,
    codex-a, codex-b), use the offline `mempal cowork-*` CLI subcommands
    (`cowork-register`, `cowork-agents`, `cowork-send`, `cowork-broadcast`,
-   `cowork-drain-agent`, `cowork-events`, `cowork-deliveries`, `cowork-ack`,
+   `cowork-agent-drain`, `cowork-events`, `cowork-deliveries`, `cowork-ack`,
    `cowork-heartbeat`, `cowork-channel-set`, `cowork-channels`,
    `cowork-channel-send`, `cowork-tmux-peek`, `cowork-doctor`,
    `cowork-session-create`, `cowork-sessions`, `cowork-session-status`,
@@ -649,5 +649,9 @@ mod tests {
             !MEMORY_PROTOCOL.contains("fact_check"),
             "MEMORY_PROTOCOL must not mandate calling MCP fact_check"
         );
+        assert!(MEMORY_PROTOCOL.contains("cowork-agent-drain"));
+        assert!(!MEMORY_PROTOCOL.contains("cowork-drain-agent"));
+        assert!(MEMORY_PROTOCOL.contains("cowork-channels"));
+        assert!(MEMORY_PROTOCOL.contains("mempal kg"));
     }
 }

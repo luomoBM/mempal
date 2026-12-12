@@ -2007,3 +2007,52 @@ fn test_cli_maintenance_runbook_rejects_invalid_format() {
     assert!(stderr(&output).contains("unknown format"));
     assert!(!home.path().join(".mempal").exists());
 }
+
+#[test]
+fn test_cli_cowork_channels_lists_channels_plain_and_json() {
+    let home = TempDir::new().expect("home");
+    let repo = setup_repo(&home, "channels-list-proj");
+    let repo_str = repo.to_str().expect("utf8 repo path");
+
+    let empty = run_mempal(&home, &["cowork-channels", "--cwd", repo_str]);
+    assert_success(&empty);
+    assert!(stdout(&empty).contains("no channels"), "{}", stdout(&empty));
+
+    register(&home, &repo, "claude-main", "claude");
+    register(&home, &repo, "codex-a", "codex");
+    register(&home, &repo, "codex-b", "codex");
+
+    let set = run_mempal(
+        &home,
+        &[
+            "cowork-channel-set",
+            "--channel",
+            "review",
+            "--agent",
+            "codex-a",
+            "--agent",
+            "codex-b",
+            "--cwd",
+            repo_str,
+        ],
+    );
+    assert_success(&set);
+
+    let plain = run_mempal(&home, &["cowork-channels", "--cwd", repo_str]);
+    assert_success(&plain);
+    let plain_out = stdout(&plain);
+    assert!(plain_out.contains("review"), "{plain_out}");
+    assert!(plain_out.contains("codex-a,codex-b"), "{plain_out}");
+
+    let json_out = run_mempal(
+        &home,
+        &["cowork-channels", "--cwd", repo_str, "--format", "json"],
+    );
+    assert_success(&json_out);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("channels json");
+    let arr = parsed.as_array().expect("channels array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["channel"].as_str(), Some("review"));
+    assert_eq!(arr[0]["agents"], serde_json::json!(["codex-a", "codex-b"]));
+}

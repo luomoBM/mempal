@@ -347,3 +347,64 @@ fn test_cli_fact_check_from_stdin() {
     assert!(stdout.contains("\"relation_contradiction\""), "{stdout}");
     assert!(stdout.contains("\"husband_of\""), "{stdout}");
 }
+
+#[test]
+fn test_cli_kg_invalidate_marks_triple_expired() {
+    let (tmp, db) = setup_cli_db();
+    insert_triple_active(&db, "Alice", "owns", "AuthService");
+    insert_triple_active(&db, "Bob", "owns", "BillingService");
+    let alice_id = mempal::core::utils::build_triple_id("Alice", "owns", "AuthService");
+    let bob_id = mempal::core::utils::build_triple_id("Bob", "owns", "BillingService");
+    drop(db);
+
+    let first = Command::new(mempal_bin())
+        .args(["kg", "invalidate", &alice_id])
+        .env("HOME", tmp.path())
+        .output()
+        .expect("run mempal kg invalidate");
+    assert!(
+        first.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        first_out.contains(&format!("triple {alice_id} invalidated")),
+        "{first_out}"
+    );
+
+    let second = Command::new(mempal_bin())
+        .args(["kg", "invalidate", &alice_id])
+        .env("HOME", tmp.path())
+        .output()
+        .expect("re-run mempal kg invalidate");
+    assert!(second.status.success());
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        second_out.contains("not found or already invalidated"),
+        "{second_out}"
+    );
+
+    let custom = Command::new(mempal_bin())
+        .args(["kg", "invalidate", &bob_id, "--valid-to", "1700000000"])
+        .env("HOME", tmp.path())
+        .output()
+        .expect("run mempal kg invalidate --valid-to");
+    assert!(
+        custom.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&custom.stderr)
+    );
+
+    let reopened = Database::open(&tmp.path().join(".mempal/palace.db")).expect("reopen db");
+    let active = reopened
+        .query_triples(None, None, None, true)
+        .expect("active triples");
+    assert!(
+        active.is_empty(),
+        "both triples must be inactive: {active:?}"
+    );
+    let bob_timeline = reopened.timeline_for_entity("Bob").expect("bob timeline");
+    assert_eq!(bob_timeline.len(), 1);
+    assert_eq!(bob_timeline[0].valid_to.as_deref(), Some("1700000000"));
+}

@@ -70,32 +70,6 @@ pub const PHASE3_ACTIONS: &[&str] = &[
     "research_ingest_plan",
 ];
 
-pub const COWORK_BUS_ACTIONS: &[&str] = &[
-    "register",
-    "list",
-    "send",
-    "broadcast",
-    "drain",
-    "events",
-    "deliveries",
-    "ack",
-    "heartbeat",
-    "channel_set",
-    "channel_list",
-    "channel_send",
-    "tmux_peek",
-    "doctor",
-    "session_create",
-    "session_list",
-    "session_status",
-    "session_close",
-    "handoff",
-    "capture",
-    "push",
-    "peek_partner",
-    "session_peek",
-];
-
 pub const COWORK_ACTIONS: &[&str] = &["peek_partner", "session_peek", "push"];
 
 #[derive(Debug, Clone, Serialize)]

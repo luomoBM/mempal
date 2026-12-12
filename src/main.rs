@@ -451,6 +451,13 @@ enum Commands {
         #[arg(long)]
         cwd: PathBuf,
     },
+    /// List registered multi-agent bus channels and their members.
+    CoworkChannels {
+        #[arg(long)]
+        cwd: PathBuf,
+        #[arg(long, default_value = "plain")]
+        format: String,
+    },
     /// Send one message to all current members of a channel.
     CoworkChannelSend {
         #[arg(long)]
@@ -635,6 +642,11 @@ enum KgCommands {
         object: Option<String>,
         #[arg(long)]
         all: bool,
+    },
+    Invalidate {
+        triple_id: String,
+        #[arg(long)]
+        valid_to: Option<String>,
     },
     Timeline {
         entity: String,
@@ -1395,6 +1407,9 @@ async fn run() -> Result<()> {
         } => {
             return cowork_channel_set_command(channel, agent, cwd);
         }
+        Commands::CoworkChannels { cwd, format } => {
+            return cowork_channels_command(cwd, format);
+        }
         Commands::CoworkChannelSend {
             from,
             channel,
@@ -1698,6 +1713,7 @@ async fn run() -> Result<()> {
         | Commands::CoworkDeliveries { .. }
         | Commands::CoworkHeartbeat { .. }
         | Commands::CoworkChannelSet { .. }
+        | Commands::CoworkChannels { .. }
         | Commands::CoworkChannelSend { .. }
         | Commands::CoworkTmuxPeek { .. }
         | Commands::CoworkPeek { .. }
@@ -5833,6 +5849,32 @@ fn kg_command(db: &Database, command: KgCommands) -> Result<()> {
                 println!("\n{} triple(s)", triples.len());
             }
         }
+        KgCommands::Invalidate {
+            triple_id,
+            valid_to,
+        } => {
+            let invalidated = match valid_to.as_deref().map(str::trim) {
+                None => db
+                    .invalidate_triple(&triple_id)
+                    .context("failed to invalidate triple")?,
+                Some("") => bail!("--valid-to must not be empty"),
+                Some(ts) => {
+                    let affected = db
+                        .conn()
+                        .execute(
+                            "UPDATE triples SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
+                            (ts, triple_id.as_str()),
+                        )
+                        .context("failed to invalidate triple")?;
+                    affected > 0
+                }
+            };
+            if invalidated {
+                println!("triple {triple_id} invalidated");
+            } else {
+                println!("triple {triple_id} not found or already invalidated");
+            }
+        }
         KgCommands::Timeline { entity } => {
             let triples = db
                 .timeline_for_entity(&entity)
@@ -6478,6 +6520,39 @@ fn cowork_channel_set_command(channel: String, agents: Vec<String>, cwd: PathBuf
     Ok(())
 }
 
+fn cowork_channels_command(cwd: PathBuf, format: String) -> Result<()> {
+    use mempal::cowork::bus;
+    use mempal::cowork::inbox;
+
+    if !matches!(format.as_str(), "plain" | "json") {
+        bail!("unknown format: {format}");
+    }
+    let mempal_home = inbox::mempal_home();
+    let channels = bus::list_channels(&mempal_home, &cwd)?;
+    match format.as_str() {
+        "plain" => {
+            if channels.is_empty() {
+                println!("no channels registered");
+            } else {
+                for record in channels {
+                    println!(
+                        "channel {} agents={} updated_at={}",
+                        record.channel,
+                        record.agents.join(","),
+                        record.updated_at
+                    );
+                }
+            }
+            Ok(())
+        }
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(&channels)?);
+            Ok(())
+        }
+        _ => unreachable!("format validated"),
+    }
+}
+
 fn cowork_channel_send_command(
     from: String,
     channel: String,
@@ -6904,12 +6979,15 @@ fn cowork_drain_command(
         if messages.is_empty() {
             return Ok(());
         }
-        let partner = target_tool
+        // `default_partner` serves only as fallback for legacy lines with an
+        // empty `from`; `inbox::format_plain` honors `InboxMessage.from` so
+        // third-party MCP senders (e.g. `antigravity`) keep attribution.
+        let default_partner = target_tool
             .partner()
             .ok_or("target has no partner (auto)")?;
         let out = match format.as_str() {
-            "plain" => inbox::format_plain(partner, &messages),
-            "codex-hook-json" => inbox::format_codex_hook_json(partner, &messages)?,
+            "plain" => inbox::format_plain(default_partner, &messages),
+            "codex-hook-json" => inbox::format_codex_hook_json(default_partner, &messages)?,
             _ => unreachable!("format validated before drain"),
         };
         // Explicit write_all + flush: `print!` is line-buffered and the
@@ -7683,5 +7761,53 @@ mod tests {
         let fallback = expand_home_with_home("~/palace.db", None);
         assert_ne!(fallback, PathBuf::from("~/palace.db"));
         assert_eq!(fallback, PathBuf::from(".").join("palace.db"));
+    }
+
+    #[test]
+    fn test_cli_kg_invalidate_and_cowork_channels_parse() {
+        run_cli_parse_test(|| {
+            let kg = Cli::command()
+                .try_get_matches_from([
+                    "mempal",
+                    "kg",
+                    "invalidate",
+                    "triple_abc",
+                    "--valid-to",
+                    "1799999999",
+                ])
+                .expect("kg invalidate must parse");
+            let (_, kg_sub) = kg.subcommand().expect("kg subcommand");
+            let (inv_name, inv_sub) = kg_sub.subcommand().expect("invalidate subcommand");
+            assert_eq!(inv_name, "invalidate");
+            assert_eq!(
+                inv_sub.get_one::<String>("triple_id").map(String::as_str),
+                Some("triple_abc")
+            );
+            assert_eq!(
+                inv_sub.get_one::<String>("valid_to").map(String::as_str),
+                Some("1799999999")
+            );
+
+            let channels = Cli::command()
+                .try_get_matches_from([
+                    "mempal",
+                    "cowork-channels",
+                    "--cwd",
+                    "/tmp/project",
+                    "--format",
+                    "json",
+                ])
+                .expect("cowork-channels must parse");
+            let (name, sub) = channels.subcommand().expect("cowork-channels subcommand");
+            assert_eq!(name, "cowork-channels");
+            assert_eq!(
+                sub.get_one::<PathBuf>("cwd"),
+                Some(&PathBuf::from("/tmp/project"))
+            );
+            assert_eq!(
+                sub.get_one::<String>("format").map(String::as_str),
+                Some("json")
+            );
+        });
     }
 }

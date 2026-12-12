@@ -357,6 +357,7 @@ pub fn push(
     push_message(mempal_home, caller, target, cwd, content, pushed_at, None)
 }
 
+// Internal inbox writer keeps positional arguments aligned with `push` / `push_with_receipt`.
 #[allow(clippy::too_many_arguments)]
 fn push_message(
     mempal_home: &Path,
@@ -381,6 +382,7 @@ fn push_message(
     )
 }
 
+// Internal label-attributed inbox writer shared by `push_message` and `push_from_client_with_receipt`.
 #[allow(clippy::too_many_arguments)]
 fn push_message_from_label(
     mempal_home: &Path,
@@ -490,19 +492,51 @@ pub fn drain(
     Ok(messages)
 }
 
+fn message_sender<'a>(msg: &'a InboxMessage, default_sender: &'a str) -> &'a str {
+    let trimmed = msg.from.trim();
+    if trimmed.is_empty() {
+        default_sender
+    } else {
+        trimmed
+    }
+}
+
 /// Format drained messages as plain text for prepend-to-prompt hooks.
+///
+/// Uses `InboxMessage.from` when messages originate from non-default senders
+/// (e.g. third-party MCP clients), keeping single-partner (`claude`/`codex`)
+/// output byte-identical and tagging mixed-sender batches per line.
 pub fn format_plain(from: Tool, messages: &[InboxMessage]) -> String {
     if messages.is_empty() {
         return String::new();
     }
+    let default_sender = from.dir_name();
+    let mut unique_senders: Vec<&str> = Vec::new();
+    for msg in messages {
+        let sender = message_sender(msg, default_sender);
+        if !unique_senders.contains(&sender) {
+            unique_senders.push(sender);
+        }
+    }
+    let multi_sender = unique_senders.len() > 1;
+    let header_from = unique_senders.join(", ");
     let mut out = format!(
         "[Partner inbox from {} ({} message{} since last check):]\n",
-        from.dir_name(),
+        header_from,
         messages.len(),
         if messages.len() == 1 { "" } else { "s" }
     );
     for msg in messages {
-        out.push_str(&format!("- {}: {}\n", msg.pushed_at, msg.content));
+        if multi_sender {
+            out.push_str(&format!(
+                "- {} [{}]: {}\n",
+                msg.pushed_at,
+                message_sender(msg, default_sender),
+                msg.content
+            ));
+        } else {
+            out.push_str(&format!("- {}: {}\n", msg.pushed_at, msg.content));
+        }
     }
     out.push_str("[End partner inbox]\n");
     out
@@ -1111,5 +1145,21 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].from, "antigravity-worker");
         assert_eq!(drained[1].from, "mcp-client");
+
+        let formatted = format_plain(Tool::Codex, &drained);
+        assert!(
+            formatted.starts_with(
+                "[Partner inbox from antigravity-worker, mcp-client (2 messages since last check):]\n"
+            ),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("[antigravity-worker]: first note"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("[mcp-client]: fallback note"),
+            "{formatted}"
+        );
     }
 }

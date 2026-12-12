@@ -1603,6 +1603,8 @@ pub struct ScopeCount {
     pub drawer_count: i64,
 }
 
+// Retained as internal offline taxonomy DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TaxonomyRequest {
     pub action: String,
@@ -1611,12 +1613,16 @@ pub struct TaxonomyRequest {
     pub keywords: Option<Vec<String>>,
 }
 
+// Retained as internal offline taxonomy DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TaxonomyResponse {
     pub action: String,
     pub entries: Vec<TaxonomyEntryDto>,
 }
 
+// Retained as internal offline taxonomy DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TaxonomyEntryDto {
     pub wing: String,
@@ -1960,6 +1966,8 @@ pub struct CoworkPushResponse {
     pub message_id: String,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CoworkBusRequest {
     /// Action to execute. P85+ uses one MCP tool so agents do not need many
@@ -2077,6 +2085,8 @@ pub struct CoworkBusRequest {
     pub execute: Option<bool>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusResponse {
     pub action: String,
@@ -2093,6 +2103,8 @@ pub struct CoworkBusResponse {
     pub capture: Option<CoworkBusCaptureDto>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusAgentDto {
     pub agent_id: String,
@@ -2109,6 +2121,8 @@ pub struct CoworkBusAgentDto {
     pub pending_bytes: u64,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusDeliveryDto {
     pub message_id: String,
@@ -2122,6 +2136,8 @@ pub struct CoworkBusDeliveryDto {
     pub channel: Option<String>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusMessageDto {
     pub pushed_at: String,
@@ -2131,6 +2147,8 @@ pub struct CoworkBusMessageDto {
     pub channel: Option<String>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusEventDto {
     pub event_id: String,
@@ -2146,6 +2164,8 @@ pub struct CoworkBusEventDto {
     pub details: std::collections::BTreeMap<String, String>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusDeliveryStatusDto {
     pub message_id: String,
@@ -2162,6 +2182,8 @@ pub struct CoworkBusDeliveryStatusDto {
     pub acked_by: Option<String>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusChannelDto {
     pub channel: String,
@@ -2169,6 +2191,8 @@ pub struct CoworkBusChannelDto {
     pub updated_at: String,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusTmuxPeekDto {
     pub agent_id: String,
@@ -2178,6 +2202,8 @@ pub struct CoworkBusTmuxPeekDto {
     pub content: String,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusDoctorDto {
     pub status: String,
@@ -2197,6 +2223,8 @@ pub struct CoworkBusDoctorDto {
     pub tmux: Vec<CoworkBusTmuxProbeDto>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusTmuxProbeDto {
     pub agent_id: String,
@@ -2205,6 +2233,8 @@ pub struct CoworkBusTmuxProbeDto {
     pub detail: Option<String>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusSessionDto {
     pub session_id: String,
@@ -2218,6 +2248,8 @@ pub struct CoworkBusSessionDto {
     pub updated_at: String,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusHandoffDto {
     pub filters: CoworkBusHandoffFiltersDto,
@@ -2227,6 +2259,8 @@ pub struct CoworkBusHandoffDto {
     pub recent_events: Vec<CoworkBusEventDto>,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusHandoffFiltersDto {
     pub thread_id: Option<String>,
@@ -2236,6 +2270,8 @@ pub struct CoworkBusHandoffFiltersDto {
     pub limit: usize,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusHandoffAgentDto {
     pub agent_id: String,
@@ -2245,6 +2281,8 @@ pub struct CoworkBusHandoffAgentDto {
     pub pending_count: usize,
 }
 
+// Retained as internal offline cowork-bus DTOs for domain unit tests per ADR 0001.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkBusCaptureDto {
     pub writes: bool,

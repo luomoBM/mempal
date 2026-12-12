@@ -358,17 +358,6 @@ impl MempalMcpServer {
             .map(|response| response.0)
     }
 
-    pub async fn cowork_bus_json_for_test(
-        &self,
-        value: Value,
-    ) -> std::result::Result<CoworkBusResponse, ErrorData> {
-        let request = serde_json::from_value(value)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        self.mempal_cowork_bus(Parameters(request))
-            .await
-            .map(|response| response.0)
-    }
-
     pub async fn admin_json_for_test(&self, value: Value) -> std::result::Result<Value, ErrorData> {
         let request = serde_json::from_value(value)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
@@ -514,17 +503,6 @@ impl MempalMcpServer {
         &self,
     ) -> std::result::Result<FieldTaxonomyResponse, ErrorData> {
         self.mempal_field_taxonomy()
-            .await
-            .map(|response| response.0)
-    }
-
-    pub async fn taxonomy_json_for_test(
-        &self,
-        value: Value,
-    ) -> std::result::Result<TaxonomyResponse, ErrorData> {
-        let request = serde_json::from_value(value)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        self.mempal_taxonomy(Parameters(request))
             .await
             .map(|response| response.0)
     }
@@ -3324,6 +3302,8 @@ impl MempalMcpServer {
         }))
     }
 
+    // Retained as an internal offline handler for domain unit tests per ADR 0001.
+    #[allow(dead_code)]
     async fn mempal_taxonomy(
         &self,
         Parameters(request): Parameters<TaxonomyRequest>,
@@ -3766,6 +3746,8 @@ impl MempalMcpServer {
         }))
     }
 
+    // Retained as an internal offline handler for domain unit tests per ADR 0001.
+    #[allow(dead_code)]
     async fn mempal_cowork_bus(
         &self,
         Parameters(request): Parameters<CoworkBusRequest>,
@@ -4340,6 +4322,8 @@ fn current_rfc3339() -> String {
     crate::cowork::peek::format_rfc3339(UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
 }
 
+// Retained for internal offline `mempal_cowork_bus` domain unit tests per ADR 0001.
+#[allow(dead_code)]
 fn required_bus_field(
     value: Option<String>,
     field: &str,
@@ -4350,6 +4334,8 @@ fn required_bus_field(
     })
 }
 
+// Retained for internal offline `mempal_cowork_bus` domain unit tests per ADR 0001.
+#[allow(dead_code)]
 fn bus_error_to_mcp(error: BusError) -> ErrorData {
     match error {
         BusError::InvalidAgentId(_)

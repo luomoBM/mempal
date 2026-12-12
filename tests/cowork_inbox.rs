@@ -921,3 +921,98 @@ fn cowork_install_hooks_heals_stale_codex_drain_entry() {
         "unrelated UserPromptSubmit hook must be preserved"
     );
 }
+
+#[test]
+fn cli_cowork_drain_preserves_third_party_sender_attribution() {
+    use mempal::cowork::inbox::push_from_client_with_receipt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let mempal_home = fake_home.join(".mempal");
+    fs::create_dir_all(&mempal_home).expect("create mempal home");
+    let repo = setup_repo(&tmp, "third-party-handoff");
+
+    push_from_client_with_receipt(
+        &mempal_home,
+        None,
+        "antigravity",
+        Tool::Claude,
+        &repo,
+        "schema verified, ready for final review".into(),
+        "2026-12-12T10:00:00Z".into(),
+    )
+    .expect("third-party push");
+
+    let single = Command::new(mempal_bin())
+        .args([
+            "cowork-drain",
+            "--target",
+            "claude",
+            "--cwd",
+            repo.to_str().expect("utf8 repo"),
+            "--format",
+            "plain",
+        ])
+        .env("HOME", &fake_home)
+        .output()
+        .expect("run cowork-drain plain");
+    assert!(single.status.success());
+    let single_out = String::from_utf8(single.stdout).expect("utf8");
+    assert!(
+        single_out.starts_with("[Partner inbox from antigravity (1 message since last check):]\n"),
+        "expected antigravity attribution, got: {single_out}"
+    );
+    assert!(!single_out.contains("from codex"), "{single_out}");
+    assert!(
+        single_out.contains("- 2026-12-12T10:00:00Z: schema verified, ready for final review\n"),
+        "{single_out}"
+    );
+
+    // Mixed batch: Claude + Antigravity -> Codex inbox via codex-hook-json.
+    push(
+        &mempal_home,
+        Tool::Claude,
+        Tool::Codex,
+        &repo,
+        "claude note".into(),
+        "2026-12-12T10:01:00Z".into(),
+    )
+    .expect("claude push");
+    push_from_client_with_receipt(
+        &mempal_home,
+        None,
+        "antigravity",
+        Tool::Codex,
+        &repo,
+        "antigravity note".into(),
+        "2026-12-12T10:02:00Z".into(),
+    )
+    .expect("antigravity push");
+
+    let mixed = Command::new(mempal_bin())
+        .args([
+            "cowork-drain",
+            "--target",
+            "codex",
+            "--cwd",
+            repo.to_str().expect("utf8 repo"),
+            "--format",
+            "codex-hook-json",
+        ])
+        .env("HOME", &fake_home)
+        .output()
+        .expect("run cowork-drain codex-hook-json");
+    assert!(mixed.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&mixed.stdout).expect("hook json");
+    let ctx = envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(
+        ctx.starts_with(
+            "[Partner inbox from claude, antigravity (2 messages since last check):]\n"
+        ),
+        "expected mixed sender header, got: {ctx}"
+    );
+    assert!(ctx.contains("[claude]: claude note"), "{ctx}");
+    assert!(ctx.contains("[antigravity]: antigravity note"), "{ctx}");
+}
