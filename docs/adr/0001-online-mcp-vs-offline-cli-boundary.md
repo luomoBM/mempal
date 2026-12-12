@@ -1,0 +1,16 @@
+# Separate Online Fast-Path MCP Surface from Offline CLI Governance
+
+An 8-month empirical audit of 6,077 coding-agent sessions (3,506 real MCP calls across Claude Code, Codex, Antigravity, and Alma) showed that 99%+ of effective online calls are **Evidence** capture, hybrid retrieval, project resume, and live Claude↔Codex session peeking, while exposing offline governance schemas (`knowledge`, `graph`/`fact_check`, `phase3`, `cowork_bus`, `taxonomy`) on MCP produced zero real adoption, 264 hollow `fact_check` calls, and 146 `mempal_ingest` parameter validation failures. We restrict the **Online MCP Surface** to 6 lean tools (`mempal_search`, `mempal_context`, `mempal_resume`, `mempal_ingest`, `mempal_cowork`, `mempal_admin`) dedicated to raw **Evidence**, retrieval, and pair awareness, while keeping **Governed Knowledge** lifecycle, knowledge graph/tunnels/fact-check, multi-agent bus, taxonomy, and Phase-3 governance exclusively in the **Offline Governance Surface** (`mempal` CLI and maintenance/dream workflows) over the unchanged SQLite schema v9.
+
+## Considered Options
+
+- **Full CLI-to-MCP parity (status quo through P121's 9 domain tools)**: Kept `mempal_knowledge`, `mempal_graph`, `mempal_phase3`, 20 `cowork_bus` actions, `taxonomy`, and 16 mind-model governance fields on `mempal_ingest` inside every session's `tools/list`. Rejected because it wastes ~8.8K chars of schema budget per handshake, invites LLMs to hallucinate governance fields like `status: "active"` during ordinary evidence writes, and contradicts P80's rule that knowledge promotion is human-gated offline work.
+- **Aggressive 5-tool MCP surface (dropping `mempal_context` and `push`)**: Would remove `mempal_context` (`pack`/`brief`) and `Pair Handoff` (`push`) based purely on raw call counts. Rejected because `mempal_context`'s low yield was caused by a fixable code defect (defaulting `WHERE field = 'general'` blinded 33.5% of the **Palace** and `include_evidence=false` returned empty packs on cold-start projects) and `push` adds only ~150 chars to complete the live Claude↔Codex peek/handoff loop.
+- **Selected: 6-tool Online MCP Surface + full Offline Governance Surface**: Retains `mempal_search`, `mempal_context` (`pack`/`brief`, matching all fields and defaulting `include_evidence=true`), `mempal_resume`, evidence-only `mempal_ingest`, 3-action `mempal_cowork` (`peek_partner`/`session_peek`/`push`), and 3-action `mempal_admin` (`status`/`doctor`/`delete` with opt-in `include_protocol`).
+
+## Consequences
+
+- Eliminates schema-induced governance errors on `mempal_ingest` and protocol-driven hollow `fact_check` loops.
+- Shrinks `tools/list` from 14,033 chars (P121) to `<= 6,500` chars (>= 92% below the 83,024 baseline) and default `status` responses from ~30KB to ~1KB (~97% reduction).
+- Distilling/promoting **Governed Knowledge**, managing triples/explicit tunnels, running multi-agent cowork bus sessions, and inspecting Phase-3 adoption must be invoked via the `mempal` CLI or `/dream` maintenance workflows rather than ad-hoc MCP calls during coding turns.
+- Zero database migration and zero deletion of runtime or CLI capabilities; any offline domain can be re-exposed later if empirical workflow demand emerges.
