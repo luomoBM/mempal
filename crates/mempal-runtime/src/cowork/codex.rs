@@ -48,9 +48,10 @@ pub(crate) fn find_latest_session_for_cwd_at(
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("rollout-"))
                 && read_session_cwd(&p).as_deref() == Some(target_cwd)
-                && let Ok(mtime) = entry.metadata().and_then(|m| m.modified())
             {
-                candidates.push((p, mtime));
+                if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                    candidates.push((p, mtime));
+                }
             }
         }
     }

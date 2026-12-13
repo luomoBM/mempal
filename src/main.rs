@@ -6,7 +6,7 @@ use std::{
     collections::BTreeSet,
     env,
     fmt::Write as _,
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
@@ -42,7 +42,10 @@ use mempal::{
             RuntimeAdoptionTrack, SearchResult, SourceType, TaxonomyEntry, TriggerHints, Triple,
             TunnelEndpoint,
         },
-        utils::{build_triple_id, current_timestamp, format_tunnel_endpoint},
+        utils::{
+            append_audit_entry, append_audit_json, build_triple_id, current_timestamp,
+            format_tunnel_endpoint,
+        },
     },
     cowork::{
         Tool,
@@ -403,18 +406,32 @@ fn check_u(format: &str) -> Result<()> {
     check_fmt_raw(format, UNKNOWN_FMT_ERR)
 }
 
+fn try_emit_raw<T: Serialize + ?Sized>(
+    v: &T,
+    fmt: &str,
+    err: &str,
+    plain: impl FnOnce(&T) -> Result<()>,
+) -> Result<()> {
+    match fmt {
+        "plain" => plain(v),
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(v)?);
+            Ok(())
+        }
+        other => bail!("{err}: {other}"),
+    }
+}
+
 fn emit_raw<T: Serialize + ?Sized>(
     v: &T,
     fmt: &str,
     err: &str,
     plain: impl FnOnce(&T),
 ) -> Result<()> {
-    match fmt {
-        "plain" => plain(v),
-        "json" => println!("{}", serde_json::to_string_pretty(v)?),
-        other => bail!("{err}: {other}"),
-    }
-    Ok(())
+    try_emit_raw(v, fmt, err, |val| {
+        plain(val);
+        Ok(())
+    })
 }
 
 fn emit<T: Serialize + ?Sized>(
@@ -571,11 +588,11 @@ fn emit_kv_then<T: Serialize>(
     spec: &str,
     extra: impl FnOnce(&T, &Value),
 ) -> Result<()> {
-    emit(v, fmt, label, |val| {
-        if let Ok(jv) = serde_json::to_value(val) {
-            print_kv(&jv, spec);
-            extra(val, &jv);
-        }
+    try_emit_raw(v, fmt, &format!("unsupported {label} format"), |val| {
+        let jv = serde_json::to_value(val)?;
+        print_kv(&jv, spec);
+        extra(val, &jv);
+        Ok(())
     })
 }
 
@@ -1065,15 +1082,6 @@ impl Embedder for NoopEmbedder {
     fn name(&self) -> &str {
         "noop"
     }
-}
-
-fn append_audit_json(db: &Database, entry: &Value) -> Result<()> {
-    let path = db
-        .path()
-        .parent()
-        .map_or_else(|| PathBuf::from("audit.jsonl"), |p| p.join("audit.jsonl"));
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    Ok(writeln!(file, "{entry}")?)
 }
 
 async fn resolve_scope(
@@ -2317,9 +2325,11 @@ fn delete_command(db: &Database, drawer_id: &str) -> Result<()> {
         .get_drawer(drawer_id)?
         .ok_or_else(|| anyhow::anyhow!("drawer not found: {drawer_id}"))?;
     db.soft_delete_drawer(drawer_id)?;
-    append_audit_json(
+    append_audit_entry(
         db,
-        &json!({ "timestamp": current_timestamp(), "command": "delete", "details": { "drawer_id": drawer_id } }),
+        "timestamp",
+        "delete",
+        &json!({ "drawer_id": drawer_id }),
     )?;
     println!(
         "soft-deleted {drawer_id}\n  wing={} room={} source={}\n  content: {}\n  (use `mempal purge` to permanently remove)",
@@ -2337,9 +2347,11 @@ fn purge_command(db: &Database, before: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let purged = db.purge_deleted(before)?;
-    append_audit_json(
+    append_audit_entry(
         db,
-        &json!({ "timestamp": current_timestamp(), "command": "purge", "details": { "before": before, "purged": purged } }),
+        "timestamp",
+        "purge",
+        &json!({ "before": before, "purged": purged }),
     )?;
     println!("permanently removed {purged} drawer(s)");
     Ok(())
@@ -3212,12 +3224,12 @@ fn detect_rooms_with_options(dir: &Path, filter: &ProjectPathFilterOptions) -> R
         let p = entry
             .with_context(|| format!("failed to walk {}", dir.display()))?
             .into_path();
-        if p != dir
-            && p.is_dir()
-            && let Some(n) = p.file_name().and_then(|n| n.to_str())
-            && !matches!(n, "src" | "tests")
-        {
-            rooms.insert(n.to_string());
+        if p != dir && p.is_dir() {
+            if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                if !matches!(n, "src" | "tests") {
+                    rooms.insert(n.to_string());
+                }
+            }
         }
     }
     Ok(rooms.into_iter().collect())
@@ -3411,5 +3423,21 @@ mod tests {
         let (name, sub) = parse_sub("mempal cowork-channels --cwd /tmp/project --format json");
         assert_eq!(name, "cowork-channels");
         assert_args(&sub, "@cwd=/tmp/project format=json");
+    }
+
+    #[test]
+    fn test_emit_kv_propagates_serialization_error() {
+        struct FailingSerialize;
+        impl Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let err = emit_kv(&FailingSerialize, "plain", "test", "field")
+            .expect_err("emit_kv must propagate serde_json::to_value errors");
+        assert!(err.to_string().contains("boom"), "{err}");
     }
 }

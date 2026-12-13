@@ -48,8 +48,10 @@ fn shape_search(value: &mut Value) {
     if let Some(hits) = root.get_mut("results").and_then(Value::as_array_mut) {
         for hit in hits.iter_mut().filter_map(Value::as_object_mut) {
             hit.remove("topics");
-            if let Some(sim) = hit.get("similarity").and_then(Value::as_f64)
-                && let Some(n) = serde_json::Number::from_f64((sim * 1000.0).round() / 1000.0)
+            if let Some(n) = hit
+                .get("similarity")
+                .and_then(Value::as_f64)
+                .and_then(|sim| serde_json::Number::from_f64((sim * 1000.0).round() / 1000.0))
             {
                 hit.insert("similarity".into(), Value::Number(n));
             }

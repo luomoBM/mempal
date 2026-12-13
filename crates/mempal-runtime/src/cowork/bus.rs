@@ -162,6 +162,16 @@ dto! {
     }
 }
 
+struct EmitEvent<'a> {
+    event_type: &'a str,
+    status: &'a str,
+    actor: Option<&'a str>,
+    targets: Vec<String>,
+    transport: Option<&'a str>,
+    preview: Option<&'a str>,
+    details: &'a [(&'a str, Option<&'a str>)],
+}
+
 struct Bus(PathBuf);
 
 impl Bus {
@@ -204,55 +214,65 @@ impl Bus {
             .ok_or_else(|| unknown("agent", id))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
-        &self,
-        ty: &str,
-        st: &str,
-        actor: Option<&str>,
-        targets: Vec<String>,
-        tr: Option<&str>,
-        preview: Option<&str>,
-        det: &[(&str, Option<&str>)],
-    ) -> Result<BusEvent> {
-        let details = det
+    fn emit(&self, input: EmitEvent<'_>) -> Result<BusEvent> {
+        let details = input
+            .details
             .iter()
-            .filter_map(|&(k, v)| v.map(|s| (k.into(), s.into())))
+            .filter_map(|&(key, value)| value.map(|val| (key.into(), val.into())))
             .collect();
-        let ev = BusEvent {
+        let event = BusEvent {
             event_id: next_id("evt"),
             occurred_at: now_rfc(),
-            event_type: ty.into(),
-            status: st.into(),
-            actor_agent_id: actor.map(str::to_string),
-            target_agent_ids: targets,
-            transport: tr.map(str::to_string),
-            message_preview: preview.map(str::to_string),
+            event_type: input.event_type.into(),
+            status: input.status.into(),
+            actor_agent_id: input.actor.map(str::to_string),
+            target_agent_ids: input.targets,
+            transport: input.transport.map(str::to_string),
+            message_preview: input.preview.map(str::to_string),
             details,
         };
-        append_raw_line(&self.0.join("events.jsonl"), &serde_json::to_string(&ev)?)?;
-        Ok(ev)
+        append_raw_line(
+            &self.0.join("events.jsonl"),
+            &serde_json::to_string(&event)?,
+        )?;
+        Ok(event)
     }
 
     fn emit_self(
         &self,
-        ty: &str,
-        st: &str,
-        id: &str,
-        tr: &str,
-        det: &[(&str, Option<&str>)],
+        event_type: &str,
+        status: &str,
+        agent_id: &str,
+        transport: &str,
+        details: &[(&str, Option<&str>)],
     ) -> Result<BusEvent> {
-        self.emit(ty, st, Some(id), vec![id.into()], Some(tr), None, det)
+        self.emit(EmitEvent {
+            event_type,
+            status,
+            actor: Some(agent_id),
+            targets: vec![agent_id.into()],
+            transport: Some(transport),
+            preview: None,
+            details,
+        })
     }
 
-    fn emit_grp(
+    fn emit_group(
         &self,
-        ty: &str,
-        st: &str,
+        event_type: &str,
+        status: &str,
         targets: Vec<String>,
-        det: &[(&str, Option<&str>)],
+        details: &[(&str, Option<&str>)],
     ) -> Result<BusEvent> {
-        self.emit(ty, st, None, targets, None, None, det)
+        self.emit(EmitEvent {
+            event_type,
+            status,
+            actor: None,
+            targets,
+            transport: None,
+            preview: None,
+            details,
+        })
     }
 
     fn statuses(&self, reg: AgentRegistry, now_secs: i64) -> Result<Vec<AgentStatus>> {
@@ -290,10 +310,10 @@ impl Bus {
         let mut events: Vec<BusEvent> = non_empty_lines(&raw)
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
-        if let Some(lim) = limit
-            && events.len() > lim
-        {
-            events.drain(0..events.len() - lim);
+        if let Some(lim) = limit {
+            if events.len() > lim {
+                events.drain(0..events.len() - lim);
+            }
         }
         Ok(events)
     }
@@ -507,7 +527,7 @@ pub fn set_channel(
         Ok(rec)
     })?;
     let joined = rec.agents.join(",");
-    bus.emit_grp(
+    bus.emit_group(
         "channel_set",
         "updated",
         rec.agents.clone(),
@@ -567,7 +587,7 @@ pub fn create_session(home: &Path, cwd: &Path, req: CreateSessionRequest) -> Res
         ("status", Some(s.status.as_str())),
         ("thread_id", s.thread_id.as_deref()),
     ];
-    bus.emit_grp("session_create", "created", s.agents.clone(), &det)?;
+    bus.emit_group("session_create", "created", s.agents.clone(), &det)?;
     Ok(s)
 }
 
@@ -603,7 +623,7 @@ pub fn update_session_status(
         ("session_id", Some(s.session_id.as_str())),
         ("status", Some(s.status.as_str())),
     ];
-    bus.emit_grp("session_status", status, s.agents.clone(), &det)?;
+    bus.emit_group("session_status", status, s.agents.clone(), &det)?;
     Ok(s)
 }
 
@@ -896,21 +916,21 @@ pub fn send(home: &Path, cwd: &Path, req: SendRequest) -> Result<SendReport> {
     };
     let mut delivered = Vec::new();
     for target in recs {
-        let emit_send = |st: &str, extra: &[(&str, &str)]| {
-            let mut det: Vec<_> = extra.iter().map(|&(k, v)| (k, Some(v))).collect();
-            det.extend([
+        let emit_send = |status: &str, extra: &[(&str, &str)]| {
+            let mut details: Vec<_> = extra.iter().map(|&(k, v)| (k, Some(v))).collect();
+            details.extend([
                 ("thread_id", req.thread_id.as_deref()),
                 ("channel", req.channel.as_deref()),
             ]);
-            bus.emit(
-                ev_type,
-                st,
-                Some(&src.agent_id),
-                vec![target.agent_id.clone()],
-                Some(&target.transport),
-                Some(&preview),
-                &det,
-            )
+            bus.emit(EmitEvent {
+                event_type: ev_type,
+                status,
+                actor: Some(&src.agent_id),
+                targets: vec![target.agent_id.clone()],
+                transport: Some(&target.transport),
+                preview: Some(&preview),
+                details: &details,
+            })
         };
         let (inbox_path, inbox_size_after, tmux_target, ev) = match target.transport.as_str() {
             "inbox" => {

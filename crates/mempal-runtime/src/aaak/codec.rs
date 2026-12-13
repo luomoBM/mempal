@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use bimap::BiBTreeMap;
 use jieba_rs::Jieba;
 
 use super::model::{
@@ -58,27 +59,52 @@ SENSITIVE:token|password|secret|credential|private|sensitive|pii|\u{5bc6}\u{7801
 
 #[derive(Debug, Clone)]
 pub struct AaakCodec {
+    entity_map: BiBTreeMap<String, String>,
     max_topics: usize,
 }
 
 impl Default for AaakCodec {
     fn default() -> Self {
         Self {
+            entity_map: BiBTreeMap::new(),
             max_topics: DEFAULT_MAX_TOPICS,
         }
     }
 }
 
 impl AaakCodec {
+    pub fn with_entity_aliases(aliases: BTreeMap<String, String>) -> Self {
+        Self {
+            entity_map: aliases.into_iter().collect(),
+            max_topics: DEFAULT_MAX_TOPICS,
+        }
+    }
+
     pub fn encode(&self, text: &str, meta: &AaakMeta) -> EncodeOutput {
         let norm = normalize_whitespace(text);
         let all_topics = extract_topics(&norm);
         let topics: Vec<String> = all_topics.iter().take(self.max_topics).cloned().collect();
         let topics_truncated = all_topics.len().saturating_sub(self.max_topics);
+        let mut seen_codes = BTreeSet::new();
+        let mut entities = Vec::new();
+        for (name, code) in &self.entity_map {
+            if norm.contains(name.as_str()) && seen_codes.insert(code.clone()) {
+                entities.push(code.clone());
+            }
+        }
+        for entity in extract_entities(&norm) {
+            let code = self.entity_code(&entity);
+            if seen_codes.insert(code.clone()) {
+                entities.push(code);
+            }
+        }
+        if entities.is_empty() {
+            entities.push(DEFAULT_ENTITY_CODE.into());
+        }
         let flags = detect_flags(&norm);
         let zettel = Zettel {
             id: 0,
-            entities: extract_entity_codes(&norm),
+            entities,
             topics: if topics.is_empty() {
                 vec!["note".into()]
             } else {
@@ -116,16 +142,40 @@ impl AaakCodec {
     pub fn decode(&self, document: &AaakDocument) -> String {
         document
             .zettel_lines()
-            .into_iter()
-            .map(|z| {
-                if z.quote.is_empty() {
-                    z.entities.join(" ")
-                } else {
-                    z.quote
-                }
-            })
+            .iter()
+            .map(|z| self.decode_zettel(z))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn decode_zettel(&self, zettel: &Zettel) -> String {
+        let mut quote = zettel.quote.clone();
+        for entity in &zettel.entities {
+            if let Some(name) = self.entity_map.get_by_right(entity) {
+                quote = replace_code(&quote, entity, name);
+            }
+        }
+        if quote.is_empty() {
+            return zettel
+                .entities
+                .iter()
+                .map(|entity| {
+                    self.entity_map
+                        .get_by_right(entity)
+                        .cloned()
+                        .unwrap_or_else(|| entity.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        quote
+    }
+
+    fn entity_code(&self, entity: &str) -> String {
+        self.entity_map
+            .get_by_left(entity)
+            .cloned()
+            .unwrap_or_else(|| default_entity_code(entity))
     }
 
     pub fn verify_roundtrip(&self, original: &str, document: &AaakDocument) -> RoundtripReport {
@@ -275,10 +325,10 @@ fn text_segments(text: &str) -> Vec<(bool, String)> {
             None
         };
         if kind != next {
-            if let Some(k) = kind.take()
-                && !cur.is_empty()
-            {
-                segs.push((k, std::mem::take(&mut cur)));
+            if let Some(k) = kind.take() {
+                if !cur.is_empty() {
+                    segs.push((k, std::mem::take(&mut cur)));
+                }
             }
             kind = next;
         }
@@ -286,10 +336,10 @@ fn text_segments(text: &str) -> Vec<(bool, String)> {
             cur.push(ch);
         }
     }
-    if let Some(k) = kind
-        && !cur.is_empty()
-    {
-        segs.push((k, cur));
+    if let Some(k) = kind {
+        if !cur.is_empty() {
+            segs.push((k, cur));
+        }
     }
     segs
 }
@@ -311,4 +361,89 @@ fn extract_cjk_words(segment: &str, proper_nouns: bool) -> Vec<String> {
         }
     }
     out
+}
+
+fn replace_code(quote: &str, code: &str, name: &str) -> String {
+    let mut replaced = String::with_capacity(quote.len());
+    let mut token = String::new();
+    for ch in quote.chars() {
+        if ch.is_ascii_alphanumeric() {
+            token.push(ch);
+            continue;
+        }
+        push_replacement(&mut replaced, &mut token, code, name);
+        replaced.push(ch);
+    }
+    push_replacement(&mut replaced, &mut token, code, name);
+    replaced
+}
+
+fn push_replacement(output: &mut String, token: &mut String, code: &str, name: &str) {
+    if token.is_empty() {
+        return;
+    }
+    output.push_str(if token == code { name } else { token });
+    token.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_aliases_encode_decode_and_preserve_superstrings() {
+        let codec = AaakCodec::with_entity_aliases(BTreeMap::from([
+            ("Kai".into(), "KAI".into()),
+            ("PostgreSQL".into(), "PGS".into()),
+            ("\u{5f20}\u{660e}".into(), "ZHM".into()),
+        ]));
+        let meta = AaakMeta {
+            wing: "proj".into(),
+            room: "arch".into(),
+            date: "2026-12-13".into(),
+            source: "test".into(),
+        };
+
+        let out = codec.encode(
+            "Kai and Alice chose PostgreSQL for \u{5f20}\u{660e}.",
+            &meta,
+        );
+        assert_eq!(
+            out.document.zettels[0].entities,
+            ["KAI", "PGS", "ZHM", "ALI"]
+        );
+        assert_eq!(
+            codec.decode(&out.document),
+            "Kai and Alice chose PostgreSQL for \u{5f20}\u{660e}."
+        );
+
+        let coded_doc = AaakDocument {
+            header: out.document.header.clone(),
+            body: vec![
+                AaakLine::Zettel(Zettel {
+                    id: 0,
+                    entities: vec!["KAI".into(), "PGS".into()],
+                    topics: vec!["db".into()],
+                    quote: "KAI picked PGS over PGSDB.".into(),
+                    weight: 4,
+                    emotions: vec!["determ".into()],
+                    flags: vec!["DECISION".into()],
+                }),
+                AaakLine::Zettel(Zettel {
+                    id: 1,
+                    entities: vec!["KAI".into(), "ZHM".into(), "UNK".into()],
+                    topics: vec!["note".into()],
+                    quote: String::new(),
+                    weight: 2,
+                    emotions: vec!["determ".into()],
+                    flags: vec!["CORE".into()],
+                }),
+            ],
+            zettels: Vec::new(),
+        };
+        assert_eq!(
+            codec.decode(&coded_doc),
+            "Kai picked PostgreSQL over PGSDB.\nKai \u{5f20}\u{660e} UNK"
+        );
+    }
 }

@@ -46,10 +46,10 @@ pub fn query_known_entities(
         );
     }
     for d in db.top_drawers(50)? {
-        if let Some((w, r)) = scope
-            && (d.wing != w || r.is_some_and(|room| d.room.as_deref() != Some(room)))
-        {
-            continue;
+        if let Some((w, r)) = scope {
+            if d.wing != w || r.is_some_and(|room| d.room.as_deref() != Some(room)) {
+                continue;
+            }
         }
         seen.extend(candidates_from_text(&d.content));
     }

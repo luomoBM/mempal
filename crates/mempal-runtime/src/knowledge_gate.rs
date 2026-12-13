@@ -1,14 +1,9 @@
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
-
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::core::{
     db::Database,
     types::{Drawer, KnowledgeStatus, KnowledgeTier, MemoryKind},
-    utils::current_timestamp,
 };
 use crate::dto;
 
@@ -194,10 +189,10 @@ pub(crate) fn validate_evidence_refs(
     empty_err: Option<&str>,
     drawer_label: &str,
 ) -> Result<()> {
-    if let Some(msg) = empty_err
-        && refs.is_empty()
-    {
-        bail!("{msg}");
+    if refs.is_empty() {
+        if let Some(msg) = empty_err {
+            bail!("{msg}");
+        }
     }
     for id in refs {
         if !id.starts_with("drawer_") {
@@ -212,27 +207,6 @@ pub(crate) fn validate_evidence_refs(
         }
     }
     Ok(())
-}
-
-pub(crate) fn append_audit_entry(
-    db: &Database,
-    ts_key: &str,
-    command: &str,
-    details: &serde_json::Value,
-) -> Result<()> {
-    let path = db
-        .path()
-        .parent()
-        .map_or_else(|| PathBuf::from("audit.jsonl"), |p| p.join("audit.jsonl"));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("failed to open audit log {}", path.display()))?;
-    let entry =
-        serde_json::json!({ ts_key: current_timestamp(), "command": command, "details": details });
-    writeln!(file, "{entry}")
-        .with_context(|| format!("failed to write audit log {}", path.display()))
 }
 
 pub(crate) fn evaluate_gate(

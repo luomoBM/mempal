@@ -1606,6 +1606,7 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bimap",
  "clap",
  "ignore",
  "jieba-rs",

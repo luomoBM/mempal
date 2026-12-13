@@ -80,20 +80,23 @@ impl<T: rmcp::transport::Transport<rmcp::RoleServer>> rmcp::transport::Transport
     async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
         loop {
             let msg = self.inner.receive().await?;
-            if !self.initialized
-                && let ClientJsonRpcMessage::Request(req) = &msg
-            {
-                match &req.request {
-                    ClientRequest::InitializeRequest(_) => self.initialized = true,
-                    ClientRequest::PingRequest(_) => {}
-                    _ => {
-                        let err =
-                            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None);
-                        let _ = self
-                            .inner
-                            .send(ServerJsonRpcMessage::error(err, req.id.clone()))
-                            .await;
-                        continue;
+            if !self.initialized {
+                if let ClientJsonRpcMessage::Request(req) = &msg {
+                    match &req.request {
+                        ClientRequest::InitializeRequest(_) => self.initialized = true,
+                        ClientRequest::PingRequest(_) => {}
+                        _ => {
+                            let err = ErrorData::new(
+                                ErrorCode::METHOD_NOT_FOUND,
+                                "Method not found",
+                                None,
+                            );
+                            let _ = self
+                                .inner
+                                .send(ServerJsonRpcMessage::error(err, req.id.clone()))
+                                .await;
+                            continue;
+                        }
                     }
                 }
             }
@@ -439,7 +442,9 @@ impl MempalMcpServer {
                 let (verbose, include_cards) =
                     (request.verbose, request.include_cards.unwrap_or(true));
                 let pack = self
-                    .assemble_mcp_context(request, true, include_cards)
+                    .assemble_mcp_context(request, true, include_cards, |e| {
+                        internal_err(format!("brief failed: {e}"))
+                    })
                     .await?;
                 let mut val = to_json_value(&brief_from_context(pack))
                     .map_err(|e| internal_err(format!("failed to serialize response: {e}")))?;
@@ -714,7 +719,7 @@ impl MempalMcpServer {
             .include_cards
             .unwrap_or(self.config.context.include_cards_default);
         let pack = self
-            .assemble_mcp_context(request, include_evidence, include_cards)
+            .assemble_mcp_context(request, include_evidence, include_cards, context_error)
             .await?;
         Ok(McpOut::rendered(
             pack,
@@ -728,6 +733,7 @@ impl MempalMcpServer {
         request: ContextRequest,
         include_evidence: bool,
         include_cards: bool,
+        map_err: fn(ContextError) -> ErrorData,
     ) -> Result<ContextPack, ErrorData> {
         let max_items = request.max_items.unwrap_or(12);
         if max_items == 0 {
@@ -751,7 +757,7 @@ impl MempalMcpServer {
             },
             &query_vector,
         )
-        .map_err(context_error)
+        .map_err(map_err)
     }
 
     async fn mempal_status(
@@ -2570,5 +2576,29 @@ mod tests {
         check::<SearchRequest>(|r| r.verbose);
         check::<ContextRequest>(|r| r.verbose);
         check::<ResumeRequest>(|r| r.verbose);
+    }
+
+    #[tokio::test]
+    async fn test_context_derive_anchor_error_codes_pack_vs_brief() {
+        let (tmp, _db, server) = setup_server();
+        let missing_cwd = tmp.path().join("does-not-exist").display().to_string();
+
+        let pack_err = call_context(&server, json!({"query": "q", "cwd": missing_cwd}))
+            .await
+            .expect_err("pack mode should reject uncanonicalizable cwd");
+        assert_eq!(pack_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        let brief_err = call_context(
+            &server,
+            json!({"query": "q", "mode": "brief", "cwd": missing_cwd}),
+        )
+        .await
+        .expect_err("brief mode should return internal_error on DeriveAnchor");
+        assert_eq!(brief_err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            brief_err.message.contains("brief failed:"),
+            "unexpected brief error message: {}",
+            brief_err.message
+        );
     }
 }

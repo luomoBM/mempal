@@ -4,10 +4,11 @@ use serde::Serialize;
 use crate::core::{
     db::Database,
     types::{Drawer, KnowledgeStatus},
+    utils::append_audit_entry,
 };
 use crate::dto;
 use crate::knowledge_gate::{
-    GateReport, append_audit_entry, evaluate_gate, load_knowledge_drawer, parse_transition_status,
+    GateReport, evaluate_gate, load_knowledge_drawer, parse_transition_status,
     validate_demote_reason_type, validate_evidence_refs, validate_tier_status,
 };
 

@@ -10,13 +10,14 @@ pub fn chunk_text(text: &str, window: usize, overlap: usize) -> Vec<String> {
 
     while start < chars.len() {
         let mut end = (start + window).min(chars.len());
-        if end < chars.len()
-            && let Some(split) = chars[start..end]
+        if end < chars.len() {
+            if let Some(split) = chars[start..end]
                 .iter()
                 .rposition(|c| matches!(c, '\n' | ' ' | '\t'))
-            && split > window / 2
-        {
-            end = start + split + 1;
+                .filter(|&s| s > window / 2)
+            {
+                end = start + split + 1;
+            }
         }
         let chunk = chars[start..end]
             .iter()

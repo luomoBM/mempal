@@ -1,11 +1,16 @@
 use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use sha2::{Digest, Sha256};
 
 pub use super::db::{current_timestamp, format_tunnel_endpoint};
 use super::{
     anchor,
+    db::Database,
     types::{
         AnchorKind, BootstrapIdentityParts, KnowledgeTier, MemoryDomain, MemoryKind, Provenance,
         SourceType, TaxonomyEntry,
@@ -279,6 +284,36 @@ fn sanitize_component(value: &str) -> String {
         .collect()
 }
 
+pub fn append_audit_json(db: &Database, entry: &serde_json::Value) -> anyhow::Result<()> {
+    let path = db
+        .path()
+        .parent()
+        .map_or_else(|| PathBuf::from("audit.jsonl"), |p| p.join("audit.jsonl"));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("failed to open audit log {}", path.display()))?;
+    writeln!(file, "{entry}")
+        .with_context(|| format!("failed to write audit log {}", path.display()))
+}
+
+pub fn append_audit_entry(
+    db: &Database,
+    ts_key: &str,
+    command: &str,
+    details: &serde_json::Value,
+) -> anyhow::Result<()> {
+    append_audit_json(
+        db,
+        &serde_json::json!({
+            ts_key: current_timestamp(),
+            "command": command,
+            "details": details,
+        }),
+    )
+}
+
 fn slugify(value: &str) -> String {
     let (mut slug, mut prev_dash) = (String::new(), false);
     for ch in value.chars() {
@@ -292,4 +327,49 @@ fn slugify(value: &str) -> String {
     }
     let t = slug.trim_matches('-');
     if t.is_empty() { "x".into() } else { t.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_audit_preserves_ts_timestamp_and_raw_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("palace.db")).unwrap();
+        append_audit_entry(
+            &db,
+            "ts",
+            "knowledge_distill",
+            &serde_json::json!({"id": "d1"}),
+        )
+        .unwrap();
+        append_audit_entry(
+            &db,
+            "timestamp",
+            "delete",
+            &serde_json::json!({"drawer_id": "d1"}),
+        )
+        .unwrap();
+        append_audit_json(
+            &db,
+            &serde_json::json!({"timestamp": "123", "command": "ingest", "wing": "w"}),
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].get("ts").is_some() && rows[0].get("timestamp").is_none());
+        assert_eq!(rows[0]["command"], "knowledge_distill");
+        assert_eq!(rows[0]["details"]["id"], "d1");
+        assert!(rows[1].get("timestamp").is_some() && rows[1].get("ts").is_none());
+        assert_eq!(rows[1]["command"], "delete");
+        assert_eq!(rows[1]["details"]["drawer_id"], "d1");
+        assert_eq!(rows[2]["command"], "ingest");
+        assert_eq!(rows[2]["wing"], "w");
+    }
 }

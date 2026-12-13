@@ -50,16 +50,16 @@ pub fn detect_stale_facts(
     let mut issues = Vec::new();
     for (subject, predicate, object) in text_triples {
         for kg in db.query_triples(Some(subject), Some(predicate), Some(object), false)? {
-            if let Some(valid_to) = kg.valid_to
-                && valid_to.parse::<u64>().is_ok_and(|exp| exp < now_unix_secs)
-            {
-                issues.push(FactIssue::StaleFact {
-                    subject: kg.subject,
-                    predicate: kg.predicate,
-                    object: kg.object,
-                    valid_to,
-                    triple_id: kg.id,
-                });
+            if let Some(valid_to) = kg.valid_to {
+                if valid_to.parse::<u64>().is_ok_and(|exp| exp < now_unix_secs) {
+                    issues.push(FactIssue::StaleFact {
+                        subject: kg.subject,
+                        predicate: kg.predicate,
+                        object: kg.object,
+                        valid_to,
+                        triple_id: kg.id,
+                    });
+                }
             }
         }
     }

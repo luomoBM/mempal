@@ -117,15 +117,15 @@ fn collect_messages_dfs(
     out: &mut Vec<(String, String)>,
 ) {
     let Some(node) = mapping.get(id) else { return };
-    if let Some(msg) = node.get("message")
-        && let (Some(role), Some(c)) = (
+    if let Some(msg) = node.get("message") {
+        if let (Some(role), Some(c)) = (
             msg.get("author")
                 .and_then(|a| a.get("role"))
                 .and_then(Value::as_str),
             msg.get("content").and_then(extract_content_text),
-        )
-    {
-        out.push((role.into(), c));
+        ) {
+            out.push((role.into(), c));
+        }
     }
     if let Some(kids) = node.get("children").and_then(Value::as_array) {
         for kid in kids.iter().filter_map(Value::as_str) {
@@ -147,13 +147,15 @@ fn normalize_codex_jsonl(content: &str, strip_noise: bool) -> Result<NormalizeOu
                     .get("role")
                     .and_then(Value::as_str)
                     .filter(|r| matches!(*r, "user" | "assistant"))
-                    && let Some(m) = p
+                {
+                    if let Some(m) = p
                         .get("content")
                         .and_then(extract_content_text)
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                {
-                    items.push((role.into(), m));
+                    {
+                        items.push((role.into(), m));
+                    }
                 }
             }
             Some("event_msg") => {

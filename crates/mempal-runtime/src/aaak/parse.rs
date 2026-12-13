@@ -32,13 +32,13 @@ pub fn parse_document(input: &str) -> Result<AaakDocument, ParseError> {
         body.push(parsed);
     }
     for line in &body {
-        if let AaakLine::Tunnel(t) = line
-            && (!zids.contains(&t.left) || !zids.contains(&t.right))
-        {
-            return Err(ParseError::InvalidZettel(format!(
-                "T:{}<->{}|{}",
-                t.left, t.right, t.label
-            )));
+        if let AaakLine::Tunnel(t) = line {
+            if !zids.contains(&t.left) || !zids.contains(&t.right) {
+                return Err(ParseError::InvalidZettel(format!(
+                    "T:{}<->{}|{}",
+                    t.left, t.right, t.label
+                )));
+            }
         }
     }
     Ok(AaakDocument {

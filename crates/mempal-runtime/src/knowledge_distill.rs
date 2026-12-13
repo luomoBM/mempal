@@ -11,13 +11,13 @@ use crate::core::{
         MemoryKind, SourceType, TriggerHints,
     },
     utils::{
-        build_bootstrap_drawer_id_from_parts, current_timestamp, knowledge_source_file,
-        trim_non_empty,
+        append_audit_entry, build_bootstrap_drawer_id_from_parts, current_timestamp,
+        knowledge_source_file, trim_non_empty,
     },
 };
 use crate::dto;
 use crate::ingest::normalize::CURRENT_NORMALIZE_VERSION;
-use crate::knowledge_gate::{append_audit_entry, validate_evidence_refs};
+use crate::knowledge_gate::validate_evidence_refs;
 
 dto! {
     struct DistillRequest {

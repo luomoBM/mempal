@@ -7,9 +7,10 @@ use crate::core::{
     anchor::{self, DerivedAnchor},
     db::Database,
     types::{AnchorKind, Drawer, KnowledgeStatus, MemoryDomain},
+    utils::append_audit_entry,
 };
 use crate::dto;
-use crate::knowledge_gate::{append_audit_entry, load_knowledge_drawer};
+use crate::knowledge_gate::load_knowledge_drawer;
 
 dto! {
     struct PublishAnchorRequest {
@@ -90,14 +91,19 @@ fn resolve_target_anchor(drawer: &Drawer, req: &PublishAnchorRequest) -> Result<
             {
                 anchor::validate_explicit_anchor(&AnchorKind::Repo, id)?;
                 id.to_string()
-            } else if let Some(cwd) = req.cwd.as_deref()
-                && let Some(parent) = anchor::derive_anchor_from_cwd(Some(cwd))?.parent_anchor_id
-            {
-                parent
             } else {
-                bail!(
-                    "repo publication requires --target-anchor-id, parent_anchor_id, or --cwd with a repo"
-                )
+                match req
+                    .cwd
+                    .as_deref()
+                    .map(|cwd| anchor::derive_anchor_from_cwd(Some(cwd)))
+                    .transpose()?
+                    .and_then(|derived| derived.parent_anchor_id)
+                {
+                    Some(parent) => parent,
+                    None => bail!(
+                        "repo publication requires --target-anchor-id, parent_anchor_id, or --cwd with a repo"
+                    ),
+                }
             };
             (AnchorKind::Repo, id)
         }

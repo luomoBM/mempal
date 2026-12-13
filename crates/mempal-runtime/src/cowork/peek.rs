@@ -207,11 +207,13 @@ pub(crate) fn parse_session_jsonl(
     let mut all = Vec::new();
     for line in BufReader::new(fs::File::open(path)?).lines() {
         let line = line?;
-        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-            && let Some(msg) = extract(&val)
-            && !cutoff.is_some_and(|c| parse_rfc3339(&msg.at).is_some_and(|ts| ts <= c))
+        if let Some(msg) = serde_json::from_str::<Value>(line.trim())
+            .ok()
+            .and_then(|val| extract(&val))
         {
-            all.push(msg);
+            if !cutoff.is_some_and(|c| parse_rfc3339(&msg.at).is_some_and(|ts| ts <= c)) {
+                all.push(msg);
+            }
         }
     }
     let total = all.len();

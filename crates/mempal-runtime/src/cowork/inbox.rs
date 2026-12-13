@@ -275,10 +275,10 @@ pub(crate) fn read_inbox_stats(
     let (mut count, mut preview) = (0, Vec::new());
     for line in non_empty_lines(&raw) {
         count += 1;
-        if preview.len() < 3
-            && let Ok(msg) = serde_json::from_str::<InboxMessage>(line)
-        {
-            preview.push(msg);
+        if preview.len() < 3 {
+            if let Ok(msg) = serde_json::from_str::<InboxMessage>(line) {
+                preview.push(msg);
+            }
         }
     }
     Ok((count, raw.len() as u64, preview))
@@ -479,10 +479,10 @@ pub(crate) mod tests {
         }
         let enc = encode_project_identity(Path::new("/Users/zhangalex/Work/Projects/AI/mempal"));
         assert_eq!(enc.unwrap(), "-Users-zhangalex-Work-Projects-AI-mempal");
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-        {
-            assert_eq!(mempal_home(), PathBuf::from(home).join(".mempal"));
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                assert_eq!(mempal_home(), PathBuf::from(home).join(".mempal"));
+            }
         }
         let env = TestEnv::new();
         let p = env.path(Codex);

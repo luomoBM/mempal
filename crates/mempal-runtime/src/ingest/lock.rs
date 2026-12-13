@@ -95,15 +95,21 @@ enum LockAcquire {
 #[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> Result<(), LockAcquire> {
     use std::os::fd::AsRawFd;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const EAGAIN: i32 = 11; // Linux EAGAIN / EWOULDBLOCK
+    const EWOULDBLOCK: i32 = 35; // macOS / BSD EWOULDBLOCK
+
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
-    if unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0 {
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
         return Ok(());
     }
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(11 | 35) => Err(LockAcquire::WouldBlock),
+        Some(EAGAIN | EWOULDBLOCK) => Err(LockAcquire::WouldBlock),
         _ => Err(LockAcquire::Io(err)),
     }
 }

@@ -19,6 +19,7 @@ onnx = ["mempal-embed/onnx"]
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+bimap = "0.6"
 clap = { version = "4", features = ["derive"] }
 ignore = "0.4"
 jieba-rs = "0.8"

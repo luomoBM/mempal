@@ -1,7 +1,6 @@
 use super::anchor;
 use serde::{Deserialize, Serialize};
 
-#[macro_export]
 macro_rules! define_str_enum {
     ($(
         $(#[$meta:meta])*
