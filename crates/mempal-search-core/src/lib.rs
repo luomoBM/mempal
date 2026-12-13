@@ -21,48 +21,32 @@ pub fn reciprocal_rank_fusion<T>(
         return Vec::new();
     }
 
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    let mut items: HashMap<String, T> = HashMap::new();
-
+    let mut entries: HashMap<String, (f64, T)> = HashMap::new();
     for ranked_list in ranked_lists {
         for (rank, (key, item)) in ranked_list.into_iter().enumerate() {
-            let score = 1.0 / (k + rank as f64 + 1.0);
-            *scores.entry(key.clone()).or_default() += score;
-            items.entry(key).or_insert(item);
+            let delta = 1.0 / (k + rank as f64 + 1.0);
+            entries
+                .entry(key)
+                .and_modify(|(score, _)| *score += delta)
+                .or_insert((delta, item));
         }
     }
 
-    let mut merged = scores
+    let mut merged: Vec<_> = entries
         .into_iter()
-        .filter_map(|(key, score)| {
-            let item = items.remove(&key)?;
-            Some(RankedHit { key, item, score })
-        })
-        .collect::<Vec<_>>();
-
-    merged.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.key.cmp(&b.key))
-    });
+        .map(|(key, (score, item))| RankedHit { key, item, score })
+        .collect();
+    merged.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
     merged.truncate(limit);
     merged
 }
 
 pub fn build_fts_match_query(query: &str) -> Option<String> {
-    let terms = query
+    let terms: Vec<_> = query
         .split_whitespace()
-        .map(str::trim)
-        .filter(|term| !term.is_empty())
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-        .collect::<Vec<_>>();
-
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" AND "))
-    }
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
 #[cfg(test)]
@@ -73,17 +57,14 @@ mod tests {
     fn rrf_merges_ranked_lists_by_shared_keys() {
         let fused = reciprocal_rank_fusion(
             vec![
-                vec![("a".to_string(), "vector-a"), ("b".to_string(), "vector-b")],
-                vec![("b".to_string(), "fts-b"), ("c".to_string(), "fts-c")],
+                vec![("a".into(), "vector-a"), ("b".into(), "vector-b")],
+                vec![("b".into(), "fts-b"), ("c".into(), "fts-c")],
             ],
             3,
             DEFAULT_RRF_K,
         );
-
-        assert_eq!(
-            fused.iter().map(|hit| hit.key.as_str()).collect::<Vec<_>>(),
-            vec!["b", "a", "c"]
-        );
+        let keys: Vec<_> = fused.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys, vec!["b", "a", "c"]);
         assert_eq!(fused[0].item, "vector-b");
     }
 
@@ -93,6 +74,6 @@ mod tests {
             build_fts_match_query(r#"alpha "beta""#).as_deref(),
             Some(r#""alpha" AND """beta""""#)
         );
-        assert_eq!(build_fts_match_query("  ").as_deref(), None);
+        assert_eq!(build_fts_match_query("  "), None);
     }
 }

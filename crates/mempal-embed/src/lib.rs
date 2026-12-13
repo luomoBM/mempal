@@ -15,77 +15,26 @@ pub type Result<T> = std::result::Result<T, EmbedError>;
 
 #[derive(Debug, Error)]
 pub enum EmbedError {
-    #[error("failed to create model directory {path}")]
-    CreateModelDir {
+    #[error("failed to {action} {path}")]
+    Io {
+        action: &'static str,
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to check whether {path} exists")]
-    CheckPathExists {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to download {url}")]
-    Download {
+    #[error("failed to {action} {url}")]
+    Http {
+        action: &'static str,
         url: String,
         #[source]
         source: reqwest::Error,
     },
-    #[error("download returned error status for {url}")]
-    DownloadStatus {
-        url: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("failed to read download body from {url}")]
-    ReadDownloadBody {
-        url: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("failed to write {path}")]
-    WriteFile {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to rename {from} to {to}")]
-    RenameFile {
-        from: PathBuf,
-        to: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to initialize ONNX session builder: {0}")]
-    SessionBuilder(String),
-    #[error("failed to load ONNX model from {path}: {message}")]
-    LoadModel { path: PathBuf, message: String },
     #[error("tokenizer error: {0}")]
     Tokenizer(String),
     #[error("embedding runtime error: {0}")]
     Runtime(String),
     #[error("embedding worker panicked")]
     WorkerPanic(#[source] tokio::task::JoinError),
-    #[error("failed to call embedding endpoint {endpoint}")]
-    HttpRequest {
-        endpoint: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("embedding endpoint returned error status {endpoint}")]
-    HttpStatus {
-        endpoint: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("failed to decode embedding response from {endpoint}")]
-    DecodeResponse {
-        endpoint: String,
-        #[source]
-        source: reqwest::Error,
-    },
     #[error("invalid embedding response: {0}")]
     InvalidResponse(String),
     #[error("embedding endpoint returned no vectors")]
@@ -96,6 +45,33 @@ pub enum EmbedError {
     InvalidDimensions { expected: usize, actual: usize },
     #[error("unsupported embed backend: {0}")]
     UnsupportedBackend(String),
+}
+
+impl EmbedError {
+    #[cfg(feature = "onnx")]
+    pub(crate) fn io(
+        action: &'static str,
+        path: impl Into<PathBuf>,
+    ) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.into();
+        move |source| Self::Io {
+            action,
+            path,
+            source,
+        }
+    }
+
+    pub(crate) fn http(
+        action: &'static str,
+        url: impl Into<String>,
+    ) -> impl FnOnce(reqwest::Error) -> Self {
+        let url = url.into();
+        move |source| Self::Http {
+            action,
+            url,
+            source,
+        }
+    }
 }
 
 #[async_trait::async_trait]

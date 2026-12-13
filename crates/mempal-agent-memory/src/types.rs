@@ -1,63 +1,89 @@
 use super::anchor;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceType {
-    Project,
-    Conversation,
-    Manual,
+#[macro_export]
+macro_rules! define_str_enum {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident { $($variant:ident => $slug:literal),+ $(,)? }
+    )+) => {$(
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        $vis enum $name { $($variant),+ }
+
+        impl $name {
+            pub const fn as_str(&self) -> &'static str {
+                match self { $(Self::$variant => $slug),+ }
+            }
+
+            pub fn parse(value: &str) -> Option<Self> {
+                match value { $($slug => Some(Self::$variant),)+ _ => None }
+            }
+        }
+
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl ::std::str::FromStr for $name {
+            type Err = String;
+
+            fn from_str(value: &str) -> ::std::result::Result<Self, Self::Err> {
+                Self::parse(value).ok_or_else(|| value.to_string())
+            }
+        }
+    )+};
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryKind {
-    Evidence,
-    Knowledge,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryDomain {
-    Project,
-    Agent,
-    Skill,
-    Global,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnchorKind {
-    Global,
-    Repo,
-    Worktree,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Provenance {
-    Runtime,
-    Research,
-    Human,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KnowledgeTier {
-    Qi,
-    Shu,
-    DaoRen,
-    DaoTian,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KnowledgeStatus {
-    Candidate,
-    Promoted,
-    Canonical,
-    Demoted,
-    Retired,
+define_str_enum! {
+    pub enum SourceType { Project => "project", Conversation => "conversation", Manual => "manual" }
+    pub enum MemoryKind { Evidence => "evidence", Knowledge => "knowledge" }
+    pub enum MemoryDomain { Project => "project", Agent => "agent", Skill => "skill", Global => "global" }
+    pub enum AnchorKind { Global => "global", Repo => "repo", Worktree => "worktree" }
+    pub enum Provenance { Runtime => "runtime", Research => "research", Human => "human" }
+    pub enum KnowledgeTier { Qi => "qi", Shu => "shu", DaoRen => "dao_ren", DaoTian => "dao_tian" }
+    pub enum KnowledgeStatus {
+        Candidate => "candidate",
+        Promoted => "promoted",
+        Canonical => "canonical",
+        Demoted => "demoted",
+        Retired => "retired",
+    }
+    pub enum KnowledgeEvidenceRole {
+        Supporting => "supporting",
+        Verification => "verification",
+        Counterexample => "counterexample",
+        Teaching => "teaching",
+    }
+    pub enum KnowledgeEventType {
+        Created => "created",
+        Promoted => "promoted",
+        Demoted => "demoted",
+        Retired => "retired",
+        Linked => "linked",
+        Unlinked => "unlinked",
+        Updated => "updated",
+        PublishedAnchor => "published_anchor",
+    }
+    pub enum RuntimeAdoptionTrack {
+        RuntimeAdoption => "runtime_adoption",
+        CardContext => "card_context",
+        CardEmbedding => "card_embedding",
+        Evaluator => "evaluator",
+        ResearchAdapter => "research_adapter",
+    }
+    pub enum RuntimeAdoptionSignal {
+        Used => "used",
+        Accepted => "accepted",
+        Rejected => "rejected",
+        Miss => "miss",
+        Rollback => "rollback",
+        Contradiction => "contradiction",
+        Neutral => "neutral",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,50 +91,6 @@ pub struct TriggerHints {
     pub intent_tags: Vec<String>,
     pub workflow_bias: Vec<String>,
     pub tool_needs: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KnowledgeEvidenceRole {
-    Supporting,
-    Verification,
-    Counterexample,
-    Teaching,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KnowledgeEventType {
-    Created,
-    Promoted,
-    Demoted,
-    Retired,
-    Linked,
-    Unlinked,
-    Updated,
-    PublishedAnchor,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeAdoptionTrack {
-    RuntimeAdoption,
-    CardContext,
-    CardEmbedding,
-    Evaluator,
-    ResearchAdapter,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeAdoptionSignal {
-    Used,
-    Accepted,
-    Rejected,
-    Miss,
-    Rollback,
-    Contradiction,
-    Neutral,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,7 +230,6 @@ pub struct Drawer {
     pub chunk_index: Option<i64>,
     #[serde(default = "default_normalize_version")]
     pub normalize_version: u32,
-    /// Importance ranking (0-5). Higher = more important for wake-up context.
     #[serde(default)]
     pub importance: i32,
     pub memory_kind: MemoryKind,
@@ -288,7 +269,7 @@ pub struct BootstrapEvidenceArgs {
 
 impl Drawer {
     pub fn new_bootstrap_evidence(args: BootstrapEvidenceArgs) -> Self {
-        let defaults = anchor::bootstrap_defaults(&args.source_type);
+        let d = anchor::bootstrap_defaults(&args.source_type);
         Self {
             id: args.id,
             content: args.content,
@@ -302,11 +283,11 @@ impl Drawer {
             importance: args.importance,
             memory_kind: MemoryKind::Evidence,
             domain: MemoryDomain::Project,
-            field: defaults.field,
-            anchor_kind: defaults.anchor_kind,
-            anchor_id: defaults.anchor_id,
-            parent_anchor_id: defaults.parent_anchor_id,
-            provenance: Some(defaults.provenance),
+            field: d.field,
+            anchor_kind: d.anchor_kind,
+            anchor_id: d.anchor_id,
+            parent_anchor_id: d.parent_anchor_id,
+            provenance: Some(d.provenance),
             statement: None,
             tier: None,
             status: None,
@@ -386,11 +367,15 @@ pub struct SearchResult {
     pub memory_kind: MemoryKind,
     pub domain: MemoryDomain,
     pub field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub statement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<KnowledgeTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<KnowledgeStatus>,
     pub anchor_kind: AnchorKind,
     pub anchor_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_anchor_id: Option<String>,
     pub similarity: f32,
     pub route: RouteDecision,
@@ -398,7 +383,6 @@ pub struct SearchResult {
     pub chunk_index: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub neighbors: Option<ChunkNeighbors>,
-    /// Other wings that share this result's room (tunnel hints).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tunnel_hints: Vec<String>,
 }

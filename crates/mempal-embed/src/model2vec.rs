@@ -1,8 +1,4 @@
 //! Model2Vec embedding backend — static distilled models, zero native deps.
-//!
-//! Default model: `minishlab/potion-multilingual-128M` (BGE-M3 distilled, 1024-dim).
-//! Falls back to `minishlab/potion-base-8M` (256-dim) if the multilingual model
-//! is not available.
 
 use super::{EmbedError, Embedder, Result};
 
@@ -20,9 +16,7 @@ impl Model2VecEmbedder {
             .map_err(|e| {
             EmbedError::Runtime(format!("failed to load model2vec model '{model_id}': {e}"))
         })?;
-        // Probe embedding dimensions by encoding a test string
-        let probe = model.encode_single("dim_probe");
-        let dimensions = probe.len();
+        let dimensions = model.encode_single("dim_probe").len();
         Ok(Self {
             model,
             dimensions,
@@ -38,9 +32,8 @@ impl Model2VecEmbedder {
 #[async_trait::async_trait]
 impl Embedder for Model2VecEmbedder {
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let sentences: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
-        let embeddings = self.model.encode(&sentences);
-        Ok(embeddings)
+        let sentences: Vec<String> = texts.iter().map(|t| (*t).to_string()).collect();
+        Ok(self.model.encode(&sentences))
     }
 
     fn dimensions(&self) -> usize {

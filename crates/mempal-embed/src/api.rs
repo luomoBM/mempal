@@ -1,5 +1,6 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use super::{EmbedError, Embedder, Result};
 
@@ -26,6 +27,27 @@ impl ApiEmbedder {
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }
+
+    async fn post_json<T: DeserializeOwned>(
+        &self,
+        client: &reqwest::Client,
+        body: &Value,
+    ) -> Result<T> {
+        client
+            .post(&self.endpoint)
+            .json(body)
+            .send()
+            .await
+            .map_err(EmbedError::http("call embedding endpoint", &self.endpoint))?
+            .error_for_status()
+            .map_err(EmbedError::http("get ok status from", &self.endpoint))?
+            .json::<T>()
+            .await
+            .map_err(EmbedError::http(
+                "decode embedding response from",
+                &self.endpoint,
+            ))
+    }
 }
 
 #[async_trait::async_trait]
@@ -34,12 +56,54 @@ impl Embedder for ApiEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        let client = reqwest::Client::new();
+        let vectors = if self
+            .endpoint
+            .trim_end_matches('/')
+            .ends_with("/api/embeddings")
+        {
+            let model = self.model().unwrap_or("nomic-embed-text");
+            let mut vectors = Vec::with_capacity(texts.len());
+            for text in texts {
+                let resp: Value = self
+                    .post_json(&client, &json!({ "model": model, "prompt": text }))
+                    .await?;
+                let vec = resp
+                    .get("embedding")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        EmbedError::InvalidResponse(
+                            "embedding response missing embedding array".into(),
+                        )
+                    })?
+                    .iter()
+                    .map(|v| {
+                        v.as_f64().map(|n| n as f32).ok_or_else(|| {
+                            EmbedError::InvalidResponse("embedding element was not numeric".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                vectors.push(vec);
+            }
+            vectors
+        } else {
+            #[derive(Deserialize)]
+            struct OpenAiResp {
+                data: Vec<OpenAiItem>,
+            }
+            #[derive(Deserialize)]
+            struct OpenAiItem {
+                embedding: Vec<f32>,
+            }
+            let model = self.model().unwrap_or("text-embedding-3-small");
+            let resp: OpenAiResp = self
+                .post_json(&client, &json!({ "model": model, "input": texts }))
+                .await?;
+            resp.data.into_iter().map(|i| i.embedding).collect()
+        };
 
-        if is_ollama_embeddings_endpoint(self.endpoint()) {
-            return self.embed_ollama_compatible(texts).await;
-        }
-
-        self.embed_openai_compatible(texts).await
+        validate_vectors(&vectors, self.dimensions)?;
+        Ok(vectors)
     }
 
     fn dimensions(&self) -> usize {
@@ -51,136 +115,12 @@ impl Embedder for ApiEmbedder {
     }
 }
 
-impl ApiEmbedder {
-    async fn embed_openai_compatible(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let endpoint = self.endpoint().to_string();
-        let response = reqwest::Client::new()
-            .post(self.endpoint())
-            .json(&OpenAiEmbeddingsRequest {
-                model: self.model().unwrap_or("text-embedding-3-small"),
-                input: texts,
-            })
-            .send()
-            .await
-            .map_err(|source| EmbedError::HttpRequest {
-                endpoint: endpoint.clone(),
-                source,
-            })?
-            .error_for_status()
-            .map_err(|source| EmbedError::HttpStatus {
-                endpoint: endpoint.clone(),
-                source,
-            })?
-            .json::<OpenAiEmbeddingsResponse>()
-            .await
-            .map_err(|source| EmbedError::DecodeResponse { endpoint, source })?;
-
-        let vectors = response
-            .data
-            .into_iter()
-            .map(|item| item.embedding)
-            .collect::<Vec<_>>();
-        validate_vectors(&vectors, self.dimensions())?;
-        Ok(vectors)
-    }
-
-    async fn embed_ollama_compatible(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let client = reqwest::Client::new();
-        let mut vectors = Vec::with_capacity(texts.len());
-        let endpoint = self.endpoint().to_string();
-
-        for text in texts {
-            let response = client
-                .post(self.endpoint())
-                .json(&OllamaEmbeddingsRequest {
-                    model: self.model().unwrap_or("nomic-embed-text"),
-                    prompt: text,
-                })
-                .send()
-                .await
-                .map_err(|source| EmbedError::HttpRequest {
-                    endpoint: endpoint.clone(),
-                    source,
-                })?
-                .error_for_status()
-                .map_err(|source| EmbedError::HttpStatus {
-                    endpoint: endpoint.clone(),
-                    source,
-                })?
-                .json::<Value>()
-                .await
-                .map_err(|source| EmbedError::DecodeResponse {
-                    endpoint: endpoint.clone(),
-                    source,
-                })?;
-
-            let embedding = response
-                .get("embedding")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    EmbedError::InvalidResponse(
-                        "embedding response missing embedding array".to_string(),
-                    )
-                })?
-                .iter()
-                .map(json_number_to_f32)
-                .collect::<Result<Vec<_>>>()?;
-            vectors.push(embedding);
-        }
-
-        validate_vectors(&vectors, self.dimensions())?;
-        Ok(vectors)
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct OpenAiEmbeddingsRequest<'a> {
-    model: &'a str,
-    input: &'a [&'a str],
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiEmbeddingsResponse {
-    data: Vec<OpenAiEmbeddingItem>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiEmbeddingItem {
-    embedding: Vec<f32>,
-}
-
-#[derive(Debug, Serialize)]
-struct OllamaEmbeddingsRequest<'a> {
-    model: &'a str,
-    prompt: &'a str,
-}
-
-fn is_ollama_embeddings_endpoint(endpoint: &str) -> bool {
-    endpoint.trim_end_matches('/').ends_with("/api/embeddings")
-}
-
-fn validate_vectors(vectors: &[Vec<f32>], expected_dimensions: usize) -> Result<()> {
+fn validate_vectors(vectors: &[Vec<f32>], expected: usize) -> Result<()> {
     if vectors.is_empty() {
         return Err(EmbedError::EmptyVectors);
     }
-
-    if let Some(actual) = vectors
-        .iter()
-        .map(Vec::len)
-        .find(|length| *length != expected_dimensions)
-    {
-        return Err(EmbedError::InvalidDimensions {
-            expected: expected_dimensions,
-            actual,
-        });
+    if let Some(actual) = vectors.iter().map(Vec::len).find(|&len| len != expected) {
+        return Err(EmbedError::InvalidDimensions { expected, actual });
     }
-
     Ok(())
-}
-
-fn json_number_to_f32(value: &Value) -> Result<f32> {
-    value
-        .as_f64()
-        .map(|number| number as f32)
-        .ok_or_else(|| EmbedError::InvalidResponse("embedding element was not numeric".to_string()))
 }

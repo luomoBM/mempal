@@ -72,34 +72,32 @@ pub fn bootstrap_defaults(source_type: &SourceType) -> BootstrapDefaults {
 }
 
 pub fn derive_anchor_from_cwd(cwd: Option<&Path>) -> Result<DerivedAnchor, AnchorError> {
-    let cwd = cwd.ok_or(AnchorError::MissingCwd)?;
-    let canonical_cwd = cwd
-        .canonicalize()
-        .map_err(|source| AnchorError::Canonicalize {
-            path: cwd.to_path_buf(),
-            source,
-        })?;
+    let canonical_cwd = canonicalize_path(cwd.ok_or(AnchorError::MissingCwd)?)?;
 
     let worktree_root = match git_rev_parse(&canonical_cwd, "--show-toplevel") {
         Ok(root) => canonicalize_path(Path::new(root.trim()))?,
         Err(AnchorError::Git { stderr, .. }) if is_not_git_repository_stderr(&stderr) => {
             return Ok(DerivedAnchor {
                 anchor_kind: AnchorKind::Worktree,
-                anchor_id: worktree_anchor_id(&canonical_cwd),
+                anchor_id: format!("worktree://{}", canonical_cwd.display()),
                 parent_anchor_id: None,
             });
         }
         Err(error) => return Err(error),
     };
 
-    let common_dir_raw = git_rev_parse(&worktree_root, "--git-common-dir")?;
-    let common_dir_path = resolve_git_path(&worktree_root, common_dir_raw.trim());
-    let common_dir = canonicalize_path(&common_dir_path)?;
+    let common_raw = git_rev_parse(&worktree_root, "--git-common-dir")?;
+    let common_path = PathBuf::from(common_raw.trim());
+    let common_dir = canonicalize_path(&if common_path.is_absolute() {
+        common_path
+    } else {
+        worktree_root.join(common_path)
+    })?;
 
     Ok(DerivedAnchor {
         anchor_kind: AnchorKind::Worktree,
-        anchor_id: worktree_anchor_id(&worktree_root),
-        parent_anchor_id: Some(repo_anchor_id(&common_dir)),
+        anchor_id: format!("worktree://{}", worktree_root.display()),
+        parent_anchor_id: Some(format!("repo://{}", common_dir.display())),
     })
 }
 
@@ -117,42 +115,26 @@ pub fn validate_explicit_anchor(
     anchor_kind: &AnchorKind,
     anchor_id: &str,
 ) -> Result<(), AnchorError> {
-    let (kind, prefix) = match anchor_kind {
+    let (kind, expected_prefix) = match anchor_kind {
         AnchorKind::Global => ("global", "global://"),
         AnchorKind::Repo => ("repo", "repo://"),
         AnchorKind::Worktree => ("worktree", "worktree://"),
     };
-
-    let Some(rest) = anchor_id.strip_prefix(prefix) else {
+    if anchor_id
+        .strip_prefix(expected_prefix)
+        .is_none_or(|rest| rest.trim().is_empty())
+    {
         return Err(AnchorError::InvalidExplicitAnchor {
             kind,
-            expected_prefix: prefix,
-            anchor_id: anchor_id.to_string(),
-        });
-    };
-
-    if rest.trim().is_empty() {
-        return Err(AnchorError::InvalidExplicitAnchor {
-            kind,
-            expected_prefix: prefix,
+            expected_prefix,
             anchor_id: anchor_id.to_string(),
         });
     }
-
     Ok(())
 }
 
 pub fn is_not_git_repository_stderr(stderr: &str) -> bool {
-    let normalized = stderr.to_ascii_lowercase();
-    normalized.contains("not a git repository")
-}
-
-fn worktree_anchor_id(path: &Path) -> String {
-    format!("worktree://{}", path.display())
-}
-
-fn repo_anchor_id(path: &Path) -> String {
-    format!("repo://{}", path.display())
+    stderr.to_ascii_lowercase().contains("not a git repository")
 }
 
 fn canonicalize_path(path: &Path) -> Result<PathBuf, AnchorError> {
@@ -163,35 +145,24 @@ fn canonicalize_path(path: &Path) -> Result<PathBuf, AnchorError> {
         })
 }
 
-fn resolve_git_path(base: &Path, value: &str) -> PathBuf {
-    let path = PathBuf::from(value);
-    if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    }
-}
-
 fn git_rev_parse(cwd: &Path, arg: &'static str) -> Result<String, AnchorError> {
     let output = Command::new("git")
-        .arg("rev-parse")
-        .arg(arg)
+        .args(["rev-parse", arg])
         .current_dir(cwd)
         .output()
         .map_err(|source| AnchorError::Canonicalize {
             path: cwd.to_path_buf(),
             source,
         })?;
-
     if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(AnchorError::Git {
+            cwd: cwd.to_path_buf(),
+            arg,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
     }
-
-    Err(AnchorError::Git {
-        cwd: cwd.to_path_buf(),
-        arg,
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    })
 }
 
 #[cfg(test)]
@@ -203,12 +174,12 @@ mod tests {
         assert!(is_not_git_repository_stderr(
             "fatal: not a git repository (or any of the parent directories): .git"
         ));
-        assert!(!is_not_git_repository_stderr(
-            "fatal: ambiguous argument '--git-common-dir'"
-        ));
-        assert!(!is_not_git_repository_stderr(
-            "fatal: detected dubious ownership in repository"
-        ));
+        for msg in [
+            "fatal: ambiguous argument '--git-common-dir'",
+            "fatal: detected dubious ownership in repository",
+        ] {
+            assert!(!is_not_git_repository_stderr(msg));
+        }
     }
 
     #[test]
