@@ -10,7 +10,6 @@ pub use mempal_embed::model2vec;
 pub use mempal_embed::onnx;
 pub use mempal_embed::{EmbedError, Embedder, EmbedderFactory, Result, api};
 
-/// Default embedding dimensions used by the API backend when config omits one.
 pub const DEFAULT_API_DIMENSIONS: usize = 384;
 
 #[derive(Clone)]
@@ -27,34 +26,22 @@ impl ConfiguredEmbedderFactory {
 #[async_trait]
 impl EmbedderFactory for ConfiguredEmbedderFactory {
     async fn build(&self) -> Result<Box<dyn Embedder>> {
-        match self.config.embed.backend.as_str() {
+        let e = &self.config.embed;
+        match e.backend.as_str() {
             #[cfg(feature = "model2vec")]
-            "model2vec" => {
-                let model_id = self
-                    .config
-                    .embed
-                    .model
+            "model2vec" => Ok(Box::new(model2vec::Model2VecEmbedder::new(
+                e.model
                     .as_deref()
-                    .unwrap_or("minishlab/potion-multilingual-128M");
-                Ok(Box::new(model2vec::Model2VecEmbedder::new(model_id)?))
-            }
-            #[cfg(not(feature = "model2vec"))]
-            "model2vec" => Err(EmbedError::UnsupportedBackend("model2vec".to_string())),
+                    .unwrap_or("minishlab/potion-multilingual-128M"),
+            )?)),
             #[cfg(feature = "onnx")]
             "onnx" => Ok(Box::new(onnx::OnnxEmbedder::new_or_download().await?)),
-            #[cfg(not(feature = "onnx"))]
-            "onnx" => Err(EmbedError::UnsupportedBackend("onnx".to_string())),
             "api" => Ok(Box::new(api::ApiEmbedder::new(
-                self.config
-                    .embed
-                    .api_endpoint
+                e.api_endpoint
                     .clone()
                     .unwrap_or_else(|| "http://localhost:11434/api/embeddings".to_string()),
-                self.config.embed.api_model.clone(),
-                self.config
-                    .embed
-                    .dimensions
-                    .unwrap_or(DEFAULT_API_DIMENSIONS),
+                e.api_model.clone(),
+                e.dimensions.unwrap_or(DEFAULT_API_DIMENSIONS),
             ))),
             other => Err(EmbedError::UnsupportedBackend(other.to_string())),
         }

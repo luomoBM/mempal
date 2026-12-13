@@ -1,11 +1,9 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::core::{db::Database, types::ReindexSource};
+use crate::core::db::Database;
 use crate::embed::Embedder;
 
 use super::{
@@ -55,105 +53,71 @@ pub enum ReindexError {
 pub async fn reindex_sources<E: Embedder + ?Sized>(
     db: &Database,
     embedder: &E,
-    options: ReindexOptions,
+    opts: ReindexOptions,
 ) -> Result<ReindexReport, ReindexError> {
-    let sources = match options.mode {
+    let sources = match opts.mode {
         ReindexMode::Stale => db.reindex_sources_stale(CURRENT_NORMALIZE_VERSION)?,
         ReindexMode::Force => db.reindex_sources_force()?,
     };
-
     let mut report = ReindexReport {
-        candidate_drawers: sources.iter().map(|source| source.drawer_count).sum(),
+        candidate_drawers: sources.iter().map(|s| s.drawer_count).sum(),
         candidate_sources: sources.len() as u64,
-        ..ReindexReport::default()
+        ..Default::default()
     };
-
-    // P117: the source-file existence scan runs in dry-run too, so the
-    // report is a real feasibility statement (sources ingested without an
-    // on-disk file — e.g. MCP-ingested content — are not reindexable).
-    let mut reindexable = Vec::new();
-    let mut reference_summaries = HashMap::new();
-    let mut counted_protected_sources = HashSet::new();
-    for source in sources {
-        let Some(source_file) = source.source_file.as_deref() else {
+    let (mut todo, mut summaries, mut counted) = (Vec::new(), HashMap::new(), HashSet::new());
+    for s in sources {
+        let Some(sf) = s
+            .source_file
+            .as_deref()
+            .filter(|p| PathBuf::from(p).is_file())
+        else {
             report.skipped_missing_sources += 1;
-            report.skipped_missing_drawers += source.drawer_count;
+            report.skipped_missing_drawers += s.drawer_count;
             continue;
         };
-        if !PathBuf::from(source_file).is_file() {
-            report.skipped_missing_sources += 1;
-            report.skipped_missing_drawers += source.drawer_count;
-            continue;
-        }
-
-        let source_key = (source_file.to_string(), source.wing.clone());
-        let reference_summary = if let Some(summary) = reference_summaries.get(&source_key) {
-            *summary
-        } else {
-            let summary = db.source_knowledge_reference_summary(source_file, &source.wing)?;
-            reference_summaries.insert(source_key.clone(), summary);
-            summary
+        let key = (sf.to_string(), s.wing.clone());
+        let sum = match summaries.get(&key) {
+            Some(&v) => v,
+            None => {
+                let v = db.source_knowledge_reference_summary(sf, &s.wing)?;
+                summaries.insert(key.clone(), v);
+                v
+            }
         };
-        if reference_summary.referenced_drawers > 0 {
+        if sum.referenced_drawers > 0 {
             report.skipped_protected_sources += 1;
-            report.skipped_protected_drawers += source.drawer_count;
-            if counted_protected_sources.insert(source_key) {
-                report.protecting_references += reference_summary.references;
+            report.skipped_protected_drawers += s.drawer_count;
+            if counted.insert(key) {
+                report.protecting_references += sum.references;
             }
             continue;
         }
-
-        reindexable.push(source);
+        todo.push(s);
     }
-
-    if options.dry_run {
+    if opts.dry_run {
         return Ok(report);
     }
-
-    for source in reindexable {
-        let source_file = source
-            .source_file
-            .as_deref()
-            .expect("checked Some above")
-            .to_string();
-        let source_path = PathBuf::from(&source_file);
-        let stats = reindex_one_source(db, embedder, &source, &source_file, source_path).await?;
-        report.processed_sources += 1;
-        report.reingested_files += stats.files;
-        report.reingested_chunks += stats.chunks;
-        report.skipped_existing_chunks += stats.skipped;
-    }
-
-    Ok(report)
-}
-
-#[allow(clippy::result_large_err)]
-async fn reindex_one_source<E: Embedder + ?Sized>(
-    db: &Database,
-    embedder: &E,
-    source: &ReindexSource,
-    source_file: &str,
-    source_path: PathBuf,
-) -> Result<super::IngestStats, ReindexError> {
-    ingest_file_with_options(
-        db,
-        embedder,
-        &source_path,
-        &source.wing,
-        IngestOptions {
-            room: source.room.as_deref(),
-            source_root: source_path.parent(),
-            dry_run: false,
-            source_file_override: Some(source_file),
+    for s in todo {
+        let sf = s.source_file.as_deref().expect("checked Some above");
+        let path = PathBuf::from(sf);
+        let io = IngestOptions {
+            room: s.room.as_deref(),
+            source_root: path.parent(),
+            source_file_override: Some(sf),
             replace_existing_source: true,
             replace_across_rooms: true,
-            no_strip_noise: false,
-            ..IngestOptions::default()
-        },
-    )
-    .await
-    .map_err(|source| ReindexError::Ingest {
-        source_file: source_file.to_string(),
-        source,
-    })
+            ..Default::default()
+        };
+        let st = ingest_file_with_options(db, embedder, &path, &s.wing, io)
+            .await
+            .map_err(|source| ReindexError::Ingest {
+                source_file: sf.into(),
+                source,
+            })?;
+        report.processed_sources += 1;
+        report.reingested_files += st.files;
+        report.reingested_chunks += st.chunks;
+        report.skipped_existing_chunks += st.skipped;
+    }
+    Ok(report)
 }

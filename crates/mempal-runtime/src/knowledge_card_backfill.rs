@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::core::db::{Database, DbError};
+use crate::core::slugs::{
+    anchor_kind_slug, domain_slug, evidence_role_slug, status_slug, tier_slug,
+};
 use crate::core::types::{
     Drawer, KnowledgeCard, KnowledgeCardEvent, KnowledgeCardFilter, KnowledgeEventType,
     KnowledgeEvidenceLink, KnowledgeEvidenceRole,
 };
-use crate::core::utils::current_timestamp;
+use crate::core::utils::{current_timestamp, hashed_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeCardBackfillReport {
@@ -44,7 +46,7 @@ pub struct KnowledgeCardBackfillApplyOptions {
     pub execute: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeCardBackfillApplyResult {
     pub dry_run: bool,
     pub ready_count: usize,
@@ -69,319 +71,165 @@ pub fn build_backfill_report(
     db: &Database,
     filter: &KnowledgeCardFilter,
 ) -> Result<KnowledgeCardBackfillReport, DbError> {
-    let drawers = db.list_knowledge_drawers_for_card_backfill(filter)?;
-    let mut candidates = Vec::with_capacity(drawers.len());
-    let mut ready_count = 0;
-    let mut skipped_count = 0;
-    let mut already_exists_count = 0;
-
-    for drawer in drawers {
-        let candidate = classify_drawer(db, drawer)?;
-        match candidate.status {
-            KnowledgeCardBackfillStatus::Ready => ready_count += 1,
-            KnowledgeCardBackfillStatus::Skipped => skipped_count += 1,
-            KnowledgeCardBackfillStatus::AlreadyExists => already_exists_count += 1,
-        }
-        candidates.push(candidate);
-    }
-
+    let r = apply_backfill(
+        db,
+        filter,
+        KnowledgeCardBackfillApplyOptions { execute: false },
+    )?;
     Ok(KnowledgeCardBackfillReport {
-        ready_count,
-        skipped_count,
-        already_exists_count,
-        candidates,
+        ready_count: r.ready_count,
+        skipped_count: r.skipped_count,
+        already_exists_count: r.already_exists_count,
+        candidates: r.candidates,
     })
 }
 
 pub fn apply_backfill(
     db: &Database,
     filter: &KnowledgeCardFilter,
-    options: KnowledgeCardBackfillApplyOptions,
+    opts: KnowledgeCardBackfillApplyOptions,
 ) -> Result<KnowledgeCardBackfillApplyResult, DbError> {
-    let drawers = db.list_knowledge_drawers_for_card_backfill(filter)?;
-    let mut candidates = Vec::with_capacity(drawers.len());
-    let mut ready_count = 0;
-    let mut skipped_count = 0;
-    let mut already_exists_count = 0;
-    let mut created_count = 0;
-    let mut linked_count = 0;
-    let mut event_count = 0;
-    let mut link_errors = Vec::new();
-
-    for drawer in drawers {
-        let candidate = classify_drawer(db, drawer.clone())?;
-        match candidate.status {
+    let mut res = KnowledgeCardBackfillApplyResult {
+        dry_run: !opts.execute,
+        ..Default::default()
+    };
+    for d in db.list_knowledge_drawers_for_card_backfill(filter)? {
+        let cand = classify_drawer(db, &d)?;
+        match cand.status {
             KnowledgeCardBackfillStatus::Ready => {
-                ready_count += 1;
-                if options.execute {
-                    let card_id = candidate.prospective_card_id.clone();
-                    create_card_and_event(db, &drawer, &card_id)?;
-                    created_count += 1;
-                    event_count += 1;
-                    for (role, evidence_drawer_id) in evidence_refs_by_role(&drawer) {
-                        let link = KnowledgeEvidenceLink {
-                            id: prospective_link_id(&card_id, &evidence_drawer_id, &role),
-                            card_id: card_id.clone(),
-                            evidence_drawer_id: evidence_drawer_id.clone(),
-                            role: role.clone(),
-                            note: Some(format!("backfilled from {}", drawer.id)),
-                            created_at: current_timestamp(),
-                        };
-                        match db.insert_knowledge_evidence_link(&link) {
-                            Ok(()) => linked_count += 1,
-                            Err(error) => link_errors.push(KnowledgeCardBackfillLinkError {
-                                card_id: card_id.clone(),
-                                evidence_drawer_id: evidence_drawer_id.clone(),
-                                role: evidence_role_slug(&role).to_string(),
-                                error: error.to_string(),
-                            }),
+                res.ready_count += 1;
+                if opts.execute {
+                    let cid = &cand.prospective_card_id;
+                    create_card_and_event(db, &d, cid)?;
+                    res.created_count += 1;
+                    res.event_count += 1;
+                    for (role, refs) in [
+                        (KnowledgeEvidenceRole::Supporting, &d.supporting_refs),
+                        (KnowledgeEvidenceRole::Verification, &d.verification_refs),
+                        (
+                            KnowledgeEvidenceRole::Counterexample,
+                            &d.counterexample_refs,
+                        ),
+                        (KnowledgeEvidenceRole::Teaching, &d.teaching_refs),
+                    ] {
+                        let rs = evidence_role_slug(&role);
+                        for eid in refs {
+                            let link = KnowledgeEvidenceLink {
+                                id: hashed_id(
+                                    "link",
+                                    16,
+                                    &["knowledge-card-backfill-link-v1", cid, eid, rs],
+                                ),
+                                card_id: cid.clone(),
+                                evidence_drawer_id: eid.clone(),
+                                role: role.clone(),
+                                note: Some(format!("backfilled from {}", d.id)),
+                                created_at: current_timestamp(),
+                            };
+                            match db.insert_knowledge_evidence_link(&link) {
+                                Ok(()) => res.linked_count += 1,
+                                Err(e) => res.link_errors.push(KnowledgeCardBackfillLinkError {
+                                    card_id: cid.clone(),
+                                    evidence_drawer_id: eid.clone(),
+                                    role: rs.into(),
+                                    error: e.to_string(),
+                                }),
+                            }
                         }
                     }
                 }
             }
-            KnowledgeCardBackfillStatus::Skipped => skipped_count += 1,
-            KnowledgeCardBackfillStatus::AlreadyExists => already_exists_count += 1,
+            KnowledgeCardBackfillStatus::Skipped => res.skipped_count += 1,
+            KnowledgeCardBackfillStatus::AlreadyExists => res.already_exists_count += 1,
         }
-        candidates.push(candidate);
+        res.candidates.push(cand);
     }
-
-    Ok(KnowledgeCardBackfillApplyResult {
-        dry_run: !options.execute,
-        ready_count,
-        skipped_count,
-        already_exists_count,
-        created_count,
-        linked_count,
-        event_count,
-        link_errors,
-        candidates,
-    })
+    Ok(res)
 }
 
 pub fn prospective_card_id(source_drawer_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"knowledge-card-backfill-v1");
-    hasher.update([0]);
-    hasher.update(source_drawer_id.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    format!("card_{}", &digest[..16])
+    hashed_id(
+        "card",
+        16,
+        &["knowledge-card-backfill-v1", source_drawer_id],
+    )
 }
 
-fn prospective_link_id(
-    card_id: &str,
-    evidence_drawer_id: &str,
-    role: &KnowledgeEvidenceRole,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"knowledge-card-backfill-link-v1");
-    hasher.update([0]);
-    hasher.update(card_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(evidence_drawer_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(evidence_role_slug(role).as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    format!("link_{}", &digest[..16])
-}
-
-fn classify_drawer(
-    db: &Database,
-    drawer: Drawer,
-) -> Result<KnowledgeCardBackfillCandidate, DbError> {
-    let prospective_card_id = prospective_card_id(&drawer.id);
-    let reasons = skip_reasons(&drawer);
+fn classify_drawer(db: &Database, d: &Drawer) -> Result<KnowledgeCardBackfillCandidate, DbError> {
+    let cid = prospective_card_id(&d.id);
+    let reasons: Vec<String> = [
+        (
+            d.statement.as_deref().is_none_or(|v| v.trim().is_empty()),
+            "missing statement",
+        ),
+        (d.tier.is_none(), "missing tier"),
+        (d.status.is_none(), "missing status"),
+        (d.field.trim().is_empty(), "missing field"),
+        (d.anchor_id.trim().is_empty(), "missing anchor_id"),
+    ]
+    .into_iter()
+    .filter(|(miss, _)| *miss)
+    .map(|(_, msg)| msg.into())
+    .collect();
     let status = if !reasons.is_empty() {
         KnowledgeCardBackfillStatus::Skipped
-    } else if db.get_knowledge_card(&prospective_card_id)?.is_some() {
+    } else if db.get_knowledge_card(&cid)?.is_some() {
         KnowledgeCardBackfillStatus::AlreadyExists
     } else {
         KnowledgeCardBackfillStatus::Ready
     };
-
     Ok(KnowledgeCardBackfillCandidate {
-        source_drawer_id: drawer.id,
-        prospective_card_id,
+        source_drawer_id: d.id.clone(),
+        prospective_card_id: cid,
         status,
         reasons,
-        statement: drawer.statement,
-        tier: drawer
-            .tier
-            .as_ref()
-            .map(knowledge_tier_slug)
-            .map(str::to_string),
-        knowledge_status: drawer
-            .status
-            .as_ref()
-            .map(knowledge_status_slug)
-            .map(str::to_string),
-        domain: memory_domain_slug(&drawer.domain).to_string(),
-        field: drawer.field,
-        anchor_kind: anchor_kind_slug(&drawer.anchor_kind).to_string(),
-        anchor_id: drawer.anchor_id,
+        statement: d.statement.clone(),
+        tier: d.tier.as_ref().map(tier_slug).map(str::to_string),
+        knowledge_status: d.status.as_ref().map(status_slug).map(str::to_string),
+        domain: domain_slug(&d.domain).into(),
+        field: d.field.clone(),
+        anchor_kind: anchor_kind_slug(&d.anchor_kind).into(),
+        anchor_id: d.anchor_id.clone(),
     })
 }
 
-fn create_card_and_event(db: &Database, drawer: &Drawer, card_id: &str) -> Result<(), DbError> {
+fn create_card_and_event(db: &Database, d: &Drawer, cid: &str) -> Result<(), DbError> {
     let now = current_timestamp();
     let card = KnowledgeCard {
-        id: card_id.to_string(),
-        statement: drawer.statement.clone().unwrap_or_default(),
-        content: drawer.content.clone(),
-        tier: drawer.tier.clone().expect("ready candidate must have tier"),
-        status: drawer
-            .status
-            .clone()
-            .expect("ready candidate must have status"),
-        domain: drawer.domain.clone(),
-        field: drawer.field.clone(),
-        anchor_kind: drawer.anchor_kind.clone(),
-        anchor_id: drawer.anchor_id.clone(),
-        parent_anchor_id: drawer.parent_anchor_id.clone(),
-        scope_constraints: drawer.scope_constraints.clone(),
-        trigger_hints: drawer.trigger_hints.clone(),
+        id: cid.into(),
+        statement: d.statement.clone().unwrap_or_default(),
+        content: d.content.clone(),
+        tier: d.tier.clone().expect("ready candidate must have tier"),
+        status: d.status.clone().expect("ready candidate must have status"),
+        domain: d.domain.clone(),
+        field: d.field.clone(),
+        anchor_kind: d.anchor_kind.clone(),
+        anchor_id: d.anchor_id.clone(),
+        parent_anchor_id: d.parent_anchor_id.clone(),
+        scope_constraints: d.scope_constraints.clone(),
+        trigger_hints: d.trigger_hints.clone(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
     let event = KnowledgeCardEvent {
-        id: prospective_created_event_id(card_id),
-        card_id: card_id.to_string(),
+        id: hashed_id(
+            "event",
+            16,
+            &["knowledge-card-backfill-created-event-v1", cid],
+        ),
+        card_id: cid.into(),
         event_type: KnowledgeEventType::Created,
         from_status: None,
-        to_status: drawer.status.clone(),
-        reason: format!("backfilled from Stage-1 knowledge drawer {}", drawer.id),
-        actor: Some("mempal".to_string()),
-        metadata: Some(serde_json::json!({
-            "source_drawer_id": drawer.id,
-            "source_file": drawer.source_file,
-        })),
+        to_status: d.status.clone(),
+        reason: format!("backfilled from Stage-1 knowledge drawer {}", d.id),
+        actor: Some("mempal".into()),
+        metadata: Some(
+            serde_json::json!({ "source_drawer_id": d.id, "source_file": d.source_file }),
+        ),
         created_at: now,
     };
-
-    db.conn().execute_batch("BEGIN IMMEDIATE TRANSACTION")?;
-    let result = db
-        .insert_knowledge_card(&card)
-        .and_then(|()| db.append_knowledge_event(&event));
-    match result {
-        Ok(()) => {
-            db.conn().execute_batch("COMMIT")?;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = db.conn().execute_batch("ROLLBACK");
-            Err(error)
-        }
-    }
-}
-
-fn prospective_created_event_id(card_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"knowledge-card-backfill-created-event-v1");
-    hasher.update([0]);
-    hasher.update(card_id.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    format!("event_{}", &digest[..16])
-}
-
-fn evidence_refs_by_role(drawer: &Drawer) -> Vec<(KnowledgeEvidenceRole, String)> {
-    let mut refs = Vec::new();
-    refs.extend(
-        drawer
-            .supporting_refs
-            .iter()
-            .cloned()
-            .map(|id| (KnowledgeEvidenceRole::Supporting, id)),
-    );
-    refs.extend(
-        drawer
-            .verification_refs
-            .iter()
-            .cloned()
-            .map(|id| (KnowledgeEvidenceRole::Verification, id)),
-    );
-    refs.extend(
-        drawer
-            .counterexample_refs
-            .iter()
-            .cloned()
-            .map(|id| (KnowledgeEvidenceRole::Counterexample, id)),
-    );
-    refs.extend(
-        drawer
-            .teaching_refs
-            .iter()
-            .cloned()
-            .map(|id| (KnowledgeEvidenceRole::Teaching, id)),
-    );
-    refs
-}
-
-fn skip_reasons(drawer: &Drawer) -> Vec<String> {
-    let mut reasons = Vec::new();
-    if drawer
-        .statement
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_none()
-    {
-        reasons.push("missing statement".to_string());
-    }
-    if drawer.tier.is_none() {
-        reasons.push("missing tier".to_string());
-    }
-    if drawer.status.is_none() {
-        reasons.push("missing status".to_string());
-    }
-    if drawer.field.trim().is_empty() {
-        reasons.push("missing field".to_string());
-    }
-    if drawer.anchor_id.trim().is_empty() {
-        reasons.push("missing anchor_id".to_string());
-    }
-    reasons
-}
-
-fn evidence_role_slug(value: &KnowledgeEvidenceRole) -> &'static str {
-    match value {
-        KnowledgeEvidenceRole::Supporting => "supporting",
-        KnowledgeEvidenceRole::Verification => "verification",
-        KnowledgeEvidenceRole::Counterexample => "counterexample",
-        KnowledgeEvidenceRole::Teaching => "teaching",
-    }
-}
-
-fn memory_domain_slug(value: &crate::core::types::MemoryDomain) -> &'static str {
-    match value {
-        crate::core::types::MemoryDomain::Project => "project",
-        crate::core::types::MemoryDomain::Agent => "agent",
-        crate::core::types::MemoryDomain::Skill => "skill",
-        crate::core::types::MemoryDomain::Global => "global",
-    }
-}
-
-fn knowledge_tier_slug(value: &crate::core::types::KnowledgeTier) -> &'static str {
-    match value {
-        crate::core::types::KnowledgeTier::Qi => "qi",
-        crate::core::types::KnowledgeTier::Shu => "shu",
-        crate::core::types::KnowledgeTier::DaoRen => "dao_ren",
-        crate::core::types::KnowledgeTier::DaoTian => "dao_tian",
-    }
-}
-
-fn knowledge_status_slug(value: &crate::core::types::KnowledgeStatus) -> &'static str {
-    match value {
-        crate::core::types::KnowledgeStatus::Candidate => "candidate",
-        crate::core::types::KnowledgeStatus::Promoted => "promoted",
-        crate::core::types::KnowledgeStatus::Canonical => "canonical",
-        crate::core::types::KnowledgeStatus::Demoted => "demoted",
-        crate::core::types::KnowledgeStatus::Retired => "retired",
-    }
-}
-
-fn anchor_kind_slug(value: &crate::core::types::AnchorKind) -> &'static str {
-    match value {
-        crate::core::types::AnchorKind::Global => "global",
-        crate::core::types::AnchorKind::Repo => "repo",
-        crate::core::types::AnchorKind::Worktree => "worktree",
-    }
+    db.with_immediate_transaction(|db| {
+        db.insert_knowledge_card(&card)?;
+        db.append_knowledge_event(&event)
+    })
 }

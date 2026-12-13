@@ -1,20 +1,20 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::core::{
     anchor,
     db::Database,
+    slugs::{parse_domain, status_slug, tier_slug},
     types::{
-        BootstrapIdentityParts, Drawer, KnowledgeStatus, KnowledgeTier, MemoryDomain, MemoryKind,
-        SourceType, TriggerHints,
+        AnchorKind, BootstrapIdentityParts, Drawer, KnowledgeStatus, KnowledgeTier, MemoryDomain,
+        MemoryKind, SourceType, TriggerHints,
     },
     utils::{build_bootstrap_drawer_id_from_parts, current_timestamp, knowledge_source_file},
 };
 use crate::ingest::normalize::CURRENT_NORMALIZE_VERSION;
+use crate::knowledge_gate::{append_audit_entry, validate_evidence_refs};
 
 #[derive(Debug, Clone)]
 pub struct DistillRequest {
@@ -53,55 +53,81 @@ pub struct PreparedDistill {
     pub drawer_id: String,
     pub content: String,
     drawer: Drawer,
-    supporting_refs: Vec<String>,
-    counterexample_refs: Vec<String>,
-    teaching_refs: Vec<String>,
 }
 
-pub fn prepare_distill(db: &Database, request: DistillRequest) -> Result<DistillPlan> {
-    if !(0..=5).contains(&request.importance) {
+pub fn prepare_distill(db: &Database, req: DistillRequest) -> Result<DistillPlan> {
+    if !(0..=5).contains(&req.importance) {
         bail!("importance must be between 0 and 5");
     }
-    let statement = trim_required(&request.statement, "statement")?;
-    let content = trim_required(&request.content, "content")?;
-    let wing = trim_required(&request.wing, "wing")?;
-    let room = trim_required(&request.room, "room")?;
-    let field = trim_required(&request.field, "field")?;
-    let domain = parse_domain(&request.domain)?;
-    let tier = parse_distill_tier(&request.tier)?;
-    let memory_kind = MemoryKind::Knowledge;
+    let trim_req = |v: &str, name: &str| {
+        let t = v.trim();
+        (!t.is_empty())
+            .then(|| t.to_string())
+            .ok_or_else(|| anyhow!("{name} must not be empty"))
+    };
+    let statement = trim_req(&req.statement, "statement")?;
+    let content = trim_req(&req.content, "content")?;
+    let wing = trim_req(&req.wing, "wing")?;
+    let room = trim_req(&req.room, "room")?;
+    let field = trim_req(&req.field, "field")?;
+    let domain = parse_domain(&req.domain).map_err(|e| anyhow!(e))?;
+    let tier = match req.tier.trim() {
+        "dao_ren" => KnowledgeTier::DaoRen,
+        "qi" => KnowledgeTier::Qi,
+        "dao_tian" | "shu" => bail!("distill only allows candidate dao_ren or qi"),
+        other => bail!("unsupported knowledge tier: {other}"),
+    };
     let status = KnowledgeStatus::Candidate;
-    let verification_refs: &[String] = &[];
 
-    let supporting_refs = normalized_nonempty_strings(&request.supporting_refs);
-    let counterexample_refs = normalized_nonempty_strings(&request.counterexample_refs);
-    let teaching_refs = normalized_nonempty_strings(&request.teaching_refs);
-    validate_distill_refs(db, "supporting_refs", &supporting_refs)?;
-    validate_distill_refs(db, "counterexample_refs", &counterexample_refs)?;
-    validate_distill_refs(db, "teaching_refs", &teaching_refs)?;
+    let supporting_refs = non_empty(&req.supporting_refs);
+    let counterexample_refs = non_empty(&req.counterexample_refs);
+    let teaching_refs = non_empty(&req.teaching_refs);
+    for (refs, label, empty_err) in [
+        (
+            &supporting_refs,
+            "supporting_refs",
+            Some("supporting_refs must not be empty"),
+        ),
+        (&counterexample_refs, "counterexample_refs", None),
+        (&teaching_refs, "teaching_refs", None),
+    ] {
+        validate_evidence_refs(db, refs, label, empty_err, "ref drawer")?;
+    }
 
-    let scope_constraints = request
+    let scope_constraints = req
         .scope_constraints
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-    let trigger_hints = request.trigger_hints.and_then(normalize_trigger_hints);
-    let anchor = distill_anchor(&domain, request.cwd.as_deref())?;
-    anchor::validate_anchor_domain(&domain, &anchor.anchor_kind)
-        .map_err(|message| anyhow::anyhow!(message.to_string()))?;
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let trigger_hints = req.trigger_hints.and_then(|h| {
+        let (intent_tags, workflow_bias, tool_needs) = (
+            non_empty(&h.intent_tags),
+            non_empty(&h.workflow_bias),
+            non_empty(&h.tool_needs),
+        );
+        (!(intent_tags.is_empty() && workflow_bias.is_empty() && tool_needs.is_empty())).then_some(
+            TriggerHints {
+                intent_tags,
+                workflow_bias,
+                tool_needs,
+            },
+        )
+    });
+    let anc = distill_anchor(&domain, req.cwd.as_deref())?;
+    anchor::validate_anchor_domain(&domain, &anc.anchor_kind).map_err(|m| anyhow!(m))?;
 
     let drawer_id = build_bootstrap_drawer_id_from_parts(
         &wing,
         Some(&room),
         &content,
         BootstrapIdentityParts {
-            memory_kind: &memory_kind,
+            memory_kind: &MemoryKind::Knowledge,
             domain: &domain,
             field: &field,
-            anchor_kind: &anchor.anchor_kind,
-            anchor_id: &anchor.anchor_id,
-            parent_anchor_id: anchor.parent_anchor_id.as_deref(),
+            anchor_kind: &anc.anchor_kind,
+            anchor_id: &anc.anchor_id,
+            parent_anchor_id: anc.parent_anchor_id.as_deref(),
             provenance: None,
             statement: Some(&statement),
             tier: Some(&tier),
@@ -109,31 +135,23 @@ pub fn prepare_distill(db: &Database, request: DistillRequest) -> Result<Distill
             supporting_refs: &supporting_refs,
             counterexample_refs: &counterexample_refs,
             teaching_refs: &teaching_refs,
-            verification_refs,
+            verification_refs: &[],
             scope_constraints: scope_constraints.as_deref(),
             trigger_hints: trigger_hints.as_ref(),
         },
     );
 
-    if request.dry_run {
-        return Ok(DistillPlan::Done(DistillOutcome {
-            drawer_id,
-            created: false,
-            dry_run: true,
-        }));
-    }
-
-    if db
-        .drawer_exists(&drawer_id)
-        .context("failed to check existing distilled drawer")?
+    if req.dry_run
+        || db
+            .drawer_exists(&drawer_id)
+            .context("failed to check existing distilled drawer")?
     {
         return Ok(DistillPlan::Done(DistillOutcome {
             drawer_id,
             created: false,
-            dry_run: false,
+            dry_run: req.dry_run,
         }));
     }
-
     let drawer = Drawer {
         id: drawer_id.clone(),
         content: content.clone(),
@@ -144,32 +162,28 @@ pub fn prepare_distill(db: &Database, request: DistillRequest) -> Result<Distill
         added_at: current_timestamp(),
         chunk_index: Some(0),
         normalize_version: CURRENT_NORMALIZE_VERSION,
-        importance: request.importance,
+        importance: req.importance,
         memory_kind: MemoryKind::Knowledge,
         domain,
         field,
-        anchor_kind: anchor.anchor_kind,
-        anchor_id: anchor.anchor_id,
-        parent_anchor_id: anchor.parent_anchor_id,
+        anchor_kind: anc.anchor_kind,
+        anchor_id: anc.anchor_id,
+        parent_anchor_id: anc.parent_anchor_id,
         provenance: None,
         statement: Some(statement),
         tier: Some(tier),
         status: Some(status),
-        supporting_refs: supporting_refs.clone(),
-        counterexample_refs: counterexample_refs.clone(),
-        teaching_refs: teaching_refs.clone(),
+        supporting_refs,
+        counterexample_refs,
+        teaching_refs,
         verification_refs: Vec::new(),
         scope_constraints,
         trigger_hints,
     };
-
     Ok(DistillPlan::Create(Box::new(PreparedDistill {
         drawer_id,
         content,
         drawer,
-        supporting_refs,
-        counterexample_refs,
-        teaching_refs,
     })))
 }
 
@@ -178,25 +192,18 @@ pub fn commit_distill(
     prepared: PreparedDistill,
     vector: &[f32],
 ) -> Result<DistillOutcome> {
-    db.insert_drawer(&prepared.drawer)
+    let d = &prepared.drawer;
+    db.insert_drawer(d)
         .context("failed to insert distilled knowledge drawer")?;
     db.insert_vector(&prepared.drawer_id, vector)
         .context("failed to insert distilled knowledge vector")?;
-    append_audit_entry(
-        db,
-        "knowledge_distill",
-        &serde_json::json!({
-            "drawer_id": prepared.drawer_id,
-            "statement": prepared.drawer.statement,
-            "tier": prepared.drawer.tier.as_ref().map(tier_slug),
-            "status": prepared.drawer.status.as_ref().map(status_slug),
-            "supporting_refs": prepared.supporting_refs,
-            "counterexample_refs": prepared.counterexample_refs,
-            "teaching_refs": prepared.teaching_refs,
-        }),
-    )
-    .context("failed to append audit log")?;
-
+    let details = serde_json::json!({
+        "drawer_id": prepared.drawer_id, "statement": d.statement,
+        "tier": d.tier.as_ref().map(tier_slug), "status": d.status.as_ref().map(status_slug),
+        "supporting_refs": d.supporting_refs, "counterexample_refs": d.counterexample_refs, "teaching_refs": d.teaching_refs,
+    });
+    append_audit_entry(db, "ts", "knowledge_distill", &details)
+        .context("failed to append audit log")?;
     Ok(DistillOutcome {
         drawer_id: prepared.drawer_id,
         created: true,
@@ -204,131 +211,26 @@ pub fn commit_distill(
     })
 }
 
-fn trim_required(value: &str, field: &str) -> Result<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        bail!("{field} must not be empty");
-    }
-    Ok(trimmed.to_string())
-}
-
-fn normalized_nonempty_strings(values: &[String]) -> Vec<String> {
+fn non_empty(values: &[String]) -> Vec<String> {
     values
         .iter()
-        .filter_map(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
         .collect()
-}
-
-fn normalize_trigger_hints(hints: TriggerHints) -> Option<TriggerHints> {
-    let intent_tags = normalized_nonempty_strings(&hints.intent_tags);
-    let workflow_bias = normalized_nonempty_strings(&hints.workflow_bias);
-    let tool_needs = normalized_nonempty_strings(&hints.tool_needs);
-    if intent_tags.is_empty() && workflow_bias.is_empty() && tool_needs.is_empty() {
-        return None;
-    }
-    Some(TriggerHints {
-        intent_tags,
-        workflow_bias,
-        tool_needs,
-    })
-}
-
-fn parse_domain(value: &str) -> Result<MemoryDomain> {
-    match value.trim() {
-        "project" => Ok(MemoryDomain::Project),
-        "agent" => Ok(MemoryDomain::Agent),
-        "skill" => Ok(MemoryDomain::Skill),
-        "global" => Ok(MemoryDomain::Global),
-        other => bail!("unsupported domain: {other}"),
-    }
-}
-
-fn parse_distill_tier(value: &str) -> Result<KnowledgeTier> {
-    match value.trim() {
-        "dao_ren" => Ok(KnowledgeTier::DaoRen),
-        "qi" => Ok(KnowledgeTier::Qi),
-        "dao_tian" | "shu" => bail!("distill only allows candidate dao_ren or qi"),
-        other => bail!("unsupported knowledge tier: {other}"),
-    }
 }
 
 fn distill_anchor(domain: &MemoryDomain, cwd: Option<&Path>) -> Result<anchor::DerivedAnchor> {
     if matches!(domain, MemoryDomain::Global) {
         return Ok(anchor::DerivedAnchor {
-            anchor_kind: crate::core::types::AnchorKind::Global,
-            anchor_id: "global://default".to_string(),
+            anchor_kind: AnchorKind::Global,
+            anchor_id: "global://default".into(),
             parent_anchor_id: None,
         });
     }
     let cwd = match cwd {
-        Some(path) => path.to_path_buf(),
+        Some(p) => p.to_path_buf(),
         None => std::env::current_dir().context("failed to read current directory")?,
     };
     anchor::derive_anchor_from_cwd(Some(&cwd)).context("failed to derive distill anchor")
-}
-
-fn validate_distill_refs(db: &Database, field: &str, refs: &[String]) -> Result<()> {
-    if field == "supporting_refs" && refs.is_empty() {
-        bail!("supporting_refs must not be empty");
-    }
-    for drawer_id in refs {
-        if !drawer_id.starts_with("drawer_") {
-            bail!("{field} must contain drawer ids");
-        }
-        let drawer = db
-            .get_drawer(drawer_id)
-            .with_context(|| format!("failed to load ref drawer {drawer_id}"))?
-            .with_context(|| format!("ref drawer not found: {drawer_id}"))?;
-        if drawer.memory_kind != MemoryKind::Evidence {
-            bail!("{field} must point to evidence drawers");
-        }
-    }
-    Ok(())
-}
-
-fn append_audit_entry(db: &Database, command: &str, details: &serde_json::Value) -> Result<()> {
-    let audit_path = db
-        .path()
-        .parent()
-        .map(|parent| parent.join("audit.jsonl"))
-        .unwrap_or_else(|| PathBuf::from("audit.jsonl"));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&audit_path)
-        .with_context(|| format!("failed to open audit log {}", audit_path.display()))?;
-    let entry = serde_json::json!({
-        "ts": current_timestamp(),
-        "command": command,
-        "details": details,
-    });
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string(&entry).context("failed to serialize audit entry")?
-    )
-    .with_context(|| format!("failed to write audit log {}", audit_path.display()))?;
-    Ok(())
-}
-
-fn tier_slug(value: &KnowledgeTier) -> &'static str {
-    match value {
-        KnowledgeTier::Qi => "qi",
-        KnowledgeTier::Shu => "shu",
-        KnowledgeTier::DaoRen => "dao_ren",
-        KnowledgeTier::DaoTian => "dao_tian",
-    }
-}
-
-fn status_slug(value: &KnowledgeStatus) -> &'static str {
-    match value {
-        KnowledgeStatus::Candidate => "candidate",
-        KnowledgeStatus::Promoted => "promoted",
-        KnowledgeStatus::Canonical => "canonical",
-        KnowledgeStatus::Demoted => "demoted",
-        KnowledgeStatus::Retired => "retired",
-    }
 }

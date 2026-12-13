@@ -3,6 +3,7 @@
 pub mod config;
 pub mod phase3;
 pub mod protocol;
+pub(crate) mod slugs;
 pub mod utils;
 
 pub mod db {

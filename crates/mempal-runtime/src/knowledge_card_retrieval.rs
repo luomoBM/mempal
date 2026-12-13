@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::context::derive_anchor_chain;
 use crate::core::{
     anchor,
     db::{Database, DbError},
+    slugs::{anchor_kind_slug, domain_slug, memory_kind_slug},
     types::{
-        AnchorKind, KnowledgeCard, KnowledgeEvidenceLink, KnowledgeEvidenceRole, KnowledgeStatus,
-        MemoryDomain, MemoryKind, RouteDecision,
+        KnowledgeCard, KnowledgeEvidenceRole, KnowledgeStatus, MemoryDomain, MemoryKind,
+        RouteDecision,
     },
 };
 use crate::embed::{EmbedError, Embedder};
@@ -58,214 +60,111 @@ pub struct RetrievedEvidenceCitation {
     pub score: f32,
 }
 
-#[derive(Debug, Clone)]
-struct AnchorCandidate {
-    anchor_kind: AnchorKind,
-    anchor_id: String,
-    domain: MemoryDomain,
-}
-
 pub async fn retrieve_knowledge_cards<E: Embedder + ?Sized>(
     db: &Database,
     embedder: &E,
-    request: KnowledgeCardRetrievalRequest,
+    req: KnowledgeCardRetrievalRequest,
 ) -> Result<Vec<RetrievedKnowledgeCard>> {
-    if request.top_k == 0 {
+    if req.top_k == 0 {
         return Ok(Vec::new());
     }
-    let query_vector = embedder
-        .embed(&[request.query.as_str()])
+    let qvec = embedder
+        .embed(&[req.query.as_str()])
         .await
         .map_err(KnowledgeCardRetrievalError::EmbedQuery)?
         .into_iter()
         .next()
         .ok_or(KnowledgeCardRetrievalError::MissingQueryVector)?;
-    retrieve_knowledge_cards_with_vector(db, request, &query_vector)
+    retrieve_knowledge_cards_with_vector(db, req, &qvec)
 }
 
 pub fn retrieve_knowledge_cards_with_vector(
     db: &Database,
-    request: KnowledgeCardRetrievalRequest,
+    req: KnowledgeCardRetrievalRequest,
     query_vector: &[f32],
 ) -> Result<Vec<RetrievedKnowledgeCard>> {
-    if request.top_k == 0 {
+    if req.top_k == 0 {
         return Ok(Vec::new());
     }
-
     let mut by_card = BTreeMap::<String, RetrievedKnowledgeCard>::new();
     let route = RouteDecision {
         wing: None,
         room: None,
         confidence: 0.0,
-        reason: "knowledge card linked-evidence retrieval".to_string(),
+        reason: "knowledge card linked-evidence retrieval".into(),
     };
 
-    for anchor in retrieval_anchors(&request)? {
-        let filters = SearchFilters {
-            memory_kind: Some(memory_kind_slug(&MemoryKind::Evidence).to_string()),
-            domain: Some(domain_slug(&anchor.domain).to_string()),
-            field: Some(request.field.clone()),
-            tier: None,
-            status: None,
-            anchor_kind: Some(anchor_kind_slug(&anchor.anchor_kind).to_string()),
+    for anchor in derive_anchor_chain(&req.cwd, &req.domain)? {
+        let opts = SearchOptions {
+            filters: SearchFilters {
+                memory_kind: Some(memory_kind_slug(&MemoryKind::Evidence).into()),
+                domain: Some(domain_slug(&anchor.domain).into()),
+                field: Some(req.field.clone()),
+                tier: None,
+                status: None,
+                anchor_kind: Some(anchor_kind_slug(&anchor.anchor_kind).into()),
+            },
+            with_neighbors: false,
         };
-        let evidence_results = search_with_vector_options(
+        let hits = search_with_vector_options(
             db,
-            &request.query,
+            &req.query,
             query_vector,
             route.clone(),
-            SearchOptions {
-                filters,
-                with_neighbors: false,
-            },
-            request.evidence_top_k.max(request.top_k),
+            opts,
+            req.evidence_top_k.max(req.top_k),
         )
         .map_err(KnowledgeCardRetrievalError::SearchEvidence)?;
 
-        for evidence in evidence_results {
-            if evidence.anchor_id != anchor.anchor_id {
-                continue;
-            }
-            let links = db
-                .knowledge_evidence_links_for_drawer(&evidence.drawer_id)
-                .map_err(KnowledgeCardRetrievalError::LoadMetadata)?;
-            for link in links {
+        for ev in hits.into_iter().filter(|e| e.anchor_id == anchor.anchor_id) {
+            for link in db
+                .knowledge_evidence_links_for_drawer(&ev.drawer_id)
+                .map_err(KnowledgeCardRetrievalError::LoadMetadata)?
+            {
                 let Some(card) = db
                     .get_knowledge_card(&link.card_id)
                     .map_err(KnowledgeCardRetrievalError::LoadMetadata)?
                 else {
                     continue;
                 };
-                if !card_is_retrievable(&card, &request, &anchor) {
+                if !matches!(
+                    card.status,
+                    KnowledgeStatus::Canonical | KnowledgeStatus::Promoted
+                ) || card.domain != anchor.domain
+                    || card.field != req.field
+                    || card.anchor_kind != anchor.anchor_kind
+                    || card.anchor_id != anchor.anchor_id
+                {
                     continue;
                 }
-                let citation =
-                    citation_from_link(&link, &evidence.source_file, evidence.similarity);
-                match by_card.get_mut(&card.id) {
-                    Some(existing) => {
-                        if citation.score > existing.score {
-                            existing.score = citation.score;
-                        }
-                        existing.evidence_citations.push(citation);
-                    }
-                    None => {
-                        by_card.insert(
-                            card.id.clone(),
-                            RetrievedKnowledgeCard {
-                                card,
-                                score: citation.score,
-                                evidence_citations: vec![citation],
-                            },
-                        );
-                    }
-                }
+                let cit = RetrievedEvidenceCitation {
+                    evidence_drawer_id: link.evidence_drawer_id,
+                    role: link.role,
+                    source_file: ev.source_file.clone(),
+                    score: ev.similarity,
+                };
+                by_card
+                    .entry(card.id.clone())
+                    .and_modify(|e| {
+                        e.score = e.score.max(cit.score);
+                        e.evidence_citations.push(cit.clone());
+                    })
+                    .or_insert_with(|| RetrievedKnowledgeCard {
+                        card,
+                        score: cit.score,
+                        evidence_citations: vec![cit],
+                    });
             }
         }
     }
 
-    let mut results = by_card.into_values().collect::<Vec<_>>();
-    results.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
+    let mut out: Vec<_> = by_card.into_values().collect();
+    out.sort_by(|l, r| {
+        r.score
+            .partial_cmp(&l.score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.card.id.cmp(&right.card.id))
+            .then_with(|| l.card.id.cmp(&r.card.id))
     });
-    results.truncate(request.top_k);
-    Ok(results)
-}
-
-fn retrieval_anchors(request: &KnowledgeCardRetrievalRequest) -> Result<Vec<AnchorCandidate>> {
-    let derived = anchor::derive_anchor_from_cwd(Some(&request.cwd))?;
-    let mut anchors = Vec::new();
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Worktree,
-        anchor_id: derived.anchor_id,
-        domain: request.domain.clone(),
-    });
-
-    let repo_anchor_id = derived
-        .parent_anchor_id
-        .unwrap_or_else(|| anchor::LEGACY_REPO_ANCHOR_ID.to_string());
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: repo_anchor_id,
-        domain: request.domain.clone(),
-    });
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: anchor::LEGACY_REPO_ANCHOR_ID.to_string(),
-        domain: request.domain.clone(),
-    });
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Global,
-        anchor_id: "global://default".to_string(),
-        domain: MemoryDomain::Global,
-    });
-
-    let mut seen = BTreeMap::new();
-    Ok(anchors
-        .into_iter()
-        .filter(|anchor| {
-            seen.insert(
-                (
-                    anchor_kind_slug(&anchor.anchor_kind).to_string(),
-                    anchor.anchor_id.clone(),
-                ),
-                (),
-            )
-            .is_none()
-        })
-        .collect())
-}
-
-fn card_is_retrievable(
-    card: &KnowledgeCard,
-    request: &KnowledgeCardRetrievalRequest,
-    anchor: &AnchorCandidate,
-) -> bool {
-    matches!(
-        card.status,
-        KnowledgeStatus::Canonical | KnowledgeStatus::Promoted
-    ) && card.domain == anchor.domain
-        && card.field == request.field
-        && card.anchor_kind == anchor.anchor_kind
-        && card.anchor_id == anchor.anchor_id
-}
-
-fn citation_from_link(
-    link: &KnowledgeEvidenceLink,
-    source_file: &str,
-    score: f32,
-) -> RetrievedEvidenceCitation {
-    RetrievedEvidenceCitation {
-        evidence_drawer_id: link.evidence_drawer_id.clone(),
-        role: link.role.clone(),
-        source_file: source_file.to_string(),
-        score,
-    }
-}
-
-fn memory_kind_slug(value: &MemoryKind) -> &'static str {
-    match value {
-        MemoryKind::Evidence => "evidence",
-        MemoryKind::Knowledge => "knowledge",
-    }
-}
-
-fn domain_slug(value: &MemoryDomain) -> &'static str {
-    match value {
-        MemoryDomain::Project => "project",
-        MemoryDomain::Agent => "agent",
-        MemoryDomain::Skill => "skill",
-        MemoryDomain::Global => "global",
-    }
-}
-
-fn anchor_kind_slug(value: &AnchorKind) -> &'static str {
-    match value {
-        AnchorKind::Global => "global",
-        AnchorKind::Repo => "repo",
-        AnchorKind::Worktree => "worktree",
-    }
+    out.truncate(req.top_k);
+    Ok(out)
 }

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::core::types::{RuntimeAdoptionEvent, RuntimeAdoptionSignal, RuntimeAdoptionTrack};
+use crate::core::{
+    phase3::RuntimeAdoptionSignalCounts, slugs::adoption_track_slug, types::RuntimeAdoptionEvent,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeAdoptionAnalyticsReport {
@@ -29,71 +31,46 @@ pub struct RuntimeAdoptionAnalyticsGroup {
 pub fn build_runtime_adoption_analytics(
     events: &[RuntimeAdoptionEvent],
 ) -> RuntimeAdoptionAnalyticsReport {
-    let mut groups = BTreeMap::<(String, String), RuntimeAdoptionAnalyticsGroup>::new();
+    let mut by_key = BTreeMap::<(&'static str, &str), Vec<&RuntimeAdoptionEvent>>::new();
     for event in events {
-        let track = runtime_adoption_track_slug(&event.track).to_string();
-        let feature = event.feature.clone();
-        let group = groups.entry((track.clone(), feature.clone())).or_insert(
+        by_key
+            .entry((adoption_track_slug(&event.track), event.feature.as_str()))
+            .or_default()
+            .push(event);
+    }
+    let groups = by_key
+        .into_iter()
+        .map(|((track, feature), group_events)| {
+            let c = RuntimeAdoptionSignalCounts::from_events(group_events);
+            let recommendation = if c.rollbacks > 0 || c.contradictions > 0 {
+                "review_before_default_change"
+            } else if c.misses > c.accepted {
+                "investigate_misses"
+            } else if c.rejected > c.accepted {
+                "observe_or_rollback"
+            } else if c.accepted >= 3 && c.rejected <= c.accepted {
+                "candidate_for_workflow_hardening"
+            } else {
+                "observe_more_evidence"
+            };
             RuntimeAdoptionAnalyticsGroup {
-                track,
-                feature,
-                total: 0,
-                used: 0,
-                accepted: 0,
-                rejected: 0,
-                misses: 0,
-                rollbacks: 0,
-                contradictions: 0,
-                neutral: 0,
-                recommendation: String::new(),
-            },
-        );
-        group.total += 1;
-        match event.signal {
-            RuntimeAdoptionSignal::Used => group.used += 1,
-            RuntimeAdoptionSignal::Accepted => group.accepted += 1,
-            RuntimeAdoptionSignal::Rejected => group.rejected += 1,
-            RuntimeAdoptionSignal::Miss => group.misses += 1,
-            RuntimeAdoptionSignal::Rollback => group.rollbacks += 1,
-            RuntimeAdoptionSignal::Contradiction => group.contradictions += 1,
-            RuntimeAdoptionSignal::Neutral => group.neutral += 1,
-        }
-    }
-
-    let mut groups = groups.into_values().collect::<Vec<_>>();
-    for group in &mut groups {
-        group.recommendation = recommendation_for(group).to_string();
-    }
-
+                track: track.into(),
+                feature: feature.into(),
+                total: c.total,
+                used: c.used,
+                accepted: c.accepted,
+                rejected: c.rejected,
+                misses: c.misses,
+                rollbacks: c.rollbacks,
+                contradictions: c.contradictions,
+                neutral: c.neutral,
+                recommendation: recommendation.into(),
+            }
+        })
+        .collect();
     RuntimeAdoptionAnalyticsReport {
         writes: false,
         total_events: events.len(),
         groups,
-    }
-}
-
-fn recommendation_for(group: &RuntimeAdoptionAnalyticsGroup) -> &'static str {
-    if group.rollbacks > 0 || group.contradictions > 0 {
-        return "review_before_default_change";
-    }
-    if group.misses > group.accepted {
-        return "investigate_misses";
-    }
-    if group.rejected > group.accepted {
-        return "observe_or_rollback";
-    }
-    if group.accepted >= 3 && group.rejected <= group.accepted {
-        return "candidate_for_workflow_hardening";
-    }
-    "observe_more_evidence"
-}
-
-fn runtime_adoption_track_slug(track: &RuntimeAdoptionTrack) -> &'static str {
-    match track {
-        RuntimeAdoptionTrack::RuntimeAdoption => "runtime_adoption",
-        RuntimeAdoptionTrack::CardContext => "card_context",
-        RuntimeAdoptionTrack::CardEmbedding => "card_embedding",
-        RuntimeAdoptionTrack::Evaluator => "evaluator",
-        RuntimeAdoptionTrack::ResearchAdapter => "research_adapter",
     }
 }

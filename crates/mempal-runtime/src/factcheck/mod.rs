@@ -1,18 +1,13 @@
 //! Offline fact-checking against KG triples + entity registry (P9-A).
-//!
-//! Given a text blob, detect three contradiction classes:
-//! 1. SimilarNameConflict — mentioned name ≤2 edit distance from known entity
-//! 2. RelationContradiction — KG has incompatible predicate for same (subject, object)
-//! 3. StaleFact — text asserts a triple whose KG row has valid_to < now
-//!
-//! Zero LLM, zero network, deterministic. Time is Unix seconds (String) to
-//! match the existing KG storage convention (no chrono dep).
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::core::db::{Database, DbError};
+use crate::core::{
+    db::{Database, DbError},
+    utils::current_unix_secs,
+};
 
 pub mod contradictions;
 pub mod names;
@@ -38,7 +33,6 @@ pub enum FactIssue {
         subject: String,
         predicate: String,
         object: String,
-        /// Unix seconds as stored in DB (triple.valid_to).
         valid_to: String,
         triple_id: String,
     },
@@ -67,14 +61,12 @@ pub fn validate_scope<'a>(
     room: Option<&'a str>,
 ) -> Result<Option<(&'a str, Option<&'a str>)>, FactCheckError> {
     match (wing.map(str::trim), room.map(str::trim)) {
-        (None, Some(_)) => Err(FactCheckError::InvalidScope(
-            "room requires wing".to_string(),
-        )),
+        (None, Some(_)) => Err(FactCheckError::InvalidScope("room requires wing".into())),
         (Some(""), _) => Err(FactCheckError::InvalidScope(
-            "wing must not be empty".to_string(),
+            "wing must not be empty".into(),
         )),
         (_, Some("")) => Err(FactCheckError::InvalidScope(
-            "room must not be empty".to_string(),
+            "room must not be empty".into(),
         )),
         (Some(wing), room) => Ok(Some((wing, room))),
         (None, None) => Ok(None),
@@ -93,25 +85,10 @@ pub fn resolve_now(now: Option<&str>) -> Result<u64, FactCheckError> {
                 ))
             })
         }
-        None => {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            Ok(SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0))
-        }
+        None => Ok(current_unix_secs()),
     }
 }
 
-/// Run fact check against the KG.
-///
-/// `now_unix_secs`: Unix seconds for the "now" cutoff used by StaleFact
-/// detection. Matches the KG storage convention (`valid_to` is text Unix
-/// seconds). Callers should use `crate::core::utils::current_timestamp()`
-/// to obtain the current value.
-///
-/// `scope`: optional `(wing, room)` filter for which drawers contribute
-/// to the known-entity set. `None` = all wings.
 pub fn check(
     text: &str,
     db: &Database,
@@ -125,10 +102,8 @@ pub fn check(
     let text_names = names::candidates_from_text(text);
     let known = names::query_known_entities(db, scope)?;
     let mut issues = names::detect_similar_name_conflicts(&text_names, &known);
-
     let text_triples = relations::extract_triples(text);
     let kg_triples_scanned = db.triple_count().unwrap_or(0) as usize;
-
     issues.extend(contradictions::detect_relation_contradictions(
         db,
         &text_triples,
@@ -138,7 +113,6 @@ pub fn check(
         &text_triples,
         now_unix_secs,
     )?);
-
     Ok(FactCheckReport {
         issues,
         checked_entities: text_names,

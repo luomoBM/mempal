@@ -34,58 +34,51 @@ pub enum ProjectPathFilterError {
 
 pub fn project_walk(
     root: &Path,
-    options: &ProjectPathFilterOptions,
+    opts: &ProjectPathFilterOptions,
 ) -> Result<ignore::Walk, ProjectPathFilterError> {
-    for path in &options.custom_ignore_files {
-        if !path.is_file() {
-            return Err(ProjectPathFilterError::MissingCustomIgnoreFile { path: path.clone() });
-        }
+    if let Some(missing) = opts.custom_ignore_files.iter().find(|p| !p.is_file()) {
+        return Err(ProjectPathFilterError::MissingCustomIgnoreFile {
+            path: missing.clone(),
+        });
     }
-
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .git_ignore(options.respect_gitignore)
-        .git_exclude(options.respect_gitignore)
-        .git_global(options.respect_gitignore)
+    let mut b = WalkBuilder::new(root);
+    b.hidden(false)
+        .git_ignore(opts.respect_gitignore)
+        .git_exclude(opts.respect_gitignore)
+        .git_global(opts.respect_gitignore)
         .require_git(false)
         .parents(true);
-
-    let mempalignore = root.join(".mempalignore");
-    if options.respect_mempalignore && mempalignore.is_file() {
-        builder.add_ignore(mempalignore);
+    let mi = root.join(".mempalignore");
+    if opts.respect_mempalignore && mi.is_file() {
+        b.add_ignore(mi);
     }
-
-    for path in &options.custom_ignore_files {
-        builder.add_ignore(path);
+    for p in &opts.custom_ignore_files {
+        b.add_ignore(p);
     }
-
-    builder.filter_entry(|entry| !is_hard_skipped_dir(entry.path()));
-    Ok(builder.build())
+    b.filter_entry(|e| !is_hard_skipped_dir(e.path()));
+    Ok(b.build())
 }
 
 pub fn is_hard_skipped_dir(path: &Path) -> bool {
     path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| matches!(name, ".git" | "target" | "node_modules"))
-        .unwrap_or(false)
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| matches!(n, ".git" | "target" | "node_modules"))
 }
 
 pub fn collect_relative_paths(
     root: &Path,
-    options: &ProjectPathFilterOptions,
+    opts: &ProjectPathFilterOptions,
 ) -> Result<Vec<String>, ProjectPathFilterError> {
     let mut paths = Vec::new();
-    for entry in project_walk(root, options)? {
+    for entry in project_walk(root, opts)? {
         let entry = entry.map_err(|source| ProjectPathFilterError::Walk {
             path: root.to_path_buf(),
             source,
         })?;
-        if entry.path() == root {
-            continue;
-        }
-        if let Ok(relative) = entry.path().strip_prefix(root) {
-            paths.push(relative.to_string_lossy().replace('\\', "/"));
+        if entry.path() != root
+            && let Ok(rel) = entry.path().strip_prefix(root)
+        {
+            paths.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     paths.sort();
@@ -98,85 +91,57 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    fn write(path: &std::path::Path, content: &str) {
-        fs::write(path, content).expect("write fixture");
-    }
-
     #[test]
-    fn default_walk_respects_gitignore_and_mempalignore() {
-        let tmp = TempDir::new().expect("tempdir");
-        let root = tmp.path();
-        fs::create_dir_all(root.join("src/auth")).expect("src");
-        fs::create_dir_all(root.join("dist/build-room")).expect("dist");
-        fs::create_dir_all(root.join("generated/gen-room")).expect("generated");
-        fs::create_dir_all(root.join("target/release-room")).expect("target");
-        write(&root.join(".gitignore"), "dist/\n");
-        write(&root.join(".mempalignore"), "generated/\n");
+    fn project_path_filter_rules_and_errors() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        for d in [
+            "src/auth",
+            "dist/build-room",
+            "generated/gen-room",
+            "target/release-room",
+            "notes/api",
+        ] {
+            fs::create_dir_all(p.join(d)).unwrap();
+        }
+        for (f, b) in [
+            (".gitignore", "dist/\n"),
+            (".mempalignore", "generated/\n"),
+            ("custom.ignore", "notes/\n"),
+        ] {
+            fs::write(p.join(f), b).unwrap();
+        }
+        let run = |opts| collect_relative_paths(p, &opts);
+        let def = run(ProjectPathFilterOptions::default()).unwrap();
+        assert!(def.iter().any(|x| x == "src/auth"));
+        for skip in ["dist/", "generated/", "target/"] {
+            assert!(!def.iter().any(|x| x.starts_with(skip)));
+        }
+        let no_git = run(ProjectPathFilterOptions {
+            respect_gitignore: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(no_git.iter().any(|x| x.starts_with("dist/")));
+        assert!(!no_git.iter().any(|x| x.starts_with("generated/")));
 
-        let paths = collect_relative_paths(root, &ProjectPathFilterOptions::default())
-            .expect("walk succeeds");
+        let custom_opts = ProjectPathFilterOptions {
+            custom_ignore_files: vec![p.join("custom.ignore")],
+            ..Default::default()
+        };
+        assert!(
+            !run(custom_opts)
+                .unwrap()
+                .iter()
+                .any(|x| x.starts_with("notes/"))
+        );
 
-        assert!(paths.iter().any(|path| path == "src/auth"));
-        assert!(!paths.iter().any(|path| path.starts_with("dist/")));
-        assert!(!paths.iter().any(|path| path.starts_with("generated/")));
-        assert!(!paths.iter().any(|path| path.starts_with("target/")));
-    }
-
-    #[test]
-    fn no_gitignore_keeps_mempalignore() {
-        let tmp = TempDir::new().expect("tempdir");
-        let root = tmp.path();
-        fs::create_dir_all(root.join("dist/build-room")).expect("dist");
-        fs::create_dir_all(root.join("generated/gen-room")).expect("generated");
-        write(&root.join(".gitignore"), "dist/\n");
-        write(&root.join(".mempalignore"), "generated/\n");
-
-        let paths = collect_relative_paths(
-            root,
-            &ProjectPathFilterOptions {
-                respect_gitignore: false,
-                ..ProjectPathFilterOptions::default()
-            },
-        )
-        .expect("walk succeeds");
-
-        assert!(paths.iter().any(|path| path.starts_with("dist/")));
-        assert!(!paths.iter().any(|path| path.starts_with("generated/")));
-    }
-
-    #[test]
-    fn custom_ignore_file_is_validated_and_applied() {
-        let tmp = TempDir::new().expect("tempdir");
-        let root = tmp.path();
-        let custom = root.join("custom.ignore");
-        fs::create_dir_all(root.join("notes/api")).expect("notes");
-        write(&custom, "notes/\n");
-
-        let paths = collect_relative_paths(
-            root,
-            &ProjectPathFilterOptions {
-                custom_ignore_files: vec![custom],
-                ..ProjectPathFilterOptions::default()
-            },
-        )
-        .expect("walk succeeds");
-
-        assert!(!paths.iter().any(|path| path.starts_with("notes/")));
-    }
-
-    #[test]
-    fn missing_custom_ignore_file_is_an_error() {
-        let tmp = TempDir::new().expect("tempdir");
-        let missing = tmp.path().join("missing.ignore");
-        let err = collect_relative_paths(
-            tmp.path(),
-            &ProjectPathFilterOptions {
-                custom_ignore_files: vec![missing.clone()],
-                ..ProjectPathFilterOptions::default()
-            },
-        )
-        .expect_err("missing ignore file should fail");
-
+        let missing = p.join("missing.ignore");
+        let err = run(ProjectPathFilterOptions {
+            custom_ignore_files: vec![missing.clone()],
+            ..Default::default()
+        })
+        .unwrap_err();
         assert!(err.to_string().contains(&missing.display().to_string()));
     }
 }

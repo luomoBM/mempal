@@ -1,19 +1,18 @@
 #![warn(clippy::all)]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::core::{
     anchor,
-    db::Database,
-    db::DbError,
+    db::{Database, DbError},
+    slugs::{anchor_kind_slug, domain_slug, memory_kind_slug, status_slug, tier_slug},
     types::{
-        AnchorKind, KnowledgeCard, KnowledgeCardFilter, KnowledgeEvidenceLink,
-        KnowledgeEvidenceRole, KnowledgeStatus, KnowledgeTier, MemoryDomain, MemoryKind,
-        RouteDecision, SearchResult, TriggerHints,
+        AnchorKind, KnowledgeCard, KnowledgeCardFilter, KnowledgeEvidenceRole, KnowledgeStatus,
+        KnowledgeTier, MemoryDomain, MemoryKind, RouteDecision, TriggerHints,
     },
 };
 use crate::embed::{EmbedError, Embedder};
@@ -47,12 +46,9 @@ pub struct ContextRequest {
     pub include_cards: bool,
     pub max_items: usize,
     pub dao_tian_limit: usize,
-    /// P106: include the read-only `distill_suggestions` signal. Defaults to
-    /// true at the CLI/MCP surfaces; never changes the assembled sections.
     pub include_distill_suggestions: bool,
 }
 
-/// P106 distill-signal thresholds. Fixed constants in v1 (not config-tunable).
 pub const DISTILL_SIGNAL_MIN_EVIDENCE: i64 = 5;
 pub const DISTILL_SIGNAL_MAX_SUGGESTIONS: usize = 3;
 pub const DISTILL_SIGNAL_SAMPLE_LIMIT: usize = 3;
@@ -70,14 +66,9 @@ pub struct ContextPack {
     pub field: String,
     pub anchors: Vec<ContextAnchor>,
     pub sections: Vec<ContextSection>,
-    /// P106: read-only signal flagging fields where evidence is dense but no
-    /// promoted knowledge exists yet. Empty when disabled or nothing qualifies.
-    /// Never alters `sections`.
     pub distill_suggestions: Vec<DistillSuggestion>,
 }
 
-/// P106: a read-only suggestion that a `field` is worth distilling. The agent
-/// MAY act on it via the explicit distill -> gate lifecycle; mempal never acts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DistillSuggestion {
     pub field: String,
@@ -121,415 +112,327 @@ pub struct ContextEvidenceCitation {
 }
 
 #[derive(Debug, Clone)]
-struct AnchorCandidate {
-    anchor_kind: AnchorKind,
-    anchor_id: String,
-    domain: MemoryDomain,
+pub(crate) struct AnchorCandidate {
+    pub(crate) anchor_kind: AnchorKind,
+    pub(crate) anchor_id: String,
+    pub(crate) domain: MemoryDomain,
 }
 
-#[derive(Debug, Clone)]
-struct CandidateQuery<'a> {
-    request: &'a ContextRequest,
-    query_vector: &'a [f32],
-    route: &'a RouteDecision,
-    anchor: &'a AnchorCandidate,
-    memory_kind: MemoryKind,
-    tier: Option<KnowledgeTier>,
-    status: Option<KnowledgeStatus>,
-    top_k: usize,
-}
-
-struct CardAppendState<'a> {
-    seen: &'a mut BTreeSet<String>,
-    items: &'a mut Vec<ContextItem>,
-    remaining: &'a mut usize,
-    tier_remaining: &'a mut usize,
+pub(crate) fn derive_anchor_chain(
+    cwd: &Path,
+    domain: &MemoryDomain,
+) -> std::result::Result<Vec<AnchorCandidate>, anchor::AnchorError> {
+    let d = anchor::derive_anchor_from_cwd(Some(cwd))?;
+    let repo = d
+        .parent_anchor_id
+        .unwrap_or_else(|| anchor::LEGACY_REPO_ANCHOR_ID.into());
+    let mut seen = BTreeSet::new();
+    let chain = [
+        (AnchorKind::Worktree, d.anchor_id, domain.clone()),
+        (AnchorKind::Repo, repo, domain.clone()),
+        (
+            AnchorKind::Repo,
+            anchor::LEGACY_REPO_ANCHOR_ID.into(),
+            domain.clone(),
+        ),
+        (
+            AnchorKind::Global,
+            "global://default".into(),
+            MemoryDomain::Global,
+        ),
+    ];
+    Ok(chain
+        .into_iter()
+        .filter(|(k, id, _)| seen.insert((anchor_kind_slug(k), id.clone())))
+        .map(|(anchor_kind, anchor_id, domain)| AnchorCandidate {
+            anchor_kind,
+            anchor_id,
+            domain,
+        })
+        .collect())
 }
 
 pub async fn assemble_context<E: Embedder + ?Sized>(
     db: &Database,
     embedder: &E,
-    request: ContextRequest,
+    req: ContextRequest,
 ) -> Result<ContextPack> {
-    let query_vector = embedder
-        .embed(&[request.query.as_str()])
+    let qvec = embedder
+        .embed(&[req.query.as_str()])
         .await
         .map_err(ContextError::EmbedQuery)?
         .into_iter()
         .next()
         .ok_or(ContextError::MissingQueryVector)?;
+    assemble_context_with_vector(db, req, &qvec)
+}
 
-    assemble_context_with_vector(db, request, &query_vector)
+struct Assembler<'a> {
+    db: &'a Database,
+    query: &'a str,
+    field: Option<String>,
+    qvec: &'a [f32],
+    route: RouteDecision,
+    seen: BTreeSet<String>,
+    rem: usize,
+}
+
+impl<'a> Assembler<'a> {
+    fn search_into(
+        &mut self,
+        anc: &AnchorCandidate,
+        kind: MemoryKind,
+        ts: Option<(&KnowledgeTier, &KnowledgeStatus)>,
+        out: &mut Vec<ContextItem>,
+        cap: &mut usize,
+    ) -> Result<()> {
+        if self.rem == 0 || *cap == 0 {
+            return Ok(());
+        }
+        let filters = SearchFilters {
+            memory_kind: Some(memory_kind_slug(&kind).into()),
+            domain: Some(domain_slug(&anc.domain).into()),
+            field: self.field.clone(),
+            tier: ts.map(|(t, _)| tier_slug(t).into()),
+            status: ts.map(|(_, s)| status_slug(s).into()),
+            anchor_kind: Some(anchor_kind_slug(&anc.anchor_kind).into()),
+        };
+        let opts = SearchOptions {
+            filters,
+            with_neighbors: false,
+        };
+        let hits = search_with_vector_options(
+            self.db,
+            self.query,
+            self.qvec,
+            self.route.clone(),
+            opts,
+            *cap,
+        )
+        .map_err(ContextError::Search)?;
+        for r in hits.into_iter().filter(|r| r.anchor_id == anc.anchor_id) {
+            if self.rem == 0 || *cap == 0 {
+                break;
+            }
+            if !self.seen.insert(r.drawer_id.clone()) {
+                continue;
+            }
+            let trigger_hints = self
+                .db
+                .get_drawer(&r.drawer_id)
+                .map_err(ContextError::LoadDrawer)?
+                .and_then(|d| d.trigger_hints);
+            let text = match r.memory_kind {
+                MemoryKind::Knowledge => r
+                    .statement
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&r.content)
+                    .into(),
+                MemoryKind::Evidence => r.content,
+            };
+            out.push(ContextItem {
+                drawer_id: r.drawer_id,
+                source_file: r.source_file,
+                text,
+                tier: r.tier,
+                status: r.status,
+                anchor_kind: r.anchor_kind,
+                anchor_id: r.anchor_id,
+                parent_anchor_id: r.parent_anchor_id,
+                trigger_hints,
+                card_id: None,
+                evidence_citations: Vec::new(),
+            });
+            self.rem -= 1;
+            *cap -= 1;
+        }
+        Ok(())
+    }
+
+    fn cards_into(
+        &mut self,
+        anc: &AnchorCandidate,
+        tier: &KnowledgeTier,
+        st: &KnowledgeStatus,
+        out: &mut Vec<ContextItem>,
+        cap: &mut usize,
+    ) -> Result<()> {
+        if self.rem == 0 || *cap == 0 {
+            return Ok(());
+        }
+        let filter = KnowledgeCardFilter {
+            tier: Some(tier.clone()),
+            status: Some(st.clone()),
+            domain: Some(anc.domain.clone()),
+            field: self.field.clone(),
+            anchor_kind: Some(anc.anchor_kind.clone()),
+            anchor_id: Some(anc.anchor_id.clone()),
+        };
+        for card in self
+            .db
+            .list_knowledge_cards(&filter)
+            .map_err(ContextError::LoadCard)?
+        {
+            if self.rem == 0 || *cap == 0 {
+                break;
+            }
+            if self.seen.insert(format!("card:{}", card.id)) {
+                out.push(context_item_from_card(self.db, card)?);
+                self.rem -= 1;
+                *cap -= 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn assemble_context_with_vector(
     db: &Database,
-    request: ContextRequest,
+    req: ContextRequest,
     query_vector: &[f32],
 ) -> Result<ContextPack> {
-    let anchors = context_anchors(&request)?;
-    let route = RouteDecision {
-        wing: None,
-        room: None,
-        confidence: 0.0,
-        reason: "mind-model context assembly".to_string(),
+    let anchors = derive_anchor_chain(&req.cwd, &req.domain)?;
+    let f = req.field.trim();
+    let mut asm = Assembler {
+        db,
+        query: &req.query,
+        field: (!f.is_empty() && f != "*").then(|| f.into()),
+        qvec: query_vector,
+        seen: BTreeSet::new(),
+        rem: req.max_items,
+        route: RouteDecision {
+            wing: None,
+            room: None,
+            confidence: 0.0,
+            reason: "mind-model context assembly".into(),
+        },
     };
-
+    let active = [KnowledgeStatus::Canonical, KnowledgeStatus::Promoted];
     let mut sections = Vec::new();
-    let mut remaining = request.max_items;
-    let mut seen = BTreeSet::new();
-
-    for tier in tier_order() {
-        if remaining == 0 {
-            break;
-        }
-        let mut tier_remaining = if matches!(tier, KnowledgeTier::DaoTian) {
-            request.dao_tian_limit.min(remaining)
+    for tier in [
+        KnowledgeTier::DaoTian,
+        KnowledgeTier::DaoRen,
+        KnowledgeTier::Shu,
+        KnowledgeTier::Qi,
+    ] {
+        let mut cap = if tier == KnowledgeTier::DaoTian {
+            req.dao_tian_limit.min(asm.rem)
         } else {
-            remaining
+            asm.rem
         };
-        if tier_remaining == 0 {
+        if cap == 0 {
             continue;
         }
         let mut items = Vec::new();
-        for anchor in &anchors {
-            if remaining == 0 || tier_remaining == 0 {
-                break;
-            }
-            for status in active_statuses() {
-                if remaining == 0 || tier_remaining == 0 {
-                    break;
-                }
-                let mut results = search_context_candidates(
-                    db,
-                    CandidateQuery {
-                        request: &request,
-                        query_vector,
-                        route: &route,
-                        anchor,
-                        memory_kind: MemoryKind::Knowledge,
-                        tier: Some(tier.clone()),
-                        status: Some(status.clone()),
-                        top_k: tier_remaining,
-                    },
+        for anc in &anchors {
+            for st in &active {
+                asm.search_into(
+                    anc,
+                    MemoryKind::Knowledge,
+                    Some((&tier, st)),
+                    &mut items,
+                    &mut cap,
                 )?;
-                results.retain(|result| result.anchor_id == anchor.anchor_id);
-                for result in results {
-                    if remaining == 0 || tier_remaining == 0 {
-                        break;
-                    }
-                    if !seen.insert(result.drawer_id.clone()) {
-                        continue;
-                    }
-                    items.push(context_item_from_result(db, result)?);
-                    remaining -= 1;
-                    tier_remaining -= 1;
+            }
+        }
+        if req.include_cards {
+            for anc in &anchors {
+                for st in &active {
+                    asm.cards_into(anc, &tier, st, &mut items, &mut cap)?;
                 }
             }
         }
         if !items.is_empty() {
-            if request.include_cards && remaining > 0 {
-                append_card_context_items(
-                    db,
-                    &request,
-                    &anchors,
-                    tier,
-                    CardAppendState {
-                        seen: &mut seen,
-                        items: &mut items,
-                        remaining: &mut remaining,
-                        tier_remaining: &mut tier_remaining,
-                    },
-                )?;
-            }
             sections.push(ContextSection {
-                name: tier_slug(tier).to_string(),
+                name: tier_slug(&tier).into(),
                 items,
             });
-        } else if request.include_cards && remaining > 0 {
-            append_card_context_items(
-                db,
-                &request,
-                &anchors,
-                tier,
-                CardAppendState {
-                    seen: &mut seen,
-                    items: &mut items,
-                    remaining: &mut remaining,
-                    tier_remaining: &mut tier_remaining,
-                },
-            )?;
-            if !items.is_empty() {
-                sections.push(ContextSection {
-                    name: tier_slug(tier).to_string(),
-                    items,
-                });
-            }
         }
     }
-
-    if request.include_evidence && remaining > 0 {
-        let mut items = Vec::new();
-        for anchor in &anchors {
-            if remaining == 0 {
-                break;
-            }
-            let mut results = search_context_candidates(
-                db,
-                CandidateQuery {
-                    request: &request,
-                    query_vector,
-                    route: &route,
-                    anchor,
-                    memory_kind: MemoryKind::Evidence,
-                    tier: None,
-                    status: None,
-                    top_k: remaining,
-                },
-            )?;
-            results.retain(|result| result.anchor_id == anchor.anchor_id);
-            for result in results {
-                if remaining == 0 {
-                    break;
-                }
-                if !seen.insert(result.drawer_id.clone()) {
-                    continue;
-                }
-                items.push(context_item_from_result(db, result)?);
-                remaining -= 1;
-            }
+    if req.include_evidence && asm.rem > 0 {
+        let (mut items, mut cap) = (Vec::new(), asm.rem);
+        for anc in &anchors {
+            asm.search_into(anc, MemoryKind::Evidence, None, &mut items, &mut cap)?;
         }
         if !items.is_empty() {
             sections.push(ContextSection {
-                name: "evidence".to_string(),
+                name: "evidence".into(),
                 items,
             });
         }
     }
 
-    let distill_suggestions = if request.include_distill_suggestions {
+    let distill_suggestions = if req.include_distill_suggestions {
         detect_distill_suggestions(db)?
     } else {
         Vec::new()
     };
-
+    let anchors = anchors
+        .into_iter()
+        .map(|a| ContextAnchor {
+            anchor_kind: a.anchor_kind,
+            anchor_id: a.anchor_id,
+        })
+        .collect();
     Ok(ContextPack {
-        query: request.query,
-        domain: request.domain,
-        field: request.field,
-        anchors: anchors
-            .into_iter()
-            .map(|anchor| ContextAnchor {
-                anchor_kind: anchor.anchor_kind,
-                anchor_id: anchor.anchor_id,
-            })
-            .collect(),
+        query: req.query,
+        domain: req.domain,
+        field: req.field,
+        anchors,
         sections,
         distill_suggestions,
     })
 }
 
-/// P106 detector: deterministic, read-only. Flags each `field` whose active
-/// evidence count is at least `DISTILL_SIGNAL_MIN_EVIDENCE` AND which has zero
-/// active promoted-or-canonical knowledge. Returns at most
-/// `DISTILL_SIGNAL_MAX_SUGGESTIONS`, ordered by descending evidence count then
-/// ascending field. Performs no database writes and no LLM call.
 fn detect_distill_suggestions(db: &Database) -> Result<Vec<DistillSuggestion>> {
-    let mut qualifying: Vec<(String, i64)> = db
+    let mut q: Vec<(String, i64)> = db
         .distill_field_counts()
         .map_err(ContextError::LoadDrawer)?
         .into_iter()
-        .filter(|(_, evidence_count, promoted_count)| {
-            *evidence_count >= DISTILL_SIGNAL_MIN_EVIDENCE && *promoted_count == 0
-        })
-        .map(|(field, evidence_count, _)| (field, evidence_count))
+        .filter(|(_, ev, prom)| *ev >= DISTILL_SIGNAL_MIN_EVIDENCE && *prom == 0)
+        .map(|(f, ev, _)| (f, ev))
         .collect();
-
-    qualifying.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    qualifying.truncate(DISTILL_SIGNAL_MAX_SUGGESTIONS);
-
-    let mut suggestions = Vec::with_capacity(qualifying.len());
-    for (field, evidence_count) in qualifying {
-        let sample_evidence_drawer_ids = db
-            .sample_evidence_drawer_ids(&field, DISTILL_SIGNAL_SAMPLE_LIMIT)
-            .map_err(ContextError::LoadDrawer)?;
-        suggestions.push(DistillSuggestion {
-            field,
-            evidence_count: evidence_count as usize,
-            sample_evidence_drawer_ids,
-            suggested_tier: "dao_ren".to_string(),
-        });
-    }
-    Ok(suggestions)
-}
-
-fn context_anchors(request: &ContextRequest) -> Result<Vec<AnchorCandidate>> {
-    let derived = anchor::derive_anchor_from_cwd(Some(&request.cwd))?;
-    let mut anchors = Vec::new();
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Worktree,
-        anchor_id: derived.anchor_id,
-        domain: request.domain.clone(),
-    });
-
-    let repo_anchor_id = derived
-        .parent_anchor_id
-        .unwrap_or_else(|| anchor::LEGACY_REPO_ANCHOR_ID.to_string());
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: repo_anchor_id,
-        domain: request.domain.clone(),
-    });
-
-    // P12 backfilled existing drawers to repo://legacy. Keep it as a fallback
-    // so the first runtime assembler remains useful on pre-anchor databases.
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: anchor::LEGACY_REPO_ANCHOR_ID.to_string(),
-        domain: request.domain.clone(),
-    });
-
-    anchors.push(AnchorCandidate {
-        anchor_kind: AnchorKind::Global,
-        anchor_id: "global://default".to_string(),
-        domain: MemoryDomain::Global,
-    });
-
-    Ok(dedup_anchors(anchors))
-}
-
-fn dedup_anchors(anchors: Vec<AnchorCandidate>) -> Vec<AnchorCandidate> {
-    let mut seen = BTreeSet::new();
-    anchors
-        .into_iter()
-        .filter(|anchor| {
-            seen.insert((
-                anchor_kind_slug(&anchor.anchor_kind).to_string(),
-                anchor.anchor_id.clone(),
-            ))
+    q.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    q.truncate(DISTILL_SIGNAL_MAX_SUGGESTIONS);
+    q.into_iter()
+        .map(|(field, ev)| {
+            let sample = db
+                .sample_evidence_drawer_ids(&field, DISTILL_SIGNAL_SAMPLE_LIMIT)
+                .map_err(ContextError::LoadDrawer)?;
+            Ok(DistillSuggestion {
+                field,
+                evidence_count: ev as usize,
+                sample_evidence_drawer_ids: sample,
+                suggested_tier: "dao_ren".into(),
+            })
         })
         .collect()
 }
 
-fn optional_field_filter(field: &str) -> Option<String> {
-    let trimmed = field.trim();
-    if trimmed.is_empty() || trimmed == "*" {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn search_context_candidates(
-    db: &Database,
-    query: CandidateQuery<'_>,
-) -> Result<Vec<SearchResult>> {
-    let filters = SearchFilters {
-        memory_kind: Some(memory_kind_slug(&query.memory_kind).to_string()),
-        domain: Some(domain_slug(&query.anchor.domain).to_string()),
-        field: optional_field_filter(&query.request.field),
-        tier: query.tier.as_ref().map(tier_slug).map(str::to_string),
-        status: query.status.as_ref().map(status_slug).map(str::to_string),
-        anchor_kind: Some(anchor_kind_slug(&query.anchor.anchor_kind).to_string()),
-    };
-
-    search_with_vector_options(
-        db,
-        &query.request.query,
-        query.query_vector,
-        query.route.clone(),
-        SearchOptions {
-            filters,
-            with_neighbors: false,
-        },
-        query.top_k,
-    )
-    .map_err(ContextError::Search)
-}
-
-fn context_item_from_result(db: &Database, result: SearchResult) -> Result<ContextItem> {
-    let trigger_hints = db
-        .get_drawer(&result.drawer_id)
-        .map_err(ContextError::LoadDrawer)?
-        .and_then(|drawer| drawer.trigger_hints);
-    let text = match result.memory_kind {
-        MemoryKind::Knowledge => result
-            .statement
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(result.content.as_str())
-            .to_string(),
-        MemoryKind::Evidence => result.content,
-    };
-    Ok(ContextItem {
-        drawer_id: result.drawer_id,
-        source_file: result.source_file,
-        text,
-        tier: result.tier,
-        status: result.status,
-        anchor_kind: result.anchor_kind,
-        anchor_id: result.anchor_id,
-        parent_anchor_id: result.parent_anchor_id,
-        trigger_hints,
-        card_id: None,
-        evidence_citations: Vec::new(),
-    })
-}
-
-fn append_card_context_items(
-    db: &Database,
-    request: &ContextRequest,
-    anchors: &[AnchorCandidate],
-    tier: &KnowledgeTier,
-    state: CardAppendState<'_>,
-) -> Result<()> {
-    for anchor in anchors {
-        if *state.remaining == 0 || *state.tier_remaining == 0 {
-            break;
-        }
-        for status in active_statuses() {
-            if *state.remaining == 0 || *state.tier_remaining == 0 {
-                break;
-            }
-            let cards = db
-                .list_knowledge_cards(&KnowledgeCardFilter {
-                    tier: Some(tier.clone()),
-                    status: Some(status.clone()),
-                    domain: Some(anchor.domain.clone()),
-                    field: optional_field_filter(&request.field),
-                    anchor_kind: Some(anchor.anchor_kind.clone()),
-                    anchor_id: Some(anchor.anchor_id.clone()),
-                })
-                .map_err(ContextError::LoadCard)?;
-            for card in cards {
-                if *state.remaining == 0 || *state.tier_remaining == 0 {
-                    break;
-                }
-                let seen_key = format!("card:{}", card.id);
-                if !state.seen.insert(seen_key) {
-                    continue;
-                }
-                state.items.push(context_item_from_card(db, card)?);
-                *state.remaining -= 1;
-                *state.tier_remaining -= 1;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextItem> {
-    let evidence_citations = db
+    let citations = db
         .knowledge_evidence_links(&card.id)
         .map_err(ContextError::LoadCard)?
         .into_iter()
-        .map(|link| evidence_citation_from_link(db, link))
+        .map(|link| {
+            let sf = db
+                .get_drawer(&link.evidence_drawer_id)
+                .map_err(ContextError::LoadDrawer)?
+                .and_then(|d| d.source_file)
+                .unwrap_or_else(|| format!("drawer://{}", link.evidence_drawer_id));
+            Ok(ContextEvidenceCitation {
+                evidence_drawer_id: link.evidence_drawer_id,
+                role: link.role,
+                source_file: sf,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(ContextItem {
         drawer_id: card.id.clone(),
         source_file: format!("knowledge-card://{}", card.id),
-        text: card.statement.clone(),
+        text: card.statement,
         card_id: Some(card.id),
         tier: Some(card.tier),
         status: Some(card.status),
@@ -537,78 +440,6 @@ fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextI
         anchor_id: card.anchor_id,
         parent_anchor_id: card.parent_anchor_id,
         trigger_hints: card.trigger_hints,
-        evidence_citations,
+        evidence_citations: citations,
     })
-}
-
-fn evidence_citation_from_link(
-    db: &Database,
-    link: KnowledgeEvidenceLink,
-) -> Result<ContextEvidenceCitation> {
-    let source_file = db
-        .get_drawer(&link.evidence_drawer_id)
-        .map_err(ContextError::LoadDrawer)?
-        .and_then(|drawer| drawer.source_file)
-        .unwrap_or_else(|| format!("drawer://{}", link.evidence_drawer_id));
-    Ok(ContextEvidenceCitation {
-        evidence_drawer_id: link.evidence_drawer_id,
-        role: link.role,
-        source_file,
-    })
-}
-
-fn tier_order() -> &'static [KnowledgeTier] {
-    &[
-        KnowledgeTier::DaoTian,
-        KnowledgeTier::DaoRen,
-        KnowledgeTier::Shu,
-        KnowledgeTier::Qi,
-    ]
-}
-
-fn active_statuses() -> &'static [KnowledgeStatus] {
-    &[KnowledgeStatus::Canonical, KnowledgeStatus::Promoted]
-}
-
-fn memory_kind_slug(value: &MemoryKind) -> &'static str {
-    match value {
-        MemoryKind::Evidence => "evidence",
-        MemoryKind::Knowledge => "knowledge",
-    }
-}
-
-fn domain_slug(value: &MemoryDomain) -> &'static str {
-    match value {
-        MemoryDomain::Project => "project",
-        MemoryDomain::Agent => "agent",
-        MemoryDomain::Skill => "skill",
-        MemoryDomain::Global => "global",
-    }
-}
-
-fn tier_slug(value: &KnowledgeTier) -> &'static str {
-    match value {
-        KnowledgeTier::Qi => "qi",
-        KnowledgeTier::Shu => "shu",
-        KnowledgeTier::DaoRen => "dao_ren",
-        KnowledgeTier::DaoTian => "dao_tian",
-    }
-}
-
-fn status_slug(value: &KnowledgeStatus) -> &'static str {
-    match value {
-        KnowledgeStatus::Candidate => "candidate",
-        KnowledgeStatus::Promoted => "promoted",
-        KnowledgeStatus::Canonical => "canonical",
-        KnowledgeStatus::Demoted => "demoted",
-        KnowledgeStatus::Retired => "retired",
-    }
-}
-
-fn anchor_kind_slug(value: &AnchorKind) -> &'static str {
-    match value {
-        AnchorKind::Global => "global",
-        AnchorKind::Repo => "repo",
-        AnchorKind::Worktree => "worktree",
-    }
 }

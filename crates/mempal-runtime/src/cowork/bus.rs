@@ -1,12 +1,11 @@
 //! Multi-agent cowork bus for concrete agent instances.
-//!
-//! P8 routes by tool family (`claude` / `codex`). P84 adds `agent_id`
-//! addressing so multiple instances of the same tool can work in one project
-//! without racing on a shared inbox.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as FmtWrite;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -14,25 +13,19 @@ use thiserror::Error;
 use crate::core::{
     db::{Database, DbError},
     types::{BootstrapEvidenceArgs, Drawer, SourceType},
-    utils::{build_bootstrap_evidence_drawer_id, current_timestamp},
+    utils::{build_bootstrap_evidence_drawer_id, current_timestamp, current_unix_secs},
 };
 
 use super::inbox::{
-    InboxMessage, MAX_MESSAGE_SIZE, MAX_PENDING_MESSAGES, MAX_TOTAL_INBOX_BYTES,
-    encode_project_identity, project_identity,
+    InboxError, InboxMessage, MAX_MESSAGE_SIZE, MAX_PENDING_MESSAGES, MAX_TOTAL_INBOX_BYTES,
+    append_inbox_jsonl, append_raw_line, drain_jsonl_file, encode_project_identity,
+    project_identity, read_inbox_stats,
 };
 use super::peek::{format_rfc3339, parse_rfc3339};
 
-const MAX_EVENT_MESSAGE_PREVIEW_CHARS: usize = 200;
-const PRESENCE_STALE_AFTER_SECONDS: i64 = 10 * 60;
-
+const MAX_PREVIEW_CHARS: usize = 200;
+const PRESENCE_STALE_SECS: i64 = 10 * 60;
 static BUS_EVENT_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, Copy)]
-struct MessageMetadata<'a> {
-    thread_id: Option<&'a str>,
-    channel: Option<&'a str>,
-}
 
 #[derive(Debug, Error)]
 pub enum BusError {
@@ -97,8 +90,7 @@ pub enum BusError {
     #[error("message content exceeds {MAX_MESSAGE_SIZE} bytes: got {0} bytes")]
     MessageTooLarge(usize),
     #[error(
-        "agent inbox full: {current_count} messages / {current_bytes} bytes pending \
-         (limits: {MAX_PENDING_MESSAGES} messages, {MAX_TOTAL_INBOX_BYTES} bytes)"
+        "agent inbox full: {current_count} messages / {current_bytes} bytes pending (limits: {MAX_PENDING_MESSAGES} messages, {MAX_TOTAL_INBOX_BYTES} bytes)"
     )]
     InboxFull {
         current_count: usize,
@@ -111,7 +103,7 @@ pub enum BusError {
     #[error("db error: {0}")]
     Db(#[from] DbError),
     #[error("legacy inbox error: {0}")]
-    LegacyInbox(#[from] super::inbox::InboxError),
+    LegacyInbox(#[from] InboxError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,15 +154,6 @@ pub struct SendRequest {
 pub enum SendOperation {
     Send,
     Broadcast,
-}
-
-impl SendOperation {
-    fn event_type(self) -> &'static str {
-        match self {
-            Self::Send => "send",
-            Self::Broadcast => "broadcast",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -340,455 +323,361 @@ pub struct CoworkCaptureReport {
     pub content: String,
 }
 
-pub fn validate_agent_id(agent_id: &str) -> Result<(), BusError> {
-    if is_safe_bus_token(agent_id) {
-        Ok(())
-    } else {
-        Err(BusError::InvalidAgentId(agent_id.to_string()))
+struct Bus(PathBuf);
+
+impl Bus {
+    fn open(home: &Path, cwd: &Path) -> Result<Self, BusError> {
+        let enc = encode_project_identity(&project_identity(cwd))?;
+        Ok(Self(home.join("cowork-bus").join(enc)))
     }
-}
-
-fn validate_tool(tool: &str) -> Result<(), BusError> {
-    if is_safe_bus_token(tool) {
-        Ok(())
-    } else {
-        Err(BusError::InvalidTool(tool.to_string()))
+    fn inbox(&self, id: &str) -> PathBuf {
+        self.0.join("inbox").join(format!("{id}.jsonl"))
     }
-}
-
-fn validate_channel(channel: &str) -> Result<(), BusError> {
-    if is_safe_bus_token(channel) {
-        Ok(())
-    } else {
-        Err(BusError::InvalidChannel(channel.to_string()))
+    fn load<T: Default + DeserializeOwned>(&self, file: &str) -> Result<T, BusError> {
+        let p = self.0.join(file);
+        let raw = match fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(if raw.trim().is_empty() {
+            T::default()
+        } else {
+            serde_json::from_str(&raw)?
+        })
     }
-}
-
-fn validate_thread_id(thread_id: &str) -> Result<(), BusError> {
-    if is_safe_bus_token(thread_id) {
-        Ok(())
-    } else {
-        Err(BusError::InvalidThreadId(thread_id.to_string()))
+    fn save<T: Serialize>(&self, file: &str, value: &T) -> Result<(), BusError> {
+        let p = self.0.join(file);
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(fs::write(p, serde_json::to_string_pretty(value)?)?)
     }
-}
-
-fn validate_session_id(session_id: &str) -> Result<(), BusError> {
-    if is_safe_bus_token(session_id) {
-        Ok(())
-    } else {
-        Err(BusError::InvalidSessionId(session_id.to_string()))
+    fn log(&self, ev: BusEvent) -> Result<BusEvent, BusError> {
+        append_raw_line(&self.0.join("events.jsonl"), &serde_json::to_string(&ev)?)?;
+        Ok(ev)
     }
-}
-
-fn validate_session_status(status: &str) -> Result<(), BusError> {
-    match status {
-        "active" | "paused" | "closed" => Ok(()),
-        other => Err(BusError::InvalidSessionStatus(other.to_string())),
+    fn emit_self(
+        &self,
+        ty: &str,
+        st: &str,
+        id: &str,
+        tr: &str,
+        det: &[(&str, Option<&str>)],
+    ) -> Result<BusEvent, BusError> {
+        self.log(mk_event(
+            ty,
+            st,
+            Some(id),
+            vec![id.into()],
+            Some(tr),
+            None,
+            det,
+        ))
     }
-}
-
-fn is_safe_bus_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
-
-pub fn project_bus_dir(mempal_home: &Path, cwd: &Path) -> Result<PathBuf, BusError> {
-    let identity = project_identity(cwd);
-    let encoded = encode_project_identity(&identity)?;
-    Ok(mempal_home.join("cowork-bus").join(encoded))
-}
-
-pub fn registry_path(mempal_home: &Path, cwd: &Path) -> Result<PathBuf, BusError> {
-    Ok(project_bus_dir(mempal_home, cwd)?.join("agents.json"))
-}
-
-pub fn agent_inbox_path(
-    mempal_home: &Path,
-    cwd: &Path,
-    agent_id: &str,
-) -> Result<PathBuf, BusError> {
-    validate_agent_id(agent_id)?;
-    Ok(project_bus_dir(mempal_home, cwd)?
-        .join("inbox")
-        .join(format!("{agent_id}.jsonl")))
-}
-
-pub fn events_path(mempal_home: &Path, cwd: &Path) -> Result<PathBuf, BusError> {
-    Ok(project_bus_dir(mempal_home, cwd)?.join("events.jsonl"))
+    fn emit_grp(
+        &self,
+        ty: &str,
+        st: &str,
+        targets: Vec<String>,
+        det: &[(&str, Option<&str>)],
+    ) -> Result<BusEvent, BusError> {
+        self.log(mk_event(ty, st, None, targets, None, None, det))
+    }
+    fn check_agents(&self, reg: &AgentRegistry, agents: &[String]) -> Result<(), BusError> {
+        match agents.iter().find(|id| !reg.agents.contains_key(*id)) {
+            Some(id) => Err(BusError::UnknownAgent(id.clone())),
+            None => Ok(()),
+        }
+    }
+    fn statuses(&self, reg: AgentRegistry, now_secs: i64) -> Result<Vec<AgentStatus>, BusError> {
+        reg.agents
+            .into_values()
+            .map(|record| {
+                validate_tok(&record.agent_id, BusError::InvalidAgentId)?;
+                let (pending_count, pending_bytes, preview) =
+                    read_inbox_stats(&self.inbox(&record.agent_id))?;
+                let presence = match record.last_seen_at.as_deref() {
+                    None => "never_seen",
+                    Some(ts)
+                        if parse_rfc3339(ts)
+                            .is_some_and(|s| now_secs.saturating_sub(s) <= PRESENCE_STALE_SECS) =>
+                    {
+                        "online"
+                    }
+                    Some(_) => "stale",
+                }
+                .into();
+                Ok(AgentStatus {
+                    record,
+                    presence,
+                    pending_count,
+                    pending_bytes,
+                    preview,
+                })
+            })
+            .collect()
+    }
 }
 
 pub fn sessions_path(mempal_home: &Path, cwd: &Path) -> Result<PathBuf, BusError> {
-    Ok(project_bus_dir(mempal_home, cwd)?.join("sessions.json"))
+    Ok(Bus::open(mempal_home, cwd)?.0.join("sessions.json"))
 }
 
-pub fn load_registry(mempal_home: &Path, cwd: &Path) -> Result<AgentRegistry, BusError> {
-    let path = registry_path(mempal_home, cwd)?;
-    if !path.exists() {
-        return Ok(AgentRegistry::default());
-    }
-    let raw = std::fs::read_to_string(path)?;
-    if raw.trim().is_empty() {
-        return Ok(AgentRegistry::default());
-    }
-    Ok(serde_json::from_str(&raw)?)
+fn now_rfc() -> String {
+    format_rfc3339(SystemTime::now())
 }
 
-fn save_registry(mempal_home: &Path, cwd: &Path, registry: &AgentRegistry) -> Result<(), BusError> {
-    let path = registry_path(mempal_home, cwd)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let raw = serde_json::to_string_pretty(registry)?;
-    std::fs::write(path, raw)?;
-    Ok(())
+fn validate_tok(v: &str, err: fn(String) -> BusError) -> Result<(), BusError> {
+    let ok = !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    ok.then_some(()).ok_or_else(|| err(v.into()))
 }
 
-pub fn load_sessions(mempal_home: &Path, cwd: &Path) -> Result<SessionRegistry, BusError> {
-    let path = sessions_path(mempal_home, cwd)?;
-    if !path.exists() {
-        return Ok(SessionRegistry::default());
-    }
-    let raw = std::fs::read_to_string(path)?;
-    if raw.trim().is_empty() {
-        return Ok(SessionRegistry::default());
-    }
-    Ok(serde_json::from_str(&raw)?)
-}
-
-fn save_sessions(
-    mempal_home: &Path,
-    cwd: &Path,
-    sessions: &SessionRegistry,
-) -> Result<(), BusError> {
-    let path = sessions_path(mempal_home, cwd)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let raw = serde_json::to_string_pretty(sessions)?;
-    std::fs::write(path, raw)?;
-    Ok(())
+fn validate_opt(v: &Option<String>, err: fn(String) -> BusError) -> Result<(), BusError> {
+    v.as_deref().map_or(Ok(()), |s| validate_tok(s, err))
 }
 
 pub fn register_agent(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
-    request: RegisterAgentRequest,
+    req: RegisterAgentRequest,
 ) -> Result<AgentRecord, BusError> {
-    validate_agent_id(&request.agent_id)?;
-    validate_tool(&request.tool)?;
-    if request.transport != "inbox" && request.transport != "tmux" {
-        return Err(BusError::UnsupportedTransport(request.transport));
+    validate_tok(&req.agent_id, BusError::InvalidAgentId)?;
+    validate_tok(&req.tool, BusError::InvalidTool)?;
+    if !matches!(req.transport.as_str(), "inbox" | "tmux") {
+        return Err(BusError::UnsupportedTransport(req.transport));
     }
-    if request.transport == "tmux"
-        && request
+    if req.transport == "tmux"
+        && req
             .tmux_target
             .as_deref()
-            .map(str::trim)
-            .unwrap_or_default()
-            .is_empty()
+            .is_none_or(|t| t.trim().is_empty())
     {
         return Err(BusError::TmuxTargetRequired);
     }
-
-    let now = format_rfc3339(SystemTime::now());
-    let mut registry = load_registry(mempal_home, cwd)?;
-    let registered_at = registry
+    let bus = Bus::open(home, cwd)?;
+    let now = now_rfc();
+    let mut reg: AgentRegistry = bus.load("agents.json")?;
+    let registered_at = reg
         .agents
-        .get(&request.agent_id)
-        .map(|existing| existing.registered_at.clone())
-        .unwrap_or_else(|| now.clone());
-    let record = AgentRecord {
-        agent_id: request.agent_id.clone(),
-        tool: request.tool,
-        transport: request.transport,
-        tmux_target: request.tmux_target,
+        .get(&req.agent_id)
+        .map_or_else(|| now.clone(), |e| e.registered_at.clone());
+    let rec = AgentRecord {
+        agent_id: req.agent_id.clone(),
+        tool: req.tool,
+        transport: req.transport,
+        tmux_target: req.tmux_target,
         registered_at,
         updated_at: now.clone(),
         last_seen_at: Some(now),
     };
-    registry
-        .agents
-        .insert(request.agent_id.clone(), record.clone());
-    save_registry(mempal_home, cwd, &registry)?;
-    let mut details = BTreeMap::new();
-    details.insert("tool".to_string(), record.tool.clone());
-    if let Some(tmux_target) = &record.tmux_target {
-        details.insert("tmux_target".to_string(), tmux_target.clone());
-    }
-    append_bus_event(
-        mempal_home,
-        cwd,
+    reg.agents.insert(req.agent_id, rec.clone());
+    bus.save("agents.json", &reg)?;
+    bus.emit_self(
         "register",
         "registered",
-        Some(record.agent_id.clone()),
-        vec![record.agent_id.clone()],
-        Some(record.transport.clone()),
-        None,
-        details,
+        &rec.agent_id,
+        &rec.transport,
+        &[
+            ("tool", Some(&rec.tool)),
+            ("tmux_target", rec.tmux_target.as_deref()),
+        ],
     )?;
-    Ok(record)
-}
-
-pub fn list_agent_status(mempal_home: &Path, cwd: &Path) -> Result<Vec<AgentStatus>, BusError> {
-    list_agent_status_at(mempal_home, cwd, None)
+    Ok(rec)
 }
 
 pub fn list_agent_status_at(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     now: Option<&str>,
 ) -> Result<Vec<AgentStatus>, BusError> {
-    let now_seconds = match now {
-        Some(now) => {
-            parse_rfc3339(now).ok_or_else(|| BusError::InvalidTimestamp(now.to_string()))?
-        }
-        None => current_unix_seconds(),
+    let now_secs = match now {
+        Some(raw) => parse_rfc3339(raw).ok_or_else(|| BusError::InvalidTimestamp(raw.into()))?,
+        None => current_unix_secs() as i64,
     };
-    let registry = load_registry(mempal_home, cwd)?;
-    let mut statuses = Vec::new();
-    for record in registry.agents.values() {
-        let path = agent_inbox_path(mempal_home, cwd, &record.agent_id)?;
-        let (pending_count, pending_bytes, preview) = read_inbox_stats(&path)?;
-        let presence = presence_for(record.last_seen_at.as_deref(), now_seconds);
-        statuses.push(AgentStatus {
-            record: record.clone(),
-            presence,
-            pending_count,
-            pending_bytes,
-            preview,
-        });
-    }
-    Ok(statuses)
+    let bus = Bus::open(home, cwd)?;
+    let reg = bus.load("agents.json")?;
+    bus.statuses(reg, now_secs)
 }
 
 pub fn heartbeat_agent(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     agent_id: &str,
     seen_at: Option<&str>,
 ) -> Result<AgentRecord, BusError> {
-    validate_agent_id(agent_id)?;
-    let seen_at = match seen_at {
-        Some(seen_at) => {
-            parse_rfc3339(seen_at)
-                .ok_or_else(|| BusError::InvalidTimestamp(seen_at.to_string()))?;
-            seen_at.to_string()
+    validate_tok(agent_id, BusError::InvalidAgentId)?;
+    let seen = match seen_at {
+        Some(ts) => {
+            parse_rfc3339(ts).ok_or_else(|| BusError::InvalidTimestamp(ts.into()))?;
+            ts.into()
         }
-        None => format_rfc3339(SystemTime::now()),
+        None => now_rfc(),
     };
-    let mut registry = load_registry(mempal_home, cwd)?;
-    let record = registry
+    let bus = Bus::open(home, cwd)?;
+    let mut reg: AgentRegistry = bus.load("agents.json")?;
+    let rec = reg
         .agents
         .get_mut(agent_id)
-        .ok_or_else(|| BusError::UnknownAgent(agent_id.to_string()))?;
-    record.last_seen_at = Some(seen_at.clone());
-    record.updated_at = seen_at.clone();
-    let record = record.clone();
-    save_registry(mempal_home, cwd, &registry)?;
-
-    let mut details = BTreeMap::new();
-    details.insert("last_seen_at".to_string(), seen_at);
-    append_bus_event(
-        mempal_home,
-        cwd,
+        .ok_or_else(|| BusError::UnknownAgent(agent_id.into()))?;
+    rec.last_seen_at = Some(seen.clone());
+    rec.updated_at = seen.clone();
+    let rec = rec.clone();
+    bus.save("agents.json", &reg)?;
+    bus.emit_self(
         "heartbeat",
         "seen",
-        Some(agent_id.to_string()),
-        vec![agent_id.to_string()],
-        Some(record.transport.clone()),
-        None,
-        details,
+        agent_id,
+        &rec.transport,
+        &[("last_seen_at", Some(&seen))],
     )?;
-    Ok(record)
+    Ok(rec)
 }
 
 pub fn set_channel(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     channel: &str,
     agents: Vec<String>,
 ) -> Result<ChannelRecord, BusError> {
-    validate_channel(channel)?;
-    let agents = dedup_targets(agents)?;
+    validate_tok(channel, BusError::InvalidChannel)?;
+    let agents = dedup_validated(agents, BusError::InvalidAgentId)?;
     if agents.is_empty() {
-        return Err(BusError::EmptyChannel(channel.to_string()));
+        return Err(BusError::EmptyChannel(channel.into()));
     }
-    let mut registry = load_registry(mempal_home, cwd)?;
-    for agent_id in &agents {
-        if !registry.agents.contains_key(agent_id) {
-            return Err(BusError::UnknownAgent(agent_id.clone()));
-        }
-    }
-    let record = ChannelRecord {
-        channel: channel.to_string(),
+    let bus = Bus::open(home, cwd)?;
+    let mut reg: AgentRegistry = bus.load("agents.json")?;
+    bus.check_agents(&reg, &agents)?;
+    let rec = ChannelRecord {
+        channel: channel.into(),
         agents,
-        updated_at: format_rfc3339(SystemTime::now()),
+        updated_at: now_rfc(),
     };
-    registry
-        .channels
-        .insert(channel.to_string(), record.clone());
-    save_registry(mempal_home, cwd, &registry)?;
-    let mut details = BTreeMap::new();
-    details.insert("channel".to_string(), channel.to_string());
-    details.insert("agents".to_string(), record.agents.join(","));
-    append_bus_event(
-        mempal_home,
-        cwd,
-        "channel_set",
-        "updated",
-        None,
-        record.agents.clone(),
-        None,
-        None,
-        details,
-    )?;
-    Ok(record)
+    reg.channels.insert(channel.into(), rec.clone());
+    bus.save("agents.json", &reg)?;
+    let joined = rec.agents.join(",");
+    let det = [
+        ("channel", Some(channel)),
+        ("agents", Some(joined.as_str())),
+    ];
+    bus.emit_grp("channel_set", "updated", rec.agents.clone(), &det)?;
+    Ok(rec)
 }
 
-pub fn list_channels(mempal_home: &Path, cwd: &Path) -> Result<Vec<ChannelRecord>, BusError> {
-    let registry = load_registry(mempal_home, cwd)?;
-    Ok(registry.channels.values().cloned().collect())
+pub fn list_channels(home: &Path, cwd: &Path) -> Result<Vec<ChannelRecord>, BusError> {
+    Ok(Bus::open(home, cwd)?
+        .load::<AgentRegistry>("agents.json")?
+        .channels
+        .into_values()
+        .collect())
 }
 
 pub fn create_session(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
-    request: CreateSessionRequest,
+    req: CreateSessionRequest,
 ) -> Result<TeamSession, BusError> {
-    validate_session_id(&request.session_id)?;
-    if let Some(thread_id) = &request.thread_id {
-        validate_thread_id(thread_id)?;
-    }
-    let agents = dedup_targets(request.agents)?;
+    validate_tok(&req.session_id, BusError::InvalidSessionId)?;
+    validate_opt(&req.thread_id, BusError::InvalidThreadId)?;
+    let agents = dedup_validated(req.agents, BusError::InvalidAgentId)?;
     if agents.is_empty() {
-        return Err(BusError::EmptySession(request.session_id));
+        return Err(BusError::EmptySession(req.session_id));
     }
-
-    let registry = load_registry(mempal_home, cwd)?;
-    for agent_id in &agents {
-        if !registry.agents.contains_key(agent_id) {
-            return Err(BusError::UnknownAgent(agent_id.clone()));
-        }
+    let bus = Bus::open(home, cwd)?;
+    let reg: AgentRegistry = bus.load("agents.json")?;
+    bus.check_agents(&reg, &agents)?;
+    let channels = dedup_validated(req.channels, BusError::InvalidChannel)?;
+    if let Some(ch) = channels.iter().find(|c| !reg.channels.contains_key(*c)) {
+        return Err(BusError::UnknownChannel(ch.clone()));
     }
-    let mut channels = Vec::new();
-    let mut seen_channels = BTreeSet::new();
-    for channel in request.channels {
-        validate_channel(&channel)?;
-        if !registry.channels.contains_key(&channel) {
-            return Err(BusError::UnknownChannel(channel));
-        }
-        if seen_channels.insert(channel.clone()) {
-            channels.push(channel);
-        }
-    }
-
-    let now = format_rfc3339(SystemTime::now());
-    let mut sessions = load_sessions(mempal_home, cwd)?;
-    let created_at = sessions
+    let now = now_rfc();
+    let mut sess: SessionRegistry = bus.load("sessions.json")?;
+    let created_at = sess
         .sessions
-        .get(&request.session_id)
-        .map(|existing| existing.created_at.clone())
-        .unwrap_or_else(|| now.clone());
-    let session = TeamSession {
-        session_id: request.session_id.clone(),
-        title: request.title,
-        goal: request.goal,
+        .get(&req.session_id)
+        .map_or_else(|| now.clone(), |s| s.created_at.clone());
+    let s = TeamSession {
+        session_id: req.session_id.clone(),
+        title: req.title,
+        goal: req.goal,
         agents,
         channels,
-        thread_id: request.thread_id,
-        status: "active".to_string(),
+        thread_id: req.thread_id,
+        status: "active".into(),
         created_at,
         updated_at: now,
     };
-    sessions
-        .sessions
-        .insert(request.session_id.clone(), session.clone());
-    save_sessions(mempal_home, cwd, &sessions)?;
-
-    let mut details = BTreeMap::new();
-    details.insert("session_id".to_string(), session.session_id.clone());
-    details.insert("title".to_string(), session.title.clone());
-    details.insert("status".to_string(), session.status.clone());
-    if let Some(thread_id) = &session.thread_id {
-        details.insert("thread_id".to_string(), thread_id.clone());
-    }
-    append_bus_event(
-        mempal_home,
-        cwd,
-        "session_create",
-        "created",
-        None,
-        session.agents.clone(),
-        None,
-        None,
-        details,
-    )?;
-    Ok(session)
+    sess.sessions.insert(req.session_id, s.clone());
+    bus.save("sessions.json", &sess)?;
+    let det = [
+        ("session_id", Some(s.session_id.as_str())),
+        ("title", Some(s.title.as_str())),
+        ("status", Some(s.status.as_str())),
+        ("thread_id", s.thread_id.as_deref()),
+    ];
+    bus.emit_grp("session_create", "created", s.agents.clone(), &det)?;
+    Ok(s)
 }
 
-pub fn list_sessions(mempal_home: &Path, cwd: &Path) -> Result<Vec<TeamSession>, BusError> {
-    let sessions = load_sessions(mempal_home, cwd)?;
-    Ok(sessions.sessions.values().cloned().collect())
+pub fn list_sessions(home: &Path, cwd: &Path) -> Result<Vec<TeamSession>, BusError> {
+    Ok(Bus::open(home, cwd)?
+        .load::<SessionRegistry>("sessions.json")?
+        .sessions
+        .into_values()
+        .collect())
 }
 
 pub fn update_session_status(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     session_id: &str,
     status: &str,
 ) -> Result<TeamSession, BusError> {
-    validate_session_id(session_id)?;
-    validate_session_status(status)?;
-    let mut sessions = load_sessions(mempal_home, cwd)?;
-    let session = sessions
+    validate_tok(session_id, BusError::InvalidSessionId)?;
+    if !matches!(status, "active" | "paused" | "closed") {
+        return Err(BusError::InvalidSessionStatus(status.into()));
+    }
+    let bus = Bus::open(home, cwd)?;
+    let mut sess: SessionRegistry = bus.load("sessions.json")?;
+    let s = sess
         .sessions
         .get_mut(session_id)
-        .ok_or_else(|| BusError::UnknownSession(session_id.to_string()))?;
-    session.status = status.to_string();
-    session.updated_at = format_rfc3339(SystemTime::now());
-    let session = session.clone();
-    save_sessions(mempal_home, cwd, &sessions)?;
-
-    let mut details = BTreeMap::new();
-    details.insert("session_id".to_string(), session.session_id.clone());
-    details.insert("status".to_string(), session.status.clone());
-    append_bus_event(
-        mempal_home,
-        cwd,
-        "session_status",
-        status,
-        None,
-        session.agents.clone(),
-        None,
-        None,
-        details,
-    )?;
-    Ok(session)
+        .ok_or_else(|| BusError::UnknownSession(session_id.into()))?;
+    s.status = status.into();
+    s.updated_at = now_rfc();
+    let s = s.clone();
+    bus.save("sessions.json", &sess)?;
+    let det = [
+        ("session_id", Some(s.session_id.as_str())),
+        ("status", Some(s.status.as_str())),
+    ];
+    bus.emit_grp("session_status", status, s.agents.clone(), &det)?;
+    Ok(s)
 }
 
 pub fn send_channel(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     from: String,
     channel: String,
     message: String,
     thread_id: Option<String>,
 ) -> Result<SendReport, BusError> {
-    validate_channel(&channel)?;
-    let registry = load_registry(mempal_home, cwd)?;
-    let record = registry
+    validate_tok(&channel, BusError::InvalidChannel)?;
+    let rec = Bus::open(home, cwd)?
+        .load::<AgentRegistry>("agents.json")?
         .channels
-        .get(&channel)
+        .remove(&channel)
         .ok_or_else(|| BusError::UnknownChannel(channel.clone()))?;
     send(
-        mempal_home,
+        home,
         cwd,
         SendRequest {
             from,
-            targets: record.agents.clone(),
+            targets: rec.agents,
             message,
             operation: SendOperation::Broadcast,
             thread_id,
@@ -798,124 +687,122 @@ pub fn send_channel(
 }
 
 pub fn tmux_peek_agent(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     agent_id: &str,
     lines: usize,
 ) -> Result<TmuxPeek, BusError> {
-    validate_agent_id(agent_id)?;
+    validate_tok(agent_id, BusError::InvalidAgentId)?;
     if !(1..=500).contains(&lines) {
         return Err(BusError::InvalidLineCount(lines));
     }
-    let registry = load_registry(mempal_home, cwd)?;
-    let record = registry
+    let rec = Bus::open(home, cwd)?
+        .load::<AgentRegistry>("agents.json")?
         .agents
-        .get(agent_id)
-        .ok_or_else(|| BusError::UnknownAgent(agent_id.to_string()))?;
-    if record.transport != "tmux" {
-        return Err(BusError::NotTmuxAgent(agent_id.to_string()));
+        .remove(agent_id)
+        .ok_or_else(|| BusError::UnknownAgent(agent_id.into()))?;
+    if rec.transport != "tmux" {
+        return Err(BusError::NotTmuxAgent(agent_id.into()));
     }
-    let tmux_target = record
-        .tmux_target
-        .as_deref()
-        .ok_or(BusError::TmuxTargetRequired)?;
-    let content = capture_tmux(tmux_target, lines)?;
+    let target = rec.tmux_target.ok_or(BusError::TmuxTargetRequired)?;
+    let out = Command::new("tmux")
+        .args([
+            "capture-pane",
+            "-t",
+            &target,
+            "-p",
+            "-S",
+            &format!("-{lines}"),
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(BusError::TmuxCaptureFailed(exit_str(out.status)));
+    }
     Ok(TmuxPeek {
-        agent_id: agent_id.to_string(),
-        tmux_target: tmux_target.to_string(),
+        agent_id: agent_id.into(),
+        tmux_target: target,
         lines,
-        content,
+        content: String::from_utf8_lossy(&out.stdout).into_owned(),
     })
 }
 
 pub fn doctor(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     now: Option<&str>,
     probe_tmux: bool,
 ) -> Result<DoctorReport, BusError> {
-    let statuses = list_agent_status_at(mempal_home, cwd, now)?;
-    let channels = list_channels(mempal_home, cwd)?;
-    let sessions = list_sessions(mempal_home, cwd)?;
-    let deliveries = list_delivery_statuses(mempal_home, cwd, None)?;
-    let pending_deliveries = deliveries
+    let now_secs = match now {
+        Some(raw) => parse_rfc3339(raw).ok_or_else(|| BusError::InvalidTimestamp(raw.into()))?,
+        None => current_unix_secs() as i64,
+    };
+    let bus = Bus::open(home, cwd)?;
+    let reg: AgentRegistry = bus.load("agents.json")?;
+    let channel_count = reg.channels.len();
+    let statuses = bus.statuses(reg, now_secs)?;
+    let session_count = bus.load::<SessionRegistry>("sessions.json")?.sessions.len();
+    let pending_deliveries = list_delivery_statuses(home, cwd, None)?
         .iter()
-        .filter(|delivery| delivery.status == "pending")
+        .filter(|d| d.status == "pending")
         .count();
-    let stale_agents = statuses
-        .iter()
-        .filter(|status| status.presence == "stale")
-        .count();
+    let stale_agents = statuses.iter().filter(|s| s.presence == "stale").count();
     let never_seen_agents = statuses
         .iter()
-        .filter(|status| status.presence == "never_seen")
+        .filter(|s| s.presence == "never_seen")
         .count();
 
     let mut warnings = Vec::new();
     if statuses.is_empty() {
-        warnings.push("no registered agents".to_string());
+        warnings.push("no registered agents".into());
     }
-    if stale_agents > 0 {
-        warnings.push(format!("stale agents: {stale_agents}"));
-    }
-    if pending_deliveries > 0 {
-        warnings.push(format!("pending deliveries: {pending_deliveries}"));
-    }
-    if never_seen_agents > 0 {
-        warnings.push(format!("never seen agents: {never_seen_agents}"));
-    }
-
-    let mut tmux = Vec::new();
-    for status in &statuses {
-        if status.record.transport != "tmux" {
-            continue;
+    for (n, lbl) in [
+        (stale_agents, "stale agents"),
+        (pending_deliveries, "pending deliveries"),
+        (never_seen_agents, "never seen agents"),
+    ] {
+        if n > 0 {
+            warnings.push(format!("{lbl}: {n}"));
         }
-        let Some(tmux_target) = status.record.tmux_target.clone() else {
-            warnings.push(format!(
-                "tmux agent {} has no target",
-                status.record.agent_id
-            ));
-            tmux.push(TmuxProbeReport {
-                agent_id: status.record.agent_id.clone(),
-                tmux_target: String::new(),
-                status: "missing_target".to_string(),
-                detail: None,
-            });
-            continue;
-        };
-        let probe = if probe_tmux {
-            probe_tmux_target(&tmux_target)
-        } else {
-            TmuxProbeReport {
-                agent_id: status.record.agent_id.clone(),
-                tmux_target: tmux_target.clone(),
-                status: "not_probed".to_string(),
-                detail: None,
+    }
+    let mut tmux = Vec::new();
+    for s in statuses.iter().filter(|s| s.record.transport == "tmux") {
+        let id = &s.record.agent_id;
+        let (tmux_target, status, detail) = match s.record.tmux_target.clone() {
+            None => {
+                warnings.push(format!("tmux agent {id} has no target"));
+                (String::new(), "missing_target", None)
+            }
+            Some(t) => {
+                let (st, det) = if !probe_tmux {
+                    ("not_probed", None)
+                } else {
+                    match Command::new("tmux")
+                        .args(["has-session", "-t", &t])
+                        .status()
+                    {
+                        Ok(s) if s.success() => ("ok", None),
+                        Ok(s) => ("failed", Some(exit_str(s))),
+                        Err(e) => ("failed", Some(e.to_string())),
+                    }
+                };
+                if st == "failed" {
+                    warnings.push(format!("tmux target failed: {id} {t}"));
+                }
+                (t, st, det)
             }
         };
-        if probe.status == "failed" {
-            warnings.push(format!(
-                "tmux target failed: {} {}",
-                status.record.agent_id, tmux_target
-            ));
-        }
         tmux.push(TmuxProbeReport {
-            agent_id: status.record.agent_id.clone(),
+            agent_id: id.clone(),
             tmux_target,
-            ..probe
+            status: status.into(),
+            detail,
         });
     }
-
-    let status = if warnings.is_empty() {
-        "ok".to_string()
-    } else {
-        "warning".to_string()
-    };
     Ok(DoctorReport {
-        status,
+        status: if warnings.is_empty() { "ok" } else { "warning" }.into(),
         agent_count: statuses.len(),
-        channel_count: channels.len(),
-        session_count: sessions.len(),
+        channel_count,
+        session_count,
         stale_agents,
         never_seen_agents,
         pending_deliveries,
@@ -925,101 +812,60 @@ pub fn doctor(
 }
 
 pub fn build_handoff_summary(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
-    filters: HandoffFilters,
+    f: HandoffFilters,
 ) -> Result<HandoffSummary, BusError> {
-    if let Some(thread_id) = &filters.thread_id {
-        validate_thread_id(thread_id)?;
-    }
-    if let Some(channel) = &filters.channel {
-        validate_channel(channel)?;
-    }
-    if let Some(session_id) = &filters.session_id {
-        validate_session_id(session_id)?;
-    }
-    let limit = filters.limit.unwrap_or(20);
-    let sessions = list_sessions(mempal_home, cwd)?
+    validate_opt(&f.thread_id, BusError::InvalidThreadId)?;
+    validate_opt(&f.channel, BusError::InvalidChannel)?;
+    validate_opt(&f.session_id, BusError::InvalidSessionId)?;
+    let limit = f.limit.unwrap_or(20);
+    let eq = |w: &Option<String>, g: Option<&String>| w.is_none() || w.as_ref() == g;
+    let sessions: Vec<_> = list_sessions(home, cwd)?
         .into_iter()
-        .filter(|session| {
-            filters
-                .session_id
-                .as_ref()
-                .is_none_or(|session_id| &session.session_id == session_id)
+        .filter(|s| {
+            eq(&f.session_id, Some(&s.session_id))
+                && eq(&f.thread_id, s.thread_id.as_ref())
+                && f.channel.as_ref().is_none_or(|c| s.channels.contains(c))
         })
-        .filter(|session| {
-            filters
-                .thread_id
-                .as_ref()
-                .is_none_or(|thread_id| session.thread_id.as_ref() == Some(thread_id))
-        })
-        .filter(|session| {
-            filters
-                .channel
-                .as_ref()
-                .is_none_or(|channel| session.channels.iter().any(|item| item == channel))
-        })
-        .collect::<Vec<_>>();
-    let agents = list_agent_status(mempal_home, cwd)?
+        .collect();
+    let agents = list_agent_status_at(home, cwd, None)?
         .into_iter()
-        .map(|status| AgentStatusSummary {
-            agent_id: status.record.agent_id,
-            tool: status.record.tool,
-            presence: status.presence,
-            pending_count: status.pending_count,
+        .map(|s| AgentStatusSummary {
+            agent_id: s.record.agent_id,
+            tool: s.record.tool,
+            presence: s.presence,
+            pending_count: s.pending_count,
         })
-        .collect::<Vec<_>>();
-    let pending_deliveries = list_delivery_statuses(mempal_home, cwd, None)?
+        .collect();
+    let pending_deliveries = list_delivery_statuses(home, cwd, None)?
         .into_iter()
-        .filter(|delivery| delivery.status == "pending")
-        .filter(|delivery| {
-            filters
-                .thread_id
-                .as_ref()
-                .is_none_or(|thread_id| delivery.thread_id.as_ref() == Some(thread_id))
+        .filter(|d| {
+            d.status == "pending"
+                && eq(&f.thread_id, d.thread_id.as_ref())
+                && eq(&f.channel, d.channel.as_ref())
         })
-        .filter(|delivery| {
-            filters
-                .channel
-                .as_ref()
-                .is_none_or(|channel| delivery.channel.as_ref() == Some(channel))
-        })
-        .collect::<Vec<_>>();
-    let mut recent_events = list_events(mempal_home, cwd, Some(limit))?
+        .collect();
+    let recent_events = list_events(home, cwd, Some(limit))?
         .into_iter()
-        .filter(|event| {
-            filters.thread_id.as_ref().is_none_or(|thread_id| {
-                event.details.get("thread_id") == Some(thread_id)
-                    || event.details.get("session_id").is_some_and(|session_id| {
-                        sessions.iter().any(|session| {
-                            &session.session_id == session_id
-                                && session.thread_id.as_ref() == Some(thread_id)
-                        })
+        .filter(|ev| {
+            let tok = f.thread_id.as_ref().is_none_or(|t| {
+                ev.details.get("thread_id") == Some(t)
+                    || ev.details.get("session_id").is_some_and(|sid| {
+                        sessions
+                            .iter()
+                            .any(|s| &s.session_id == sid && s.thread_id.as_ref() == Some(t))
                     })
-            })
+            });
+            tok && eq(&f.channel, ev.details.get("channel"))
+                && eq(&f.session_id, ev.details.get("session_id"))
         })
-        .filter(|event| {
-            filters
-                .channel
-                .as_ref()
-                .is_none_or(|channel| event.details.get("channel") == Some(channel))
-        })
-        .filter(|event| {
-            filters
-                .session_id
-                .as_ref()
-                .is_none_or(|session_id| event.details.get("session_id") == Some(session_id))
-        })
-        .collect::<Vec<_>>();
-    if recent_events.len() > limit {
-        recent_events.drain(0..recent_events.len() - limit);
-    }
-
+        .collect();
     Ok(HandoffSummary {
         filters: HandoffSummaryFilters {
-            thread_id: filters.thread_id,
-            channel: filters.channel,
-            session_id: filters.session_id,
+            thread_id: f.thread_id,
+            channel: f.channel,
+            session_id: f.session_id,
             limit,
         },
         sessions,
@@ -1031,575 +877,374 @@ pub fn build_handoff_summary(
 
 pub fn capture_handoff_to_memory(
     db: Option<&Database>,
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
-    request: CoworkCaptureRequest,
+    req: CoworkCaptureRequest,
 ) -> Result<CoworkCaptureReport, BusError> {
-    if request.summary_source != "handoff" {
-        return Err(BusError::UnsupportedCaptureSource(request.summary_source));
+    if req.summary_source != "handoff" {
+        return Err(BusError::UnsupportedCaptureSource(req.summary_source));
     }
     let summary = build_handoff_summary(
-        mempal_home,
+        home,
         cwd,
         HandoffFilters {
-            thread_id: request.thread_id,
-            channel: request.channel,
-            session_id: request.session_id,
+            thread_id: req.thread_id,
+            channel: req.channel,
+            session_id: req.session_id,
             limit: Some(50),
         },
     )?;
-    let capture_id = capture_id();
-    let mut content = String::new();
-    content.push_str("# Cowork Handoff Capture\n\n");
-    content.push_str(&format!("capture_id: {capture_id}\n"));
-    content.push_str(&format!("project: {}\n", cwd.display()));
-    content.push_str("summary_source: handoff\n\n");
-    if let Some(note) = request.note.as_deref() {
-        content.push_str("## Note\n\n");
-        content.push_str(note);
-        content.push_str("\n\n");
-    }
-    content.push_str("## Handoff Summary\n\n");
-    content.push_str(&format_handoff_plain(&summary));
-
-    let source_type = SourceType::Manual;
-    let source_file = format!("cowork-capture://{capture_id}");
-    let drawer_id = build_bootstrap_evidence_drawer_id(
-        &request.wing,
-        request.room.as_deref(),
-        &content,
-        &source_type,
-        Some(source_file.as_str()),
+    let id = next_id("cowork-capture");
+    let mut content = format!(
+        "# Cowork Handoff Capture\n\ncapture_id: {id}\nproject: {}\nsummary_source: handoff\n\n",
+        cwd.display()
     );
-    if request.execute {
+    if let Some(note) = req.note.as_deref() {
+        let _ = write!(content, "## Note\n\n{note}\n\n");
+    }
+    let _ = write!(
+        content,
+        "## Handoff Summary\n\n{}",
+        format_handoff_plain(&summary)
+    );
+    let source_file = format!("cowork-capture://{id}");
+    let drawer_id = build_bootstrap_evidence_drawer_id(
+        &req.wing,
+        req.room.as_deref(),
+        &content,
+        &SourceType::Manual,
+        Some(&source_file),
+    );
+    if req.execute {
         let db = db.ok_or(BusError::MissingCaptureDatabase)?;
-        let drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+        db.insert_drawer(&Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
             id: drawer_id.clone(),
             content: content.clone(),
-            wing: request.wing.clone(),
-            room: request.room.clone(),
+            wing: req.wing.clone(),
+            room: req.room.clone(),
             source_file: Some(source_file),
-            source_type,
+            source_type: SourceType::Manual,
             added_at: current_timestamp(),
             chunk_index: Some(0),
             importance: 3,
-        });
-        db.insert_drawer(&drawer)?;
+        }))?;
     }
-
     Ok(CoworkCaptureReport {
-        writes: request.execute,
+        writes: req.execute,
         drawer_id: Some(drawer_id),
-        wing: request.wing,
-        room: request.room,
-        source: "handoff".to_string(),
+        wing: req.wing,
+        room: req.room,
+        source: "handoff".into(),
         content,
     })
 }
 
-pub fn send(mempal_home: &Path, cwd: &Path, request: SendRequest) -> Result<SendReport, BusError> {
-    validate_agent_id(&request.from)?;
-    if let Some(thread_id) = &request.thread_id {
-        validate_thread_id(thread_id)?;
+pub fn send(home: &Path, cwd: &Path, req: SendRequest) -> Result<SendReport, BusError> {
+    validate_tok(&req.from, BusError::InvalidAgentId)?;
+    validate_opt(&req.thread_id, BusError::InvalidThreadId)?;
+    validate_opt(&req.channel, BusError::InvalidChannel)?;
+    if req.message.len() > MAX_MESSAGE_SIZE {
+        return Err(BusError::MessageTooLarge(req.message.len()));
     }
-    if let Some(channel) = &request.channel {
-        validate_channel(channel)?;
+    let targets = dedup_validated(req.targets, BusError::InvalidAgentId)?;
+    if targets.contains(&req.from) {
+        return Err(BusError::SelfSend(req.from));
     }
-    if request.message.len() > MAX_MESSAGE_SIZE {
-        return Err(BusError::MessageTooLarge(request.message.len()));
-    }
-
-    let targets = dedup_targets(request.targets)?;
-    if targets.iter().any(|target| target == &request.from) {
-        return Err(BusError::SelfSend(request.from));
-    }
-
-    let registry = load_registry(mempal_home, cwd)?;
-    let source = registry
+    let bus = Bus::open(home, cwd)?;
+    let reg: AgentRegistry = bus.load("agents.json")?;
+    let src = reg
         .agents
-        .get(&request.from)
-        .ok_or_else(|| BusError::UnknownSource(request.from.clone()))?;
-    let mut target_records = Vec::new();
-    for target in &targets {
-        validate_agent_id(target)?;
-        let record = registry
-            .agents
-            .get(target)
-            .ok_or_else(|| BusError::UnknownTarget(target.clone()))?;
-        target_records.push(record.clone());
-    }
-
-    let pushed_at = format_rfc3339(SystemTime::now());
-    let event_type = request.operation.event_type();
-    let message_preview = Some(message_preview(&request.message));
+        .get(&req.from)
+        .ok_or_else(|| BusError::UnknownSource(req.from.clone()))?;
+    let recs: Vec<_> = targets
+        .iter()
+        .map(|t| {
+            reg.agents
+                .get(t)
+                .cloned()
+                .ok_or_else(|| BusError::UnknownTarget(t.clone()))
+        })
+        .collect::<Result<_, _>>()?;
+    let (pushed_at, preview) = (now_rfc(), message_preview(&req.message));
+    let ev_type = match req.operation {
+        SendOperation::Send => "send",
+        SendOperation::Broadcast => "broadcast",
+    };
     let mut delivered = Vec::new();
-    for target in target_records {
-        match target.transport.as_str() {
+    for target in recs {
+        let emit_send = |st: &str, extra: &[(&str, &str)]| {
+            let mut det: Vec<(&str, Option<&str>)> =
+                extra.iter().map(|&(k, v)| (k, Some(v))).collect();
+            det.extend([
+                ("thread_id", req.thread_id.as_deref()),
+                ("channel", req.channel.as_deref()),
+            ]);
+            let ev = mk_event(
+                ev_type,
+                st,
+                Some(&src.agent_id),
+                vec![target.agent_id.clone()],
+                Some(&target.transport),
+                Some(&preview),
+                &det,
+            );
+            bus.log(ev)
+        };
+        let (inbox_path, inbox_size_after, tmux_target, ev) = match target.transport.as_str() {
             "inbox" => {
-                let (inbox_path, inbox_size_after) = append_to_agent_inbox(
-                    mempal_home,
-                    cwd,
-                    &source.agent_id,
-                    &target.agent_id,
-                    &request.message,
-                    &pushed_at,
-                    MessageMetadata {
-                        thread_id: request.thread_id.as_deref(),
-                        channel: request.channel.as_deref(),
+                let path = bus.inbox(&target.agent_id);
+                let msg = InboxMessage {
+                    pushed_at: pushed_at.clone(),
+                    from: src.agent_id.clone(),
+                    content: req.message.clone(),
+                    thread_id: req.thread_id.clone(),
+                    channel: req.channel.clone(),
+                    message_id: None,
+                };
+                let size = append_inbox_jsonl(&path, &msg).map_err(|e| match e {
+                    InboxError::InboxFull {
+                        current_count,
+                        current_bytes,
+                    } => BusError::InboxFull {
+                        current_count,
+                        current_bytes,
                     },
-                )?;
-                let mut details = BTreeMap::new();
-                details.insert(
-                    "inbox_path".to_string(),
-                    inbox_path.to_string_lossy().to_string(),
-                );
-                details.insert("inbox_size_after".to_string(), inbox_size_after.to_string());
-                add_optional_detail(&mut details, "thread_id", request.thread_id.as_deref());
-                add_optional_detail(&mut details, "channel", request.channel.as_deref());
-                let event = append_bus_event(
-                    mempal_home,
-                    cwd,
-                    event_type,
+                    other => BusError::LegacyInbox(other),
+                })?;
+                let (ps, sz) = (path.to_string_lossy().into_owned(), size.to_string());
+                let ev = emit_send(
                     "delivered",
-                    Some(source.agent_id.clone()),
-                    vec![target.agent_id.clone()],
-                    Some("inbox".to_string()),
-                    message_preview.clone(),
-                    details,
+                    &[("inbox_path", &ps), ("inbox_size_after", &sz)],
                 )?;
-                delivered.push(DeliveryReport {
-                    message_id: event.event_id,
-                    target_agent_id: target.agent_id,
-                    transport: "inbox".to_string(),
-                    inbox_path: Some(inbox_path),
-                    inbox_size_after: Some(inbox_size_after),
-                    tmux_target: None,
-                    thread_id: request.thread_id.clone(),
-                    channel: request.channel.clone(),
-                });
+                (Some(path), Some(size), None, ev)
             }
             "tmux" => {
-                let tmux_target = target
+                let tt = target
                     .tmux_target
                     .as_deref()
                     .ok_or(BusError::TmuxTargetRequired)?;
-                if let Err(err) = send_tmux(
-                    &source.agent_id,
-                    &target.agent_id,
-                    tmux_target,
-                    &request.message,
-                ) {
-                    let mut details = BTreeMap::new();
-                    details.insert("tmux_target".to_string(), tmux_target.to_string());
-                    details.insert("error".to_string(), err.to_string());
-                    add_optional_detail(&mut details, "thread_id", request.thread_id.as_deref());
-                    add_optional_detail(&mut details, "channel", request.channel.as_deref());
-                    let _ = append_bus_event(
-                        mempal_home,
-                        cwd,
-                        event_type,
-                        "failed",
-                        Some(source.agent_id.clone()),
-                        vec![target.agent_id.clone()],
-                        Some("tmux".to_string()),
-                        message_preview.clone(),
-                        details,
-                    );
+                let env = format!(
+                    "[mempal bus from {} to {}] {}",
+                    src.agent_id, target.agent_id, req.message
+                );
+                let res = Command::new("tmux")
+                    .args(["send-keys", "-t", tt, "--", &env, "Enter"])
+                    .status()
+                    .map_err(BusError::from)
+                    .and_then(|s| {
+                        s.success()
+                            .then_some(())
+                            .ok_or_else(|| BusError::TmuxFailed(exit_str(s)))
+                    });
+                if let Err(err) = res {
+                    let es = err.to_string();
+                    let _ = emit_send("failed", &[("tmux_target", tt), ("error", &es)]);
                     return Err(err);
                 }
-                let mut details = BTreeMap::new();
-                details.insert("tmux_target".to_string(), tmux_target.to_string());
-                add_optional_detail(&mut details, "thread_id", request.thread_id.as_deref());
-                add_optional_detail(&mut details, "channel", request.channel.as_deref());
-                let event = append_bus_event(
-                    mempal_home,
-                    cwd,
-                    event_type,
-                    "delivered",
-                    Some(source.agent_id.clone()),
-                    vec![target.agent_id.clone()],
-                    Some("tmux".to_string()),
-                    message_preview.clone(),
-                    details,
-                )?;
-                delivered.push(DeliveryReport {
-                    message_id: event.event_id,
-                    target_agent_id: target.agent_id,
-                    transport: "tmux".to_string(),
-                    inbox_path: None,
-                    inbox_size_after: None,
-                    tmux_target: Some(tmux_target.to_string()),
-                    thread_id: request.thread_id.clone(),
-                    channel: request.channel.clone(),
-                });
+                let ev = emit_send("delivered", &[("tmux_target", tt)])?;
+                (None, None, Some(tt.to_string()), ev)
             }
-            other => return Err(BusError::UnsupportedTransport(other.to_string())),
-        }
+            other => return Err(BusError::UnsupportedTransport(other.into())),
+        };
+        delivered.push(DeliveryReport {
+            message_id: ev.event_id,
+            target_agent_id: target.agent_id,
+            transport: target.transport,
+            inbox_path,
+            inbox_size_after,
+            tmux_target,
+            thread_id: req.thread_id.clone(),
+            channel: req.channel.clone(),
+        });
     }
     Ok(SendReport { delivered })
 }
 
-fn dedup_targets(targets: Vec<String>) -> Result<Vec<String>, BusError> {
-    let mut seen = BTreeSet::new();
-    let mut deduped = Vec::new();
-    for target in targets {
-        validate_agent_id(&target)?;
-        if seen.insert(target.clone()) {
-            deduped.push(target);
-        }
-    }
-    Ok(deduped)
-}
-
-fn append_to_agent_inbox(
-    mempal_home: &Path,
-    cwd: &Path,
-    from: &str,
-    target: &str,
-    content: &str,
-    pushed_at: &str,
-    metadata: MessageMetadata<'_>,
-) -> Result<(PathBuf, u64), BusError> {
-    use std::io::Write;
-
-    let path = agent_inbox_path(mempal_home, cwd, target)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let (existing_count, existing_bytes, _) = read_inbox_stats(&path)?;
-    let msg = InboxMessage {
-        pushed_at: pushed_at.to_string(),
-        from: from.to_string(),
-        content: content.to_string(),
-        thread_id: metadata.thread_id.map(str::to_string),
-        channel: metadata.channel.map(str::to_string),
-        message_id: None,
-    };
-    let line = serde_json::to_string(&msg)?;
-    let prospective_count = existing_count + 1;
-    let prospective_bytes = existing_bytes.saturating_add(line.len() as u64 + 1);
-    if prospective_count > MAX_PENDING_MESSAGES || prospective_bytes > MAX_TOTAL_INBOX_BYTES {
-        return Err(BusError::InboxFull {
-            current_count: existing_count,
-            current_bytes: existing_bytes,
-        });
-    }
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    writeln!(file, "{line}")?;
-    file.flush()?;
-    let size = std::fs::metadata(&path)?.len();
-    Ok((path, size))
-}
-
-fn send_tmux(from: &str, target: &str, tmux_target: &str, content: &str) -> Result<(), BusError> {
-    let envelope = format!("[mempal bus from {from} to {target}] {content}");
-    let status = std::process::Command::new("tmux")
-        .args(["send-keys", "-t", tmux_target, "--", &envelope, "Enter"])
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(BusError::TmuxFailed(
-            status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_string()),
-        ))
-    }
-}
-
-fn capture_tmux(tmux_target: &str, lines: usize) -> Result<String, BusError> {
-    let start = format!("-{lines}");
-    let output = std::process::Command::new("tmux")
-        .args(["capture-pane", "-t", tmux_target, "-p", "-S", &start])
-        .output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(BusError::TmuxCaptureFailed(
-            output
-                .status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_string()),
-        ))
-    }
-}
-
-fn probe_tmux_target(tmux_target: &str) -> TmuxProbeReport {
-    match std::process::Command::new("tmux")
-        .args(["has-session", "-t", tmux_target])
-        .status()
+pub fn drain_agent(home: &Path, cwd: &Path, agent_id: &str) -> Result<Vec<InboxMessage>, BusError> {
+    validate_tok(agent_id, BusError::InvalidAgentId)?;
+    let bus = Bus::open(home, cwd)?;
+    if !bus
+        .load::<AgentRegistry>("agents.json")?
+        .agents
+        .contains_key(agent_id)
     {
-        Ok(status) if status.success() => TmuxProbeReport {
-            agent_id: String::new(),
-            tmux_target: tmux_target.to_string(),
-            status: "ok".to_string(),
-            detail: None,
-        },
-        Ok(status) => TmuxProbeReport {
-            agent_id: String::new(),
-            tmux_target: tmux_target.to_string(),
-            status: "failed".to_string(),
-            detail: Some(
-                status
-                    .code()
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "terminated by signal".to_string()),
-            ),
-        },
-        Err(error) => TmuxProbeReport {
-            agent_id: String::new(),
-            tmux_target: tmux_target.to_string(),
-            status: "failed".to_string(),
-            detail: Some(error.to_string()),
-        },
+        return Err(BusError::UnknownAgent(agent_id.into()));
     }
-}
-
-fn capture_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let seq = BUS_EVENT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("cowork-capture-{nanos}-{seq}")
-}
-
-pub fn drain_agent(
-    mempal_home: &Path,
-    cwd: &Path,
-    agent_id: &str,
-) -> Result<Vec<InboxMessage>, BusError> {
-    validate_agent_id(agent_id)?;
-    let registry = load_registry(mempal_home, cwd)?;
-    if !registry.agents.contains_key(agent_id) {
-        return Err(BusError::UnknownAgent(agent_id.to_string()));
-    }
-
-    let path = agent_inbox_path(mempal_home, cwd, agent_id)?;
-    let draining = path.with_extension("draining");
-    match std::fs::rename(&path, &draining) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            append_drain_event(mempal_home, cwd, agent_id, 0, 0)?;
-            return Ok(Vec::new());
-        }
-        Err(e) => return Err(e.into()),
-    }
-
-    let raw = std::fs::read_to_string(&draining)?;
-    let mut messages = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(msg) = serde_json::from_str::<InboxMessage>(trimmed) {
-            messages.push(msg);
-        }
-    }
-    let _ = std::fs::remove_file(&draining);
-    append_drain_event(mempal_home, cwd, agent_id, messages.len(), raw.len() as u64)?;
-    Ok(messages)
+    let (msgs, bytes) = drain_jsonl_file(&bus.inbox(agent_id))?.unwrap_or_default();
+    let (cs, bs) = (msgs.len().to_string(), bytes.to_string());
+    bus.emit_self(
+        "drain",
+        "drained",
+        agent_id,
+        "inbox",
+        &[("drained_count", Some(&cs)), ("drained_bytes", Some(&bs))],
+    )?;
+    Ok(msgs)
 }
 
 pub fn list_events(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     limit: Option<usize>,
 ) -> Result<Vec<BusEvent>, BusError> {
-    let path = events_path(mempal_home, cwd)?;
+    let path = Bus::open(home, cwd)?.0.join("events.jsonl");
     if !path.exists() {
         return Ok(Vec::new());
     }
-
-    let raw = std::fs::read_to_string(path)?;
-    let mut events = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        events.push(serde_json::from_str::<BusEvent>(trimmed)?);
-    }
-
-    if let Some(limit) = limit
-        && events.len() > limit
+    let mut events = fs::read_to_string(path)?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(serde_json::from_str::<BusEvent>)
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(lim) = limit
+        && events.len() > lim
     {
-        events.drain(0..events.len() - limit);
+        events.drain(0..events.len() - lim);
     }
     Ok(events)
 }
 
 pub fn list_delivery_statuses(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     agent_id: Option<&str>,
 ) -> Result<Vec<DeliveryStatus>, BusError> {
-    if let Some(agent_id) = agent_id {
-        validate_agent_id(agent_id)?;
+    if let Some(id) = agent_id {
+        validate_tok(id, BusError::InvalidAgentId)?;
     }
-    let events = list_events(mempal_home, cwd, None)?;
-    let mut statuses = Vec::<DeliveryStatus>::new();
-    let mut index_by_message_id = BTreeMap::<String, usize>::new();
-
-    for event in events {
-        match event.event_type.as_str() {
-            "send" | "broadcast" if event.status == "delivered" || event.status == "failed" => {
-                let from = event.actor_agent_id.clone().unwrap_or_default();
-                let transport = event.transport.clone().unwrap_or_default();
-                for target in &event.target_agent_ids {
-                    let status = if event.status == "failed" {
-                        "failed"
-                    } else {
-                        "pending"
-                    };
-                    let delivery = DeliveryStatus {
-                        message_id: event.event_id.clone(),
-                        event_type: event.event_type.clone(),
-                        status: status.to_string(),
-                        from: from.clone(),
+    let (mut statuses, mut by_id) = (
+        Vec::<DeliveryStatus>::new(),
+        BTreeMap::<String, usize>::new(),
+    );
+    for ev in list_events(home, cwd, None)? {
+        match (ev.event_type.as_str(), ev.status.as_str()) {
+            ("send" | "broadcast", "delivered" | "failed") => {
+                let status = if ev.status == "failed" {
+                    "failed"
+                } else {
+                    "pending"
+                };
+                for target in &ev.target_agent_ids {
+                    by_id.insert(ev.event_id.clone(), statuses.len());
+                    statuses.push(DeliveryStatus {
+                        message_id: ev.event_id.clone(),
+                        event_type: ev.event_type.clone(),
+                        status: status.into(),
+                        from: ev.actor_agent_id.clone().unwrap_or_default(),
                         target_agent_id: target.clone(),
-                        transport: transport.clone(),
-                        message_preview: event.message_preview.clone(),
-                        thread_id: event.details.get("thread_id").cloned(),
-                        channel: event.details.get("channel").cloned(),
-                        delivered_at: event.occurred_at.clone(),
-                        updated_at: event.occurred_at.clone(),
+                        transport: ev.transport.clone().unwrap_or_default(),
+                        message_preview: ev.message_preview.clone(),
+                        thread_id: ev.details.get("thread_id").cloned(),
+                        channel: ev.details.get("channel").cloned(),
+                        delivered_at: ev.occurred_at.clone(),
+                        updated_at: ev.occurred_at.clone(),
                         acked_by: None,
-                    };
-                    index_by_message_id.insert(delivery.message_id.clone(), statuses.len());
-                    statuses.push(delivery);
+                    });
                 }
             }
-            "drain" if event.status == "drained" => {
-                let Some(target) = event.target_agent_ids.first() else {
+            ("drain", "drained") => {
+                let Some(target) = ev.target_agent_ids.first() else {
                     continue;
                 };
-                let drained_count = event
+                let n = ev
                     .details
                     .get("drained_count")
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or_default();
-                if drained_count == 0 {
-                    continue;
-                }
-                let mut remaining = drained_count;
-                for status in statuses.iter_mut() {
-                    if remaining == 0 {
-                        break;
-                    }
-                    if status.target_agent_id == *target && status.status == "pending" {
-                        status.status = "drained".to_string();
-                        status.updated_at = event.occurred_at.clone();
-                        remaining -= 1;
-                    }
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                for st in statuses
+                    .iter_mut()
+                    .filter(|s| s.target_agent_id == *target && s.status == "pending")
+                    .take(n)
+                {
+                    st.status = "drained".into();
+                    st.updated_at = ev.occurred_at.clone();
                 }
             }
-            "ack" if event.status == "acked" => {
-                let Some(message_id) = event.details.get("delivery_event_id") else {
-                    continue;
-                };
-                let Some(index) = index_by_message_id.get(message_id).copied() else {
-                    continue;
-                };
-                let status = &mut statuses[index];
-                status.status = "acked".to_string();
-                status.updated_at = event.occurred_at.clone();
-                status.acked_by = event.actor_agent_id.clone();
+            ("ack", "acked") => {
+                if let Some(&i) = ev
+                    .details
+                    .get("delivery_event_id")
+                    .and_then(|id| by_id.get(id))
+                {
+                    statuses[i].status = "acked".into();
+                    statuses[i].updated_at = ev.occurred_at;
+                    statuses[i].acked_by = ev.actor_agent_id;
+                }
             }
             _ => {}
         }
     }
-
-    if let Some(agent_id) = agent_id {
-        statuses.retain(|status| status.target_agent_id == agent_id);
+    if let Some(id) = agent_id {
+        statuses.retain(|s| s.target_agent_id == id);
     }
     Ok(statuses)
 }
 
 pub fn ack_delivery(
-    mempal_home: &Path,
+    home: &Path,
     cwd: &Path,
     agent_id: &str,
     message_id: &str,
 ) -> Result<DeliveryStatus, BusError> {
-    validate_agent_id(agent_id)?;
-    let registry = load_registry(mempal_home, cwd)?;
-    if !registry.agents.contains_key(agent_id) {
-        return Err(BusError::UnknownAgent(agent_id.to_string()));
+    validate_tok(agent_id, BusError::InvalidAgentId)?;
+    let bus = Bus::open(home, cwd)?;
+    if !bus
+        .load::<AgentRegistry>("agents.json")?
+        .agents
+        .contains_key(agent_id)
+    {
+        return Err(BusError::UnknownAgent(agent_id.into()));
     }
-
-    let deliveries = list_delivery_statuses(mempal_home, cwd, None)?;
-    let delivery = deliveries
-        .iter()
-        .find(|status| status.message_id == message_id)
-        .ok_or_else(|| BusError::UnknownDelivery(message_id.to_string()))?;
-    if delivery.target_agent_id != agent_id {
+    let mut d = list_delivery_statuses(home, cwd, None)?
+        .into_iter()
+        .find(|s| s.message_id == message_id)
+        .ok_or_else(|| BusError::UnknownDelivery(message_id.into()))?;
+    if d.target_agent_id != agent_id {
         return Err(BusError::DeliveryTargetMismatch {
-            message_id: message_id.to_string(),
-            target_agent_id: delivery.target_agent_id.clone(),
-            agent_id: agent_id.to_string(),
+            message_id: message_id.into(),
+            target_agent_id: d.target_agent_id,
+            agent_id: agent_id.into(),
         });
     }
-    if delivery.status == "failed" {
-        return Err(BusError::CannotAckFailed(message_id.to_string()));
+    if d.status == "failed" {
+        return Err(BusError::CannotAckFailed(message_id.into()));
     }
-    if delivery.status != "acked" {
-        let mut details = BTreeMap::new();
-        details.insert("delivery_event_id".to_string(), message_id.to_string());
-        append_bus_event(
-            mempal_home,
-            cwd,
+    if d.status != "acked" {
+        let ev = bus.emit_self(
             "ack",
             "acked",
-            Some(agent_id.to_string()),
-            vec![agent_id.to_string()],
-            Some(delivery.transport.clone()),
-            None,
-            details,
+            agent_id,
+            &d.transport,
+            &[("delivery_event_id", Some(message_id))],
         )?;
+        d.status = "acked".into();
+        d.updated_at = ev.occurred_at;
+        d.acked_by = Some(agent_id.into());
     }
-
-    list_delivery_statuses(mempal_home, cwd, Some(agent_id))?
-        .into_iter()
-        .find(|status| status.message_id == message_id)
-        .ok_or_else(|| BusError::UnknownDelivery(message_id.to_string()))
+    Ok(d)
 }
 
 pub fn format_agent_plain(agent_id: &str, messages: &[InboxMessage]) -> String {
     if messages.is_empty() {
         return String::new();
     }
+    let s = if messages.len() == 1 { "" } else { "s" };
     let mut out = format!(
-        "[Multi-agent cowork inbox for {} ({} message{} since last check):]\n",
-        agent_id,
-        messages.len(),
-        if messages.len() == 1 { "" } else { "s" }
+        "[Multi-agent cowork inbox for {agent_id} ({} message{s} since last check):]\n",
+        messages.len()
     );
-    for msg in messages {
-        let mut metadata = Vec::new();
-        if let Some(thread_id) = &msg.thread_id {
-            metadata.push(format!("thread={thread_id}"));
-        }
-        if let Some(channel) = &msg.channel {
-            metadata.push(format!("channel={channel}"));
-        }
-        let metadata = if metadata.is_empty() {
+    for m in messages {
+        let meta: Vec<_> = [("thread", &m.thread_id), ("channel", &m.channel)]
+            .into_iter()
+            .filter_map(|(k, v)| v.as_deref().map(|val| format!("{k}={val}")))
+            .collect();
+        let tag = if meta.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", metadata.join(" "))
+            format!(" [{}]", meta.join(" "))
         };
-        out.push_str(&format!(
-            "- {} from {}{}: {}\n",
-            msg.pushed_at, msg.from, metadata, msg.content
-        ));
+        let _ = writeln!(out, "- {} from {}{tag}: {}", m.pushed_at, m.from, m.content);
     }
     out.push_str("[End multi-agent cowork inbox]\n");
     out
@@ -1607,336 +1252,238 @@ pub fn format_agent_plain(agent_id: &str, messages: &[InboxMessage]) -> String {
 
 pub fn format_events_plain(events: &[BusEvent]) -> String {
     let mut out = String::new();
-    for event in events {
-        let actor = event.actor_agent_id.as_deref().unwrap_or("-");
-        let targets = if event.target_agent_ids.is_empty() {
-            "-".to_string()
-        } else {
-            event.target_agent_ids.join(",")
-        };
-        let transport = event.transport.as_deref().unwrap_or("-");
-        let preview = event.message_preview.as_deref().unwrap_or("-");
-        let details = format_details(&event.details);
-        out.push_str(&format!(
-            "{} {} type={} status={} actor={} targets={} transport={} preview={} details={}\n",
-            event.event_id,
-            event.occurred_at,
-            event.event_type,
-            event.status,
-            actor,
-            targets,
-            transport,
-            preview,
-            details
-        ));
+    for e in events {
+        let (a, tg, tr) = (
+            opt(&e.actor_agent_id),
+            join_dash(&e.target_agent_ids),
+            opt(&e.transport),
+        );
+        let (pr, dt) = (opt(&e.message_preview), fmt_details(&e.details));
+        let _ = writeln!(
+            out,
+            "{} {} type={} status={} actor={a} targets={tg} transport={tr} preview={pr} details={dt}",
+            e.event_id, e.occurred_at, e.event_type, e.status
+        );
     }
     out
 }
 
 pub fn format_delivery_statuses_plain(deliveries: &[DeliveryStatus]) -> String {
     let mut out = String::new();
-    for delivery in deliveries {
-        let preview = delivery.message_preview.as_deref().unwrap_or("-");
-        let thread_id = delivery.thread_id.as_deref().unwrap_or("-");
-        let channel = delivery.channel.as_deref().unwrap_or("-");
-        out.push_str(&format!(
-            "{} {} status={} from={} target={} transport={} thread={} channel={} preview={}\n",
-            delivery.message_id,
-            delivery.updated_at,
-            delivery.status,
-            delivery.from,
-            delivery.target_agent_id,
-            delivery.transport,
-            thread_id,
-            channel,
-            preview
-        ));
+    for d in deliveries {
+        let (th, ch, pr) = (opt(&d.thread_id), opt(&d.channel), opt(&d.message_preview));
+        let _ = writeln!(
+            out,
+            "{} {} status={} from={} target={} transport={} thread={th} channel={ch} preview={pr}",
+            d.message_id, d.updated_at, d.status, d.from, d.target_agent_id, d.transport
+        );
     }
     out
 }
 
-pub fn format_doctor_plain(report: &DoctorReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "status={} agents={} channels={} sessions={} stale_agents={} never_seen_agents={} pending_deliveries={}\n",
-        report.status,
-        report.agent_count,
-        report.channel_count,
-        report.session_count,
-        report.stale_agents,
-        report.never_seen_agents,
-        report.pending_deliveries
-    ));
-    for warning in &report.warnings {
-        out.push_str(&format!("warning: {warning}\n"));
+pub fn format_doctor_plain(r: &DoctorReport) -> String {
+    let (st, ag, ch, se) = (&r.status, r.agent_count, r.channel_count, r.session_count);
+    let (sa, ns, pd) = (r.stale_agents, r.never_seen_agents, r.pending_deliveries);
+    let mut out = format!(
+        "status={st} agents={ag} channels={ch} sessions={se} stale_agents={sa} never_seen_agents={ns} pending_deliveries={pd}\n"
+    );
+    for w in &r.warnings {
+        let _ = writeln!(out, "warning: {w}");
     }
-    for probe in &report.tmux {
-        out.push_str(&format!(
-            "tmux agent={} target={} status={} detail={}\n",
-            probe.agent_id,
-            probe.tmux_target,
-            probe.status,
-            probe.detail.as_deref().unwrap_or("-")
-        ));
+    for p in &r.tmux {
+        let det = opt(&p.detail);
+        let _ = writeln!(
+            out,
+            "tmux agent={} target={} status={} detail={det}",
+            p.agent_id, p.tmux_target, p.status
+        );
     }
     out
 }
 
 pub fn format_sessions_plain(sessions: &[TeamSession]) -> String {
     if sessions.is_empty() {
-        return "no sessions\n".to_string();
+        return "no sessions\n".into();
     }
     let mut out = String::new();
-    for session in sessions {
-        out.push_str(&format!(
-            "{} status={} title={} agents={} channels={} thread={} updated_at={}\n",
-            session.session_id,
-            session.status,
-            session.title,
-            session.agents.join(","),
-            if session.channels.is_empty() {
-                "-".to_string()
-            } else {
-                session.channels.join(",")
-            },
-            session.thread_id.as_deref().unwrap_or("-"),
-            session.updated_at
-        ));
-        if let Some(goal) = &session.goal {
-            out.push_str(&format!("  goal={goal}\n"));
+    for s in sessions {
+        let (ag, ch, th) = (
+            s.agents.join(","),
+            join_dash(&s.channels),
+            opt(&s.thread_id),
+        );
+        let _ = writeln!(
+            out,
+            "{} status={} title={} agents={ag} channels={ch} thread={th} updated_at={}",
+            s.session_id, s.status, s.title, s.updated_at
+        );
+        if let Some(goal) = &s.goal {
+            let _ = writeln!(out, "  goal={goal}");
         }
     }
     out
 }
 
-pub fn format_handoff_plain(summary: &HandoffSummary) -> String {
-    let mut out = String::new();
-    out.push_str("Cowork Handoff Summary\n");
-    out.push_str(&format!(
-        "filters thread={} channel={} session={} limit={}\n\n",
-        summary.filters.thread_id.as_deref().unwrap_or("-"),
-        summary.filters.channel.as_deref().unwrap_or("-"),
-        summary.filters.session_id.as_deref().unwrap_or("-"),
-        summary.filters.limit
-    ));
-
-    out.push_str("Active sessions\n");
-    let active_sessions = summary
-        .sessions
-        .iter()
-        .filter(|session| session.status == "active")
-        .collect::<Vec<_>>();
-    if active_sessions.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for session in active_sessions {
-            out.push_str(&format!(
-                "- {} [{}] agents={} thread={} goal={}\n",
-                session.session_id,
-                session.title,
-                session.agents.join(","),
-                session.thread_id.as_deref().unwrap_or("-"),
-                session.goal.as_deref().unwrap_or("-")
-            ));
-        }
-    }
-
-    out.push_str("\nAgents\n");
-    if summary.agents.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for agent in &summary.agents {
-            out.push_str(&format!(
-                "- {} tool={} presence={} pending={}\n",
-                agent.agent_id, agent.tool, agent.presence, agent.pending_count
-            ));
-        }
-    }
-
-    out.push_str("\nPending deliveries\n");
-    if summary.pending_deliveries.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for delivery in &summary.pending_deliveries {
-            out.push_str(&format!(
-                "- {} from={} target={} thread={} channel={} preview={}\n",
-                delivery.message_id,
-                delivery.from,
-                delivery.target_agent_id,
-                delivery.thread_id.as_deref().unwrap_or("-"),
-                delivery.channel.as_deref().unwrap_or("-"),
-                delivery.message_preview.as_deref().unwrap_or("-")
-            ));
-        }
-    }
-
-    out.push_str("\nRecent events\n");
-    if summary.recent_events.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for event in &summary.recent_events {
-            out.push_str(&format!(
-                "- {} type={} status={} actor={} targets={} details={}\n",
-                event.event_id,
-                event.event_type,
-                event.status,
-                event.actor_agent_id.as_deref().unwrap_or("-"),
-                event.target_agent_ids.join(","),
-                format_details(&event.details)
-            ));
-        }
-    }
+pub fn format_handoff_plain(s: &HandoffSummary) -> String {
+    let (ft, fc, fs, lim) = (
+        opt(&s.filters.thread_id),
+        opt(&s.filters.channel),
+        opt(&s.filters.session_id),
+        s.filters.limit,
+    );
+    let mut out = format!(
+        "Cowork Handoff Summary\nfilters thread={ft} channel={fc} session={fs} limit={lim}\n\n"
+    );
+    let active: Vec<_> = s.sessions.iter().filter(|x| x.status == "active").collect();
+    write_section(&mut out, "Active sessions", &active, |o, x| {
+        let (ag, th, gl) = (x.agents.join(","), opt(&x.thread_id), opt(&x.goal));
+        let _ = writeln!(
+            o,
+            "- {} [{}] agents={ag} thread={th} goal={gl}",
+            x.session_id, x.title
+        );
+    });
+    write_section(&mut out, "\nAgents", &s.agents, |o, a| {
+        let _ = writeln!(
+            o,
+            "- {} tool={} presence={} pending={}",
+            a.agent_id, a.tool, a.presence, a.pending_count
+        );
+    });
+    write_section(
+        &mut out,
+        "\nPending deliveries",
+        &s.pending_deliveries,
+        |o, d| {
+            let (th, ch, pr) = (opt(&d.thread_id), opt(&d.channel), opt(&d.message_preview));
+            let _ = writeln!(
+                o,
+                "- {} from={} target={} thread={th} channel={ch} preview={pr}",
+                d.message_id, d.from, d.target_agent_id
+            );
+        },
+    );
+    write_section(&mut out, "\nRecent events", &s.recent_events, |o, e| {
+        let (ac, tg, dt) = (
+            opt(&e.actor_agent_id),
+            e.target_agent_ids.join(","),
+            fmt_details(&e.details),
+        );
+        let _ = writeln!(
+            o,
+            "- {} type={} status={} actor={ac} targets={tg} details={dt}",
+            e.event_id, e.event_type, e.status
+        );
+    });
     out
 }
 
-pub fn format_capture_plain(report: &CoworkCaptureReport) -> String {
+pub fn format_capture_plain(r: &CoworkCaptureReport) -> String {
+    let (did, rm) = (opt(&r.drawer_id), opt(&r.room));
     format!(
-        "writes={} drawer_id={} wing={} room={} source={}\n",
-        report.writes,
-        report.drawer_id.as_deref().unwrap_or("-"),
-        report.wing,
-        report.room.as_deref().unwrap_or("-"),
-        report.source
+        "writes={} drawer_id={did} wing={} room={rm} source={}\n",
+        r.writes, r.wing, r.source
     )
 }
 
-fn append_drain_event(
-    mempal_home: &Path,
-    cwd: &Path,
-    agent_id: &str,
-    drained_count: usize,
-    drained_bytes: u64,
-) -> Result<BusEvent, BusError> {
-    let mut details = BTreeMap::new();
-    details.insert("drained_count".to_string(), drained_count.to_string());
-    details.insert("drained_bytes".to_string(), drained_bytes.to_string());
-    append_bus_event(
-        mempal_home,
-        cwd,
-        "drain",
-        "drained",
-        Some(agent_id.to_string()),
-        vec![agent_id.to_string()],
-        Some("inbox".to_string()),
-        None,
-        details,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_bus_event(
-    mempal_home: &Path,
-    cwd: &Path,
-    event_type: &str,
-    status: &str,
-    actor_agent_id: Option<String>,
-    target_agent_ids: Vec<String>,
-    transport: Option<String>,
-    message_preview: Option<String>,
-    details: BTreeMap<String, String>,
-) -> Result<BusEvent, BusError> {
-    use std::io::Write;
-
-    let event = BusEvent {
-        event_id: new_event_id(),
-        occurred_at: format_rfc3339(SystemTime::now()),
-        event_type: event_type.to_string(),
-        status: status.to_string(),
-        actor_agent_id,
-        target_agent_ids,
-        transport,
-        message_preview,
-        details,
-    };
-    let path = events_path(mempal_home, cwd)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn mk_event(
+    ty: &str,
+    st: &str,
+    actor: Option<&str>,
+    targets: Vec<String>,
+    tr: Option<&str>,
+    preview: Option<&str>,
+    det: &[(&str, Option<&str>)],
+) -> BusEvent {
+    BusEvent {
+        event_id: next_id("evt"),
+        occurred_at: now_rfc(),
+        event_type: ty.into(),
+        status: st.into(),
+        actor_agent_id: actor.map(str::to_string),
+        target_agent_ids: targets,
+        transport: tr.map(str::to_string),
+        message_preview: preview.map(str::to_string),
+        details: det
+            .iter()
+            .filter_map(|&(k, v)| v.map(|s| (k.into(), s.into())))
+            .collect(),
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(file, "{}", serde_json::to_string(&event)?)?;
-    file.flush()?;
-    Ok(event)
 }
 
-fn new_event_id() -> String {
+fn dedup_validated(
+    items: Vec<String>,
+    err: fn(String) -> BusError,
+) -> Result<Vec<String>, BusError> {
+    let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
+    for item in items {
+        validate_tok(&item, err)?;
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+fn next_id(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let seq = BUS_EVENT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("evt-{nanos}-{seq}")
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{prefix}-{nanos}-{}",
+        BUS_EVENT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
-fn message_preview(content: &str) -> String {
-    let mut preview: String = content
-        .chars()
-        .take(MAX_EVENT_MESSAGE_PREVIEW_CHARS)
-        .collect();
-    if content.chars().count() > MAX_EVENT_MESSAGE_PREVIEW_CHARS {
-        preview.push_str("...");
+fn exit_str(st: ExitStatus) -> String {
+    st.code().map_or_else(|| st.to_string(), |c| c.to_string())
+}
+
+fn message_preview(msg: &str) -> String {
+    let flat = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(MAX_PREVIEW_CHARS).collect();
+    if flat.chars().count() > MAX_PREVIEW_CHARS {
+        out.push_str("...");
     }
-    preview
+    out
 }
 
-fn add_optional_detail(details: &mut BTreeMap<String, String>, key: &str, value: Option<&str>) {
-    if let Some(value) = value {
-        details.insert(key.to_string(), value.to_string());
-    }
+fn opt(v: &Option<String>) -> &str {
+    v.as_deref().unwrap_or("-")
 }
 
-fn format_details(details: &BTreeMap<String, String>) -> String {
-    if details.is_empty() {
-        return "-".to_string();
-    }
-    details
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn presence_for(last_seen_at: Option<&str>, now_seconds: i64) -> String {
-    let Some(last_seen_at) = last_seen_at else {
-        return "never_seen".to_string();
-    };
-    let Some(last_seen_seconds) = parse_rfc3339(last_seen_at) else {
-        return "stale".to_string();
-    };
-    if now_seconds.saturating_sub(last_seen_seconds) <= PRESENCE_STALE_AFTER_SECONDS {
-        "online".to_string()
+fn join_dash(items: &[String]) -> String {
+    if items.is_empty() {
+        "-".into()
     } else {
-        "stale".to_string()
+        items.join(",")
     }
 }
 
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
+fn fmt_details(details: &BTreeMap<String, String>) -> String {
+    if details.is_empty() {
+        "-".into()
+    } else {
+        details
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
-fn read_inbox_stats(path: &Path) -> Result<(usize, u64, Vec<InboxMessage>), BusError> {
-    if !path.exists() {
-        return Ok((0, 0, Vec::new()));
-    }
-    let raw = std::fs::read_to_string(path)?;
-    let mut count = 0;
-    let mut preview = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        count += 1;
-        if preview.len() < 3 {
-            if let Ok(msg) = serde_json::from_str::<InboxMessage>(trimmed) {
-                preview.push(msg);
-            }
+fn write_section<T>(
+    out: &mut String,
+    heading: &str,
+    items: &[T],
+    mut render: impl FnMut(&mut String, &T),
+) {
+    let _ = writeln!(out, "{heading}:");
+    if items.is_empty() {
+        out.push_str("- none\n");
+    } else {
+        for item in items {
+            render(out, item);
         }
     }
-    Ok((count, raw.len() as u64, preview))
 }

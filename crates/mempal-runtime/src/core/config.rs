@@ -1,6 +1,5 @@
-use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,7 +18,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            db_path: DEFAULT_DB_PATH.to_string(),
+            db_path: DEFAULT_DB_PATH.into(),
             embed: EmbedConfig::default(),
             context: ContextConfig::default(),
         }
@@ -34,7 +33,7 @@ impl Config {
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
         match fs::read_to_string(path) {
             Ok(contents) => Ok(toml::from_str(&contents)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Read {
                 path: path.to_path_buf(),
                 source,
@@ -43,17 +42,14 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        let werr = |p: &Path| {
+            let path = p.to_path_buf();
+            move |source| ConfigError::Write { path, source }
+        };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+            fs::create_dir_all(parent).map_err(werr(parent))?;
         }
-        let contents = toml::to_string_pretty(self)?;
-        fs::write(path, contents).map_err(|source| ConfigError::Write {
-            path: path.to_path_buf(),
-            source,
-        })
+        fs::write(path, toml::to_string_pretty(self)?).map_err(werr(path))
     }
 
     pub fn save_default(&self) -> Result<(), ConfigError> {
@@ -65,7 +61,6 @@ impl Config {
 #[serde(default)]
 pub struct EmbedConfig {
     pub backend: String,
-    /// Model identifier (e.g., "minishlab/potion-multilingual-128M" for model2vec).
     pub model: Option<String>,
     pub api_endpoint: Option<String>,
     pub api_model: Option<String>,
@@ -75,7 +70,7 @@ pub struct EmbedConfig {
 impl Default for EmbedConfig {
     fn default() -> Self {
         Self {
-            backend: DEFAULT_EMBED_BACKEND.to_string(),
+            backend: DEFAULT_EMBED_BACKEND.into(),
             model: None,
             api_endpoint: None,
             api_model: None,
@@ -112,8 +107,7 @@ pub enum ConfigError {
 
 fn default_config_path() -> PathBuf {
     env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".mempal").join("config.toml"))
+        .map(|home| PathBuf::from(home).join(".mempal").join("config.toml"))
         .unwrap_or_else(|| PathBuf::from("~/.mempal/config.toml"))
 }
 
@@ -124,16 +118,9 @@ mod tests {
     #[test]
     fn parses_api_embedding_dimensions() {
         let config: Config = toml::from_str(
-            r#"
-[embed]
-backend = "api"
-api_endpoint = "http://localhost:11434/api/embeddings"
-api_model = "nomic-embed-text"
-dimensions = 768
-"#,
+            "[embed]\nbackend = \"api\"\napi_endpoint = \"http://localhost:11434/api/embeddings\"\napi_model = \"nomic-embed-text\"\ndimensions = 768\n",
         )
         .expect("parse config");
-
         assert_eq!(config.embed.dimensions, Some(768));
     }
 }

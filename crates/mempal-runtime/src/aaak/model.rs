@@ -65,67 +65,55 @@ impl AaakDocument {
     }
 
     pub fn zettel_lines(&self) -> Vec<Zettel> {
-        if !self.body.is_empty() {
-            return self
-                .body
-                .iter()
-                .filter_map(|line| match line {
-                    AaakLine::Zettel(zettel) => Some(zettel.clone()),
-                    AaakLine::Tunnel(_) | AaakLine::Arc(_) => None,
-                })
-                .collect();
+        if self.body.is_empty() {
+            return self.zettels.clone();
         }
-
-        self.zettels.clone()
+        self.body
+            .iter()
+            .filter_map(|l| match l {
+                AaakLine::Zettel(z) => Some(z.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
 impl Display for AaakDocument {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let h = &self.header;
         writeln!(
             f,
             "V{}|{}|{}|{}|{}",
-            self.header.version,
-            self.header.wing,
-            self.header.room,
-            self.header.date,
-            self.header.source
+            h.version, h.wing, h.room, h.date, h.source
         )?;
-
-        for (index, line) in self.body_lines().iter().enumerate() {
-            if index > 0 {
+        let fallback: Vec<AaakLine>;
+        let lines: &[AaakLine] = if self.body.is_empty() {
+            fallback = self.zettels.iter().cloned().map(AaakLine::Zettel).collect();
+            &fallback
+        } else {
+            &self.body
+        };
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
                 writeln!(f)?;
             }
             match line {
-                AaakLine::Zettel(zettel) => write!(
-                    f,
-                    "{}:{}|{}|\"{}\"|{}|{}|{}",
-                    zettel.id,
-                    zettel.entities.join("+"),
-                    zettel.topics.join("_"),
-                    zettel.quote.replace('"', "'"),
-                    "★".repeat(usize::from(zettel.weight.max(1))),
-                    zettel.emotions.join("+"),
-                    zettel.flags.join("+"),
-                )?,
-                AaakLine::Tunnel(tunnel) => {
-                    write!(f, "T:{}<->{}|{}", tunnel.left, tunnel.right, tunnel.label)?
+                AaakLine::Zettel(z) => {
+                    let (ent, top, q, stars, emo, flg) = (
+                        z.entities.join("+"),
+                        z.topics.join("_"),
+                        z.quote.replace('"', "'"),
+                        "★".repeat(usize::from(z.weight.max(1))),
+                        z.emotions.join("+"),
+                        z.flags.join("+"),
+                    );
+                    write!(f, "{}:{ent}|{top}|\"{q}\"|{stars}|{emo}|{flg}", z.id)?;
                 }
-                AaakLine::Arc(arc) => write!(f, "ARC:{}", arc.emotions.join("->"))?,
+                AaakLine::Tunnel(t) => write!(f, "T:{}<->{}|{}", t.left, t.right, t.label)?,
+                AaakLine::Arc(a) => write!(f, "ARC:{}", a.emotions.join("->"))?,
             }
         }
-
         Ok(())
-    }
-}
-
-impl AaakDocument {
-    fn body_lines(&self) -> Vec<AaakLine> {
-        if !self.body.is_empty() {
-            return self.body.clone();
-        }
-
-        self.zettels.iter().cloned().map(AaakLine::Zettel).collect()
     }
 }
 

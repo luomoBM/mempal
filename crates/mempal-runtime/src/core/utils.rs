@@ -5,103 +5,136 @@ use sha2::{Digest, Sha256};
 
 use super::{
     anchor,
+    slugs::{
+        anchor_kind_slug, domain_slug, memory_kind_slug, provenance_slug, status_slug, tier_slug,
+    },
     types::{
-        AnchorKind, BootstrapIdentityParts, KnowledgeStatus, KnowledgeTier, MemoryDomain,
-        MemoryKind, Provenance, SourceType, TaxonomyEntry, TunnelEndpoint,
+        AnchorKind, BootstrapIdentityParts, KnowledgeTier, MemoryDomain, MemoryKind, Provenance,
+        SourceType, TaxonomyEntry, TunnelEndpoint,
     },
 };
 
 pub const DEFAULT_ROOM: &str = "default";
-const BOOTSTRAP_DRAWER_ID_HASH_LEN: usize = 12;
+
+pub(crate) fn sha256_hex_joined(parts: &[&str], hex_len: usize) -> String {
+    let mut h = Sha256::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            h.update([0]);
+        }
+        h.update(part.as_bytes());
+    }
+    format!("{:x}", h.finalize())[..hex_len].to_string()
+}
+
+pub(crate) fn hashed_id(prefix: &str, hex_len: usize, parts: &[&str]) -> String {
+    format!("{prefix}_{}", sha256_hex_joined(parts, hex_len))
+}
 
 pub fn build_drawer_id(wing: &str, room: Option<&str>, content: &str) -> String {
-    let room = room.unwrap_or(DEFAULT_ROOM);
-    let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-
     format!(
         "drawer_{}_{}_{}",
         sanitize_component(wing),
-        sanitize_component(room),
-        &digest[..8]
+        sanitize_component(room.unwrap_or(DEFAULT_ROOM)),
+        sha256_hex_joined(&[content], 8)
     )
 }
 
-pub fn build_bootstrap_drawer_id(
+fn hash_bootstrap_id(
     wing: &str,
     room: Option<&str>,
     content: &str,
-    identity_components: &[String],
+    p: BootstrapIdentityParts<'_>,
+    source_file: Option<Option<&str>>,
 ) -> String {
-    let room = room.unwrap_or(DEFAULT_ROOM);
-    let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    for component in identity_components {
-        hasher.update([0]);
-        hasher.update(component.as_bytes());
+    fn kv(h: &mut Sha256, k: &str, v: &str) {
+        h.update([0]);
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
-
+    fn kv_sorted(h: &mut Sha256, k: &str, vals: &[String]) {
+        let mut out: Vec<&str> = vals
+            .iter()
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .collect();
+        out.sort_unstable();
+        kv(h, k, &out.join(","));
+    }
+    let mut h = Sha256::new();
+    h.update(content.as_bytes());
+    for (k, v) in [
+        ("memory_kind", memory_kind_slug(p.memory_kind)),
+        ("domain", domain_slug(p.domain)),
+        ("field", p.field),
+        ("anchor_kind", anchor_kind_slug(p.anchor_kind)),
+        ("anchor_id", p.anchor_id),
+        ("parent_anchor_id", p.parent_anchor_id.unwrap_or("")),
+        (
+            "provenance",
+            p.provenance.map(provenance_slug).unwrap_or(""),
+        ),
+        ("statement", p.statement.unwrap_or("")),
+        ("tier", p.tier.map(tier_slug).unwrap_or("")),
+        ("status", p.status.map(status_slug).unwrap_or("")),
+        ("scope_constraints", p.scope_constraints.unwrap_or("")),
+    ] {
+        kv(&mut h, k, v);
+    }
+    for (k, v) in [
+        ("supporting_refs", p.supporting_refs),
+        ("counterexample_refs", p.counterexample_refs),
+        ("teaching_refs", p.teaching_refs),
+        ("verification_refs", p.verification_refs),
+    ] {
+        kv_sorted(&mut h, k, v);
+    }
+    if let Some(hints) = p.trigger_hints {
+        kv_sorted(&mut h, "intent_tags", &hints.intent_tags);
+        kv_sorted(&mut h, "workflow_bias", &hints.workflow_bias);
+        kv_sorted(&mut h, "tool_needs", &hints.tool_needs);
+    }
+    if let Some(sf) = source_file {
+        kv(
+            &mut h,
+            "source_file",
+            sf.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(""),
+        );
+    }
     format!(
         "drawer_{}_{}_{}",
         sanitize_component(wing),
-        sanitize_component(room),
-        &digest[..BOOTSTRAP_DRAWER_ID_HASH_LEN]
+        sanitize_component(room.unwrap_or(DEFAULT_ROOM)),
+        &format!("{:x}", h.finalize())[..12]
     )
 }
 
-pub fn bootstrap_identity_components(parts: BootstrapIdentityParts<'_>) -> Vec<String> {
-    let supporting_refs = normalized_sorted_strings(parts.supporting_refs);
-    let counterexample_refs = normalized_sorted_strings(parts.counterexample_refs);
-    let teaching_refs = normalized_sorted_strings(parts.teaching_refs);
-    let verification_refs = normalized_sorted_strings(parts.verification_refs);
-    let mut components = vec![
-        format!("memory_kind={}", memory_kind_as_str(parts.memory_kind)),
-        format!("domain={}", memory_domain_as_str(parts.domain)),
-        format!("field={}", parts.field),
-        format!("anchor_kind={}", anchor_kind_as_str(parts.anchor_kind)),
-        format!("anchor_id={}", parts.anchor_id),
-        format!("parent_anchor_id={}", parts.parent_anchor_id.unwrap_or("")),
-        format!(
-            "provenance={}",
-            parts.provenance.map(provenance_as_str).unwrap_or("")
-        ),
-        format!("statement={}", parts.statement.unwrap_or("")),
-        format!(
-            "tier={}",
-            parts.tier.map(knowledge_tier_as_str).unwrap_or("")
-        ),
-        format!(
-            "status={}",
-            parts.status.map(knowledge_status_as_str).unwrap_or("")
-        ),
-        format!(
-            "scope_constraints={}",
-            parts.scope_constraints.unwrap_or("")
-        ),
-        format!("supporting_refs={}", supporting_refs.join(",")),
-        format!("counterexample_refs={}", counterexample_refs.join(",")),
-        format!("teaching_refs={}", teaching_refs.join(",")),
-        format!("verification_refs={}", verification_refs.join(",")),
-    ];
-
-    if let Some(trigger_hints) = parts.trigger_hints {
-        components.push(format!(
-            "intent_tags={}",
-            normalized_sorted_strings(&trigger_hints.intent_tags).join(",")
-        ));
-        components.push(format!(
-            "workflow_bias={}",
-            normalized_sorted_strings(&trigger_hints.workflow_bias).join(",")
-        ));
-        components.push(format!(
-            "tool_needs={}",
-            normalized_sorted_strings(&trigger_hints.tool_needs).join(",")
-        ));
+pub(crate) fn evidence_identity_parts<'a>(
+    field: &'a str,
+    anchor_kind: &'a AnchorKind,
+    anchor_id: &'a str,
+    parent_anchor_id: Option<&'a str>,
+    provenance: &'a Provenance,
+) -> BootstrapIdentityParts<'a> {
+    BootstrapIdentityParts {
+        memory_kind: &MemoryKind::Evidence,
+        domain: &MemoryDomain::Project,
+        field,
+        anchor_kind,
+        anchor_id,
+        parent_anchor_id,
+        provenance: Some(provenance),
+        statement: None,
+        tier: None,
+        status: None,
+        supporting_refs: &[],
+        counterexample_refs: &[],
+        teaching_refs: &[],
+        verification_refs: &[],
+        scope_constraints: None,
+        trigger_hints: None,
     }
-
-    components
 }
 
 pub fn build_bootstrap_drawer_id_from_parts(
@@ -110,17 +143,7 @@ pub fn build_bootstrap_drawer_id_from_parts(
     content: &str,
     parts: BootstrapIdentityParts<'_>,
 ) -> String {
-    build_bootstrap_drawer_id(wing, room, content, &bootstrap_identity_components(parts))
-}
-
-pub fn source_file_identity_component(source_file: Option<&str>) -> String {
-    format!(
-        "source_file={}",
-        source_file
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("")
-    )
+    hash_bootstrap_id(wing, room, content, parts, None)
 }
 
 pub fn build_bootstrap_drawer_id_from_parts_with_source_file(
@@ -130,9 +153,7 @@ pub fn build_bootstrap_drawer_id_from_parts_with_source_file(
     parts: BootstrapIdentityParts<'_>,
     source_file: Option<&str>,
 ) -> String {
-    let mut components = bootstrap_identity_components(parts);
-    components.push(source_file_identity_component(source_file));
-    build_bootstrap_drawer_id(wing, room, content, &components)
+    hash_bootstrap_id(wing, room, content, parts, Some(source_file))
 }
 
 pub fn build_bootstrap_evidence_drawer_id(
@@ -142,87 +163,45 @@ pub fn build_bootstrap_evidence_drawer_id(
     source_type: &SourceType,
     source_file: Option<&str>,
 ) -> String {
-    let defaults = anchor::bootstrap_defaults(source_type);
-    let memory_kind = MemoryKind::Evidence;
-    let domain = MemoryDomain::Project;
-    let empty_refs: &[String] = &[];
-    build_bootstrap_drawer_id_from_parts_with_source_file(
-        wing,
-        room,
-        content,
-        BootstrapIdentityParts {
-            memory_kind: &memory_kind,
-            domain: &domain,
-            field: &defaults.field,
-            anchor_kind: &defaults.anchor_kind,
-            anchor_id: &defaults.anchor_id,
-            parent_anchor_id: defaults.parent_anchor_id.as_deref(),
-            provenance: Some(&defaults.provenance),
-            statement: None,
-            tier: None,
-            status: None,
-            supporting_refs: empty_refs,
-            counterexample_refs: empty_refs,
-            teaching_refs: empty_refs,
-            verification_refs: empty_refs,
-            scope_constraints: None,
-            trigger_hints: None,
-        },
-        source_file,
-    )
+    let d = anchor::bootstrap_defaults(source_type);
+    let parts = evidence_identity_parts(
+        &d.field,
+        &d.anchor_kind,
+        &d.anchor_id,
+        d.parent_anchor_id.as_deref(),
+        &d.provenance,
+    );
+    hash_bootstrap_id(wing, room, content, parts, Some(source_file))
 }
 
 pub fn build_triple_id(subject: &str, predicate: &str, object: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(subject.as_bytes());
-    hasher.update([0]);
-    hasher.update(predicate.as_bytes());
-    hasher.update([0]);
-    hasher.update(object.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-
+    let pref = |v: &str| {
+        let p: String = sanitize_component(v).chars().take(8).collect();
+        if p.is_empty() { "x".into() } else { p }
+    };
     format!(
         "triple_{}_{}_{}",
-        sanitize_component_prefix(subject, 8),
-        sanitize_component_prefix(predicate, 8),
-        &digest[..8]
+        pref(subject),
+        pref(predicate),
+        sha256_hex_joined(&[subject, predicate, object], 8)
     )
 }
 
-pub fn build_tunnel_id(left: &TunnelEndpoint, right: &TunnelEndpoint) -> String {
-    let mut endpoints = [tunnel_endpoint_key(left), tunnel_endpoint_key(right)];
-    endpoints.sort();
-
-    let mut hasher = Sha256::new();
-    for component in [
-        endpoints[0].0.as_str(),
-        endpoints[0].1.as_str(),
-        endpoints[1].0.as_str(),
-        endpoints[1].1.as_str(),
-    ] {
-        hasher.update([0]);
-        hasher.update(component.as_bytes());
+pub fn format_tunnel_endpoint(ep: &TunnelEndpoint) -> String {
+    match ep.room.as_deref() {
+        Some(room) if !room.is_empty() => format!("{}:{room}", ep.wing),
+        _ => ep.wing.clone(),
     }
-    let digest = format!("{:x}", hasher.finalize());
-    format!("tunnel_{}", &digest[..16])
 }
 
-pub fn format_tunnel_endpoint(endpoint: &TunnelEndpoint) -> String {
-    match endpoint.room.as_deref() {
-        Some(room) if !room.is_empty() => format!("{}:{room}", endpoint.wing),
-        _ => endpoint.wing.clone(),
-    }
+pub(crate) fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub fn current_timestamp() -> String {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs().to_string(),
-        Err(_) => "0".to_string(),
-    }
-}
-
-pub fn synthetic_source_file(drawer_id: &str) -> String {
-    format!("mempal://drawer/{drawer_id}")
+    current_unix_secs().to_string()
 }
 
 pub fn knowledge_source_file(
@@ -233,74 +212,68 @@ pub fn knowledge_source_file(
 ) -> String {
     format!(
         "knowledge://{}/{}/{}/{}",
-        enum_slug(memory_domain_as_str(domain)),
-        slugify_uri_component(field),
-        knowledge_tier_as_str(tier),
-        slugify_uri_component(statement)
+        domain_slug(domain).replace('_', "-"),
+        slugify(field),
+        tier_slug(tier),
+        slugify(statement)
     )
 }
 
 pub fn source_file_or_synthetic(drawer_id: &str, source_file: Option<&str>) -> String {
     source_file
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| synthetic_source_file(drawer_id))
+        .unwrap_or_else(|| format!("mempal://drawer/{drawer_id}"))
+}
+
+pub(crate) fn best_taxonomy_match<'a>(
+    text: &str,
+    wing: Option<&str>,
+    taxonomy: &'a [TaxonomyEntry],
+) -> Option<(&'a TaxonomyEntry, Vec<String>)> {
+    let norm = text.to_lowercase();
+    let terms: BTreeSet<&str> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    taxonomy
+        .iter()
+        .filter(|e| wing.is_none_or(|w| e.wing == w))
+        .filter_map(|e| {
+            let m: Vec<String> = e
+                .keywords
+                .iter()
+                .map(|k| k.trim().to_lowercase())
+                .filter(|k| {
+                    !k.is_empty() && (terms.contains(k.as_str()) || norm.contains(k.as_str()))
+                })
+                .collect();
+            (!m.is_empty()).then_some((e, m))
+        })
+        .max_by(|(le, lm), (re, rm)| {
+            let sum = |v: &[String]| v.iter().map(String::len).sum::<usize>();
+            lm.len()
+                .cmp(&rm.len())
+                .then_with(|| sum(lm).cmp(&sum(rm)))
+                .then_with(|| le.keywords.len().cmp(&re.keywords.len()))
+        })
 }
 
 pub fn route_room_from_taxonomy(content: &str, wing: &str, taxonomy: &[TaxonomyEntry]) -> String {
-    let normalized_content = content.to_lowercase();
-    let content_terms = content_terms(&normalized_content);
-
-    taxonomy
-        .iter()
-        .filter(|entry| entry.wing == wing)
-        .filter_map(|entry| {
-            let matched_keywords = matched_keywords(&normalized_content, &content_terms, entry);
-            (!matched_keywords.is_empty()).then_some((entry, matched_keywords))
-        })
-        .max_by(|(left_entry, left_matches), (right_entry, right_matches)| {
-            left_matches
-                .len()
-                .cmp(&right_matches.len())
-                .then_with(|| {
-                    left_matches
-                        .iter()
-                        .map(String::len)
-                        .sum::<usize>()
-                        .cmp(&right_matches.iter().map(String::len).sum::<usize>())
-                })
-                .then_with(|| left_entry.keywords.len().cmp(&right_entry.keywords.len()))
-        })
-        .map(|(entry, _)| {
-            if entry.room.trim().is_empty() {
-                DEFAULT_ROOM.to_string()
-            } else {
-                entry.room.clone()
-            }
-        })
-        .unwrap_or_else(|| DEFAULT_ROOM.to_string())
-}
-
-fn tunnel_endpoint_key(endpoint: &TunnelEndpoint) -> (String, String) {
-    (
-        endpoint.wing.trim().to_string(),
-        endpoint
-            .room
-            .as_deref()
-            .map(str::trim)
-            .filter(|room| !room.is_empty())
-            .unwrap_or("")
-            .to_string(),
-    )
+    best_taxonomy_match(content, Some(wing), taxonomy)
+        .map(|(e, _)| e.room.as_str())
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or(DEFAULT_ROOM)
+        .to_string()
 }
 
 fn sanitize_component(value: &str) -> String {
     value
         .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
             } else {
                 '_'
             }
@@ -308,20 +281,8 @@ fn sanitize_component(value: &str) -> String {
         .collect()
 }
 
-fn sanitize_component_prefix(value: &str, max_len: usize) -> String {
-    let sanitized = sanitize_component(value);
-    let prefix: String = sanitized.chars().take(max_len).collect();
-    if prefix.is_empty() {
-        "x".to_string()
-    } else {
-        prefix
-    }
-}
-
-pub fn slugify_uri_component(value: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-
+fn slugify(value: &str) -> String {
+    let (mut slug, mut prev_dash) = (String::new(), false);
     for ch in value.chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
@@ -331,102 +292,6 @@ pub fn slugify_uri_component(value: &str) -> String {
             prev_dash = true;
         }
     }
-
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "x".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn enum_slug(value: &str) -> String {
-    value.replace('_', "-")
-}
-
-fn memory_kind_as_str(kind: &MemoryKind) -> &'static str {
-    match kind {
-        MemoryKind::Evidence => "evidence",
-        MemoryKind::Knowledge => "knowledge",
-    }
-}
-
-fn memory_domain_as_str(domain: &MemoryDomain) -> &'static str {
-    match domain {
-        MemoryDomain::Project => "project",
-        MemoryDomain::Agent => "agent",
-        MemoryDomain::Skill => "skill",
-        MemoryDomain::Global => "global",
-    }
-}
-
-fn anchor_kind_as_str(kind: &AnchorKind) -> &'static str {
-    match kind {
-        AnchorKind::Global => "global",
-        AnchorKind::Repo => "repo",
-        AnchorKind::Worktree => "worktree",
-    }
-}
-
-fn provenance_as_str(provenance: &Provenance) -> &'static str {
-    match provenance {
-        Provenance::Runtime => "runtime",
-        Provenance::Research => "research",
-        Provenance::Human => "human",
-    }
-}
-
-fn knowledge_tier_as_str(tier: &KnowledgeTier) -> &'static str {
-    match tier {
-        KnowledgeTier::Qi => "qi",
-        KnowledgeTier::Shu => "shu",
-        KnowledgeTier::DaoRen => "dao_ren",
-        KnowledgeTier::DaoTian => "dao_tian",
-    }
-}
-
-fn knowledge_status_as_str(status: &KnowledgeStatus) -> &'static str {
-    match status {
-        KnowledgeStatus::Candidate => "candidate",
-        KnowledgeStatus::Promoted => "promoted",
-        KnowledgeStatus::Canonical => "canonical",
-        KnowledgeStatus::Demoted => "demoted",
-        KnowledgeStatus::Retired => "retired",
-    }
-}
-
-fn normalized_sorted_strings(values: &[String]) -> Vec<String> {
-    let mut normalized = values
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    normalized.sort();
-    normalized
-}
-
-fn matched_keywords(
-    normalized_content: &str,
-    content_terms: &BTreeSet<String>,
-    entry: &TaxonomyEntry,
-) -> Vec<String> {
-    entry
-        .keywords
-        .iter()
-        .map(|keyword| keyword.trim().to_lowercase())
-        .filter(|keyword| {
-            !keyword.is_empty()
-                && (content_terms.contains(keyword)
-                    || normalized_content.contains(keyword.as_str()))
-        })
-        .collect()
-}
-
-fn content_terms(content: &str) -> BTreeSet<String> {
-    content
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    let t = slug.trim_matches('-');
+    if t.is_empty() { "x".into() } else { t.into() }
 }

@@ -3,6 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
 use crate::aaak::{AaakCodec, AaakMeta};
 use crate::core::{
     config::Config,
@@ -10,68 +16,22 @@ use crate::core::{
     types::{BootstrapEvidenceArgs, Drawer, SourceType, TaxonomyEntry},
     utils::{build_drawer_id, route_room_from_taxonomy},
 };
-use crate::embed::{ConfiguredEmbedderFactory, Embedder};
+use crate::embed::{ConfiguredEmbedderFactory, Embedder, EmbedderFactory};
 use crate::ingest::normalize::CURRENT_NORMALIZE_VERSION;
 use crate::search::search;
-use anyhow::{Context, Result, bail};
-use clap::ValueEnum;
-use serde::{Deserialize, Deserializer, Serialize};
-use tempfile::tempdir;
 
 const BENCH_WING: &str = "longmemeval";
 const DEFAULT_TOP_K: usize = 50;
 const METRIC_KS: [usize; 6] = [1, 3, 5, 10, 30, 50];
-const TECHNICAL_KEYWORDS: &[&str] = &[
-    "code", "python", "function", "bug", "error", "api", "database", "server", "deploy", "git",
-    "test", "debug", "refactor",
-];
-const PLANNING_KEYWORDS: &[&str] = &[
-    "plan",
-    "roadmap",
-    "milestone",
-    "deadline",
-    "priority",
-    "sprint",
-    "backlog",
-    "scope",
-    "requirement",
-    "spec",
-];
-const DECISION_KEYWORDS: &[&str] = &[
-    "decided",
-    "chose",
-    "picked",
-    "switched",
-    "migrated",
-    "replaced",
-    "trade-off",
-    "alternative",
-    "option",
-    "approach",
-];
-const PERSONAL_KEYWORDS: &[&str] = &[
-    "family", "friend", "birthday", "vacation", "hobby", "health", "feeling", "love", "home",
-    "weekend",
-];
-const KNOWLEDGE_KEYWORDS: &[&str] = &[
-    "learn",
-    "study",
-    "degree",
-    "school",
-    "university",
-    "course",
-    "research",
-    "paper",
-    "book",
-    "reading",
-];
-const ROOM_KEYWORDS: &[(&str, &[&str])] = &[
-    ("technical", TECHNICAL_KEYWORDS),
-    ("planning", PLANNING_KEYWORDS),
-    ("decisions", DECISION_KEYWORDS),
-    ("personal", PERSONAL_KEYWORDS),
-    ("knowledge", KNOWLEDGE_KEYWORDS),
-];
+const ROOM_KEYWORDS: &str = "\
+technical:code python function bug error api database server deploy git test debug refactor
+planning:plan roadmap milestone deadline priority sprint backlog scope requirement spec
+decisions:decided chose picked switched migrated replaced trade-off alternative option approach
+personal:family friend birthday vacation hobby health feeling love home weekend
+knowledge:learn study degree school university course research paper book reading";
+
+type MetricMap = BTreeMap<usize, (f64, f64)>;
+type MetricAccum = BTreeMap<usize, Vec<(f64, f64)>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BenchMode {
@@ -98,49 +58,35 @@ pub struct LongMemEvalArgs {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct LongMemEvalTurn {
+struct Turn {
     role: String,
     content: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct LongMemEvalEntry {
+struct Entry {
     question_id: String,
     question_type: String,
     question: String,
     #[serde(deserialize_with = "deserialize_answer")]
     answer: String,
-    haystack_sessions: Vec<Vec<LongMemEvalTurn>>,
+    haystack_sessions: Vec<Vec<Turn>>,
     haystack_session_ids: Vec<String>,
     haystack_dates: Vec<String>,
     answer_session_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum LongMemEvalAnswerValue {
-    Text(String),
-    Signed(i64),
-    Unsigned(u64),
-    Float(f64),
-    Bool(bool),
+fn deserialize_answer<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "unsupported answer value: {other}"
+        ))),
+    }
 }
 
-fn deserialize_answer<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = LongMemEvalAnswerValue::deserialize(deserializer)?;
-    Ok(match value {
-        LongMemEvalAnswerValue::Text(text) => text,
-        LongMemEvalAnswerValue::Signed(number) => number.to_string(),
-        LongMemEvalAnswerValue::Unsigned(number) => number.to_string(),
-        LongMemEvalAnswerValue::Float(number) => number.to_string(),
-        LongMemEvalAnswerValue::Bool(value) => value.to_string(),
-    })
-}
-
-#[derive(Debug, Clone)]
 struct CorpusItem {
     corpus_id: String,
     original_text: String,
@@ -149,269 +95,190 @@ struct CorpusItem {
     drawer_id: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-struct AggregateMetrics {
-    recall_any: BTreeMap<usize, Vec<f64>>,
-    recall_all: BTreeMap<usize, Vec<f64>>,
-    ndcg_any: BTreeMap<usize, Vec<f64>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct MetricSnapshot {
-    recall_any: BTreeMap<usize, f64>,
-    ndcg_any: BTreeMap<usize, f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct EntryMetricSnapshot {
-    session: MetricSnapshot,
-    turn: MetricSnapshot,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 struct BenchmarkSummary {
     mode: BenchMode,
     granularity: LongMemEvalGranularity,
     question_count: usize,
     elapsed_secs: f64,
-    session: MetricSnapshot,
-    turn: MetricSnapshot,
-    per_type: BTreeMap<String, MetricSnapshot>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-struct RankedItemLog {
-    corpus_id: String,
-    text: String,
-    timestamp: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-struct RetrievalLog {
-    query: String,
-    ranked_items: Vec<RankedItemLog>,
-    metrics: RetrievalMetricLog,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-struct RetrievalMetricLog {
-    session: BTreeMap<String, f64>,
-    turn: BTreeMap<String, f64>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-struct BenchmarkLogEntry {
-    question_id: String,
-    question_type: String,
-    question: String,
-    answer: String,
-    retrieval_results: RetrievalLog,
+    session: MetricMap,
+    turn: MetricMap,
+    per_type: BTreeMap<String, MetricMap>,
 }
 
 pub async fn run_longmemeval_command(config: &Config, args: LongMemEvalArgs) -> Result<()> {
     if args.top_k == 0 {
         bail!("--top-k must be greater than 0");
     }
-
-    use crate::embed::EmbedderFactory;
-
     let entries = load_entries(&args.data_file, args.limit, args.skip)?;
     let embedder = ConfiguredEmbedderFactory::new(config.clone())
         .build()
         .await
         .context("failed to initialize embedder for LongMemEval benchmark")?;
     let (summary, logs) = run_benchmark_with_embedder(&*embedder, &entries, &args).await?;
-
     print_summary(&summary);
-
-    if let Some(out_path) = args.out.as_deref() {
-        write_results_log(out_path, &logs)?;
-        println!("results_log: {}", out_path.display());
+    if let Some(out) = args.out.as_deref() {
+        if let Some(p) = out.parent()
+            && !p.as_os_str().is_empty()
+        {
+            fs::create_dir_all(p)
+                .with_context(|| format!("failed to create results directory {}", p.display()))?;
+        }
+        let body = logs
+            .iter()
+            .map(|e| serde_json::to_string(e).context("failed to serialize LongMemEval log entry"))
+            .collect::<Result<Vec<_>>>()?
+            .join("\n");
+        fs::write(out, body)
+            .with_context(|| format!("failed to write LongMemEval results to {}", out.display()))?;
+        println!("results_log: {}", out.display());
     }
-
     Ok(())
 }
 
-fn load_entries(path: &Path, limit: usize, skip: usize) -> Result<Vec<LongMemEvalEntry>> {
-    let contents = fs::read_to_string(path)
+fn load_entries(path: &Path, limit: usize, skip: usize) -> Result<Vec<Entry>> {
+    let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read LongMemEval data from {}", path.display()))?;
-    let mut entries = serde_json::from_str::<Vec<LongMemEvalEntry>>(&contents)
+    let mut entries: Vec<Entry> = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse LongMemEval JSON {}", path.display()))?;
-
     if skip > 0 {
         entries = entries.into_iter().skip(skip).collect();
     }
     if limit > 0 {
         entries.truncate(limit);
     }
-
     Ok(entries)
 }
 
 async fn run_benchmark_with_embedder<E: Embedder + ?Sized>(
     embedder: &E,
-    entries: &[LongMemEvalEntry],
+    entries: &[Entry],
     args: &LongMemEvalArgs,
-) -> Result<(BenchmarkSummary, Vec<BenchmarkLogEntry>)> {
-    let ks = selected_ks(args.top_k);
+) -> Result<(BenchmarkSummary, Vec<Value>)> {
+    let ks: Vec<usize> = METRIC_KS.into_iter().filter(|k| *k <= args.top_k).collect();
     let started = Instant::now();
     let scratch = tempdir().context("failed to create benchmark scratch directory")?;
-
-    let mut session_metrics = AggregateMetrics::default();
-    let mut turn_metrics = AggregateMetrics::default();
-    let mut per_type = BTreeMap::<String, AggregateMetrics>::new();
+    let (mut sess_acc, mut turn_acc) = (MetricAccum::new(), MetricAccum::new());
+    let mut per_type = BTreeMap::<String, MetricAccum>::new();
     let mut logs = Vec::with_capacity(entries.len());
 
-    for (index, entry) in entries.iter().enumerate() {
-        let db_path = scratch.path().join(format!("q-{index}.db"));
+    for (idx, entry) in entries.iter().enumerate() {
+        let db_path = scratch.path().join(format!("q-{idx}.db"));
         let db = Database::open(&db_path)
             .with_context(|| format!("failed to open benchmark database {}", db_path.display()))?;
-
         if args.mode == BenchMode::Rooms {
-            install_rooms_taxonomy(&db)?;
+            for (room, kws) in ROOM_KEYWORDS.lines().filter_map(|l| l.split_once(':')) {
+                let te = TaxonomyEntry {
+                    wing: BENCH_WING.into(),
+                    room: room.into(),
+                    display_name: Some(room.into()),
+                    keywords: kws.split_whitespace().map(str::to_string).collect(),
+                };
+                db.upsert_taxonomy_entry(&te)
+                    .with_context(|| format!("failed to install benchmark taxonomy room {room}"))?;
+            }
         }
-
-        let corpus_items = build_corpus(entry, args.granularity, args.mode);
-        if corpus_items.is_empty() {
+        let items = build_corpus(entry, args.granularity, args.mode);
+        if items.is_empty() {
             continue;
         }
-
-        ingest_corpus(&db, embedder, &corpus_items, args.mode).await?;
-
+        ingest_corpus(&db, embedder, &items, args.mode).await?;
         let results = search(&db, embedder, &entry.question, None, None, args.top_k)
             .await
             .with_context(|| format!("search failed for question {}", entry.question_id))?;
-        let rankings = map_results_to_rankings(&results, &corpus_items);
-        let entry_metrics = score_entry(entry, &rankings, &corpus_items, &ks);
-
+        let idx_map: BTreeMap<&str, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.drawer_id.as_str(), i))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let rankings: Vec<usize> = results
+            .iter()
+            .filter_map(|r| idx_map.get(r.drawer_id.as_str()).copied())
+            .chain(0..items.len())
+            .filter(|&i| seen.insert(i))
+            .collect();
+        let (sess_m, turn_m) = score_entry(entry, &rankings, &items, &ks);
+        let qt_acc = per_type.entry(entry.question_type.clone()).or_default();
         for &k in &ks {
-            push_metric_set(&mut session_metrics, k, &entry_metrics.session);
-            push_metric_set(&mut turn_metrics, k, &entry_metrics.turn);
-            let bucket = per_type.entry(entry.question_type.clone()).or_default();
-            push_metric_set(bucket, k, &entry_metrics.session);
+            if let Some(&v) = sess_m.get(&k) {
+                sess_acc.entry(k).or_default().push(v);
+                qt_acc.entry(k).or_default().push(v);
+            }
+            if let Some(&v) = turn_m.get(&k) {
+                turn_acc.entry(k).or_default().push(v);
+            }
         }
-
         logs.push(build_log_entry(
-            entry,
-            &corpus_items,
-            &rankings,
-            &entry_metrics,
-            args.top_k,
+            entry, &items, &rankings, &sess_m, &turn_m, args.top_k,
         ));
     }
-
-    let elapsed_secs = started.elapsed().as_secs_f64();
     let summary = BenchmarkSummary {
         mode: args.mode,
         granularity: args.granularity,
         question_count: logs.len(),
-        elapsed_secs,
-        session: summarize_metrics(&session_metrics),
-        turn: summarize_metrics(&turn_metrics),
+        elapsed_secs: started.elapsed().as_secs_f64(),
+        session: avg_metrics(&sess_acc),
+        turn: avg_metrics(&turn_acc),
         per_type: per_type
             .into_iter()
-            .map(|(name, metrics)| (name, summarize_metrics(&metrics)))
+            .map(|(k, v)| (k, avg_metrics(&v)))
             .collect(),
     };
-
     Ok((summary, logs))
 }
 
-fn build_corpus(
-    entry: &LongMemEvalEntry,
-    granularity: LongMemEvalGranularity,
-    mode: BenchMode,
-) -> Vec<CorpusItem> {
+fn build_corpus(entry: &Entry, gran: LongMemEvalGranularity, mode: BenchMode) -> Vec<CorpusItem> {
     let codec = AaakCodec::default();
     let mut items = Vec::new();
-
-    for ((session, session_id), date) in entry
+    let mut push = |corpus_id: String, original_text: String, timestamp: String| {
+        let retrieval_text = if mode == BenchMode::Aaak {
+            let meta = AaakMeta {
+                wing: BENCH_WING.into(),
+                room: "benchmark".into(),
+                date: timestamp.clone(),
+                source: corpus_id.clone(),
+            };
+            codec.encode(&original_text, &meta).document.to_string()
+        } else {
+            original_text.clone()
+        };
+        let drawer_id = build_drawer_id(
+            BENCH_WING,
+            None,
+            &format!("{}\n{corpus_id}\n{retrieval_text}", items.len()),
+        );
+        items.push(CorpusItem {
+            corpus_id,
+            original_text,
+            retrieval_text,
+            timestamp,
+            drawer_id,
+        });
+    };
+    for ((session, sid), date) in entry
         .haystack_sessions
         .iter()
-        .zip(entry.haystack_session_ids.iter())
-        .zip(entry.haystack_dates.iter())
+        .zip(&entry.haystack_session_ids)
+        .zip(&entry.haystack_dates)
     {
-        match granularity {
-            LongMemEvalGranularity::Session => {
-                let Some(text) = join_user_turns(session) else {
-                    continue;
-                };
-                let item_ordinal = items.len();
-                items.push(build_corpus_item(
-                    &codec,
-                    item_ordinal,
-                    session_id.clone(),
-                    text,
-                    date.clone(),
-                    mode,
-                ));
+        let turns: Vec<&str> = session
+            .iter()
+            .filter(|t| t.role == "user")
+            .map(|t| t.content.as_str())
+            .collect();
+        match gran {
+            LongMemEvalGranularity::Session if !turns.is_empty() => {
+                push(sid.clone(), turns.join("\n"), date.clone())
             }
             LongMemEvalGranularity::Turn => {
-                let mut turn_index = 0usize;
-                for turn in session {
-                    if turn.role != "user" {
-                        continue;
-                    }
-                    let item_ordinal = items.len();
-                    items.push(build_corpus_item(
-                        &codec,
-                        item_ordinal,
-                        format!("{session_id}_turn_{turn_index}"),
-                        turn.content.clone(),
-                        date.clone(),
-                        mode,
-                    ));
-                    turn_index += 1;
+                for (i, t) in turns.into_iter().enumerate() {
+                    push(format!("{sid}_turn_{i}"), t.into(), date.clone());
                 }
             }
+            _ => {}
         }
     }
-
     items
-}
-
-fn build_corpus_item(
-    codec: &AaakCodec,
-    item_ordinal: usize,
-    corpus_id: String,
-    original_text: String,
-    timestamp: String,
-    mode: BenchMode,
-) -> CorpusItem {
-    let retrieval_text = match mode {
-        BenchMode::Raw | BenchMode::Rooms => original_text.clone(),
-        BenchMode::Aaak => codec
-            .encode(
-                &original_text,
-                &AaakMeta {
-                    wing: BENCH_WING.to_string(),
-                    room: "benchmark".to_string(),
-                    date: timestamp.clone(),
-                    source: corpus_id.clone(),
-                },
-            )
-            .document
-            .to_string(),
-    };
-    let drawer_id_seed = format!("{item_ordinal}\n{corpus_id}\n{retrieval_text}");
-    let drawer_id = build_drawer_id(BENCH_WING, None, &drawer_id_seed);
-
-    CorpusItem {
-        corpus_id,
-        original_text,
-        retrieval_text,
-        timestamp,
-        drawer_id,
-    }
-}
-
-fn join_user_turns(session: &[LongMemEvalTurn]) -> Option<String> {
-    let turns = session
-        .iter()
-        .filter(|turn| turn.role == "user")
-        .map(|turn| turn.content.as_str())
-        .collect::<Vec<_>>();
-    (!turns.is_empty()).then(|| turns.join("\n"))
 }
 
 async fn ingest_corpus<E: Embedder + ?Sized>(
@@ -420,10 +287,7 @@ async fn ingest_corpus<E: Embedder + ?Sized>(
     items: &[CorpusItem],
     mode: BenchMode,
 ) -> Result<()> {
-    let texts = items
-        .iter()
-        .map(|item| item.retrieval_text.as_str())
-        .collect::<Vec<_>>();
+    let texts: Vec<&str> = items.iter().map(|i| i.retrieval_text.as_str()).collect();
     let vectors = embedder
         .embed(&texts)
         .await
@@ -434,365 +298,172 @@ async fn ingest_corpus<E: Embedder + ?Sized>(
     } else {
         Vec::new()
     };
-
-    for (item, vector) in items.iter().zip(vectors.iter()) {
-        let room = match mode {
-            BenchMode::Rooms => Some(route_room_from_taxonomy(
-                &item.original_text,
-                BENCH_WING,
-                &taxonomy,
-            )),
-            BenchMode::Raw | BenchMode::Aaak => None,
-        };
-
-        let drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+    for (item, vec) in items.iter().zip(&vectors) {
+        let room = (mode == BenchMode::Rooms)
+            .then(|| route_room_from_taxonomy(&item.original_text, BENCH_WING, &taxonomy));
+        let mut drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
             id: item.drawer_id.clone(),
             content: item.retrieval_text.clone(),
-            wing: BENCH_WING.to_string(),
-            room: room.clone(),
+            wing: BENCH_WING.into(),
+            room,
             source_file: Some(format!("longmemeval://{}", item.corpus_id)),
             source_type: SourceType::Conversation,
             added_at: item.timestamp.clone(),
             chunk_index: Some(0),
             importance: 0,
         });
-        let drawer = Drawer {
-            normalize_version: CURRENT_NORMALIZE_VERSION,
-            ..drawer
-        };
+        drawer.normalize_version = CURRENT_NORMALIZE_VERSION;
         db.insert_drawer(&drawer)
             .with_context(|| format!("failed to insert drawer {}", item.drawer_id))?;
-        db.insert_vector(&item.drawer_id, vector)
+        db.insert_vector(&item.drawer_id, vec)
             .with_context(|| format!("failed to insert vector for {}", item.drawer_id))?;
     }
-
     Ok(())
-}
-
-fn install_rooms_taxonomy(db: &Database) -> Result<()> {
-    for (room, keywords) in ROOM_KEYWORDS {
-        db.upsert_taxonomy_entry(&TaxonomyEntry {
-            wing: BENCH_WING.to_string(),
-            room: (*room).to_string(),
-            display_name: Some((*room).to_string()),
-            keywords: keywords
-                .iter()
-                .map(|keyword| (*keyword).to_string())
-                .collect(),
-        })
-        .with_context(|| format!("failed to install benchmark taxonomy room {room}"))?;
-    }
-
-    Ok(())
-}
-
-fn map_results_to_rankings(
-    results: &[crate::core::types::SearchResult],
-    items: &[CorpusItem],
-) -> Vec<usize> {
-    let drawer_to_index = items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (item.drawer_id.as_str(), index))
-        .collect::<BTreeMap<_, _>>();
-    let mut rankings = Vec::with_capacity(items.len());
-    let mut seen = BTreeSet::new();
-
-    for result in results {
-        if let Some(&index) = drawer_to_index.get(result.drawer_id.as_str())
-            && seen.insert(index)
-        {
-            rankings.push(index);
-        }
-    }
-
-    for index in 0..items.len() {
-        if seen.insert(index) {
-            rankings.push(index);
-        }
-    }
-
-    rankings
 }
 
 fn score_entry(
-    entry: &LongMemEvalEntry,
+    entry: &Entry,
     rankings: &[usize],
     items: &[CorpusItem],
     ks: &[usize],
-) -> EntryMetricSnapshot {
-    let corpus_ids = items
+) -> (MetricMap, MetricMap) {
+    let cids: Vec<String> = items.iter().map(|i| i.corpus_id.clone()).collect();
+    let sids: Vec<String> = cids
         .iter()
-        .map(|item| item.corpus_id.clone())
-        .collect::<Vec<_>>();
-    let session_level_ids = corpus_ids
-        .iter()
-        .map(|corpus_id| session_id_from_corpus_id(corpus_id))
-        .collect::<Vec<_>>();
-    let answer_session_ids = entry
+        .map(|id| {
+            id.split_once("_turn_")
+                .map_or(id.as_str(), |(s, _)| s)
+                .into()
+        })
+        .collect();
+    let ans_s: BTreeSet<&str> = entry
         .answer_session_ids
         .iter()
-        .map(|id| id.as_str())
-        .collect::<BTreeSet<_>>();
-    let answer_turn_ids = corpus_ids
-        .iter()
-        .filter(|corpus_id| {
-            answer_session_ids.contains(session_id_from_corpus_id(corpus_id).as_str())
-        })
         .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-
-    let mut snapshot = EntryMetricSnapshot::default();
-
+        .collect();
+    let ans_t: BTreeSet<&str> = cids
+        .iter()
+        .zip(&sids)
+        .filter(|(_, s)| ans_s.contains(s.as_str()))
+        .map(|(c, _)| c.as_str())
+        .collect();
+    let (mut sm, mut tm) = (MetricMap::new(), MetricMap::new());
     for &k in ks {
-        let (session_any, _session_all, session_ndcg) =
-            evaluate_retrieval(rankings, &answer_session_ids, &session_level_ids, k);
-        snapshot.session.recall_any.insert(k, session_any);
-        snapshot.session.ndcg_any.insert(k, session_ndcg);
-
-        let (turn_any, _turn_all, turn_ndcg) =
-            evaluate_retrieval(rankings, &answer_turn_ids, &corpus_ids, k);
-        snapshot.turn.recall_any.insert(k, turn_any);
-        snapshot.turn.ndcg_any.insert(k, turn_ndcg);
+        let (sa, _, sn) = evaluate_retrieval(rankings, &ans_s, &sids, k);
+        let (ta, _, tn) = evaluate_retrieval(rankings, &ans_t, &cids, k);
+        sm.insert(k, (sa, sn));
+        tm.insert(k, (ta, tn));
     }
-
-    snapshot
+    (sm, tm)
 }
 
-fn push_metric_set(target: &mut AggregateMetrics, k: usize, snapshot: &MetricSnapshot) {
-    if let Some(value) = snapshot.recall_any.get(&k) {
-        target.recall_any.entry(k).or_default().push(*value);
-    }
-    if let Some(value) = snapshot.ndcg_any.get(&k) {
-        target.ndcg_any.entry(k).or_default().push(*value);
-    }
-    if let Some(value) = snapshot.recall_any.get(&k) {
-        target.recall_all.entry(k).or_default().push(*value);
-    }
-}
-
-fn summarize_metrics(metrics: &AggregateMetrics) -> MetricSnapshot {
-    MetricSnapshot {
-        recall_any: metrics
-            .recall_any
-            .iter()
-            .map(|(&k, values)| (k, average(values)))
-            .collect(),
-        ndcg_any: metrics
-            .ndcg_any
-            .iter()
-            .map(|(&k, values)| (k, average(values)))
-            .collect(),
-    }
-}
-
-fn average(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-fn selected_ks(top_k: usize) -> Vec<usize> {
-    METRIC_KS
-        .into_iter()
-        .filter(|k| *k <= top_k)
-        .collect::<Vec<_>>()
+fn avg_metrics(acc: &MetricAccum) -> MetricMap {
+    acc.iter()
+        .map(|(&k, vals)| {
+            let n = vals.len().max(1) as f64;
+            let (sr, sn) = vals
+                .iter()
+                .fold((0.0, 0.0), |(r, n_), &(a, b)| (r + a, n_ + b));
+            (k, (sr / n, sn / n))
+        })
+        .collect()
 }
 
 fn build_log_entry(
-    entry: &LongMemEvalEntry,
+    entry: &Entry,
     items: &[CorpusItem],
     rankings: &[usize],
-    metrics: &EntryMetricSnapshot,
+    sess: &MetricMap,
+    turn: &MetricMap,
     top_k: usize,
-) -> BenchmarkLogEntry {
-    let ranked_items = rankings
-        .iter()
-        .take(top_k.min(items.len()))
-        .map(|&index| RankedItemLog {
-            corpus_id: items[index].corpus_id.clone(),
-            text: truncate_log_text(&items[index].original_text),
-            timestamp: items[index].timestamp.clone(),
-        })
-        .collect();
-
-    BenchmarkLogEntry {
-        question_id: entry.question_id.clone(),
-        question_type: entry.question_type.clone(),
-        question: entry.question.clone(),
-        answer: entry.answer.clone(),
-        retrieval_results: RetrievalLog {
-            query: entry.question.clone(),
-            ranked_items,
-            metrics: RetrievalMetricLog {
-                session: metric_map_for_log(&metrics.session),
-                turn: metric_map_for_log(&metrics.turn),
-            },
-        },
-    }
+) -> Value {
+    let to_map = |m: &MetricMap| -> BTreeMap<String, f64> {
+        m.iter()
+            .flat_map(|(&k, &(r, n))| {
+                [(format!("recall_any@{k}"), r), (format!("ndcg_any@{k}"), n)]
+            })
+            .collect()
+    };
+    let ranked: Vec<Value> = rankings.iter().take(top_k.min(items.len())).map(|&i| {
+        let text: String = items[i].original_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect();
+        json!({ "corpus_id": items[i].corpus_id, "text": text, "timestamp": items[i].timestamp })
+    }).collect();
+    json!({
+        "question_id": entry.question_id,
+        "question_type": entry.question_type,
+        "question": entry.question,
+        "answer": entry.answer,
+        "retrieval_results": { "query": entry.question, "ranked_items": ranked, "metrics": { "session": to_map(sess), "turn": to_map(turn) } },
+    })
 }
 
-fn metric_map_for_log(snapshot: &MetricSnapshot) -> BTreeMap<String, f64> {
-    let mut map = BTreeMap::new();
-    for (&k, &value) in &snapshot.recall_any {
-        map.insert(format!("recall_any@{k}"), value);
+fn print_summary(s: &BenchmarkSummary) {
+    let mode = match s.mode {
+        BenchMode::Raw => "raw",
+        BenchMode::Aaak => "aaak",
+        BenchMode::Rooms => "rooms",
+    };
+    let gran = match s.granularity {
+        LongMemEvalGranularity::Session => "session",
+        LongMemEvalGranularity::Turn => "turn",
+    };
+    println!(
+        "\n============================================================\n  mempal × LongMemEval\n============================================================\n  Questions:   {}\n  Mode:        {mode}\n  Granularity: {gran}\n  Time:        {:.1}s",
+        s.question_count, s.elapsed_secs
+    );
+    for (title, m) in [
+        ("SESSION-LEVEL METRICS:", &s.session),
+        ("TURN-LEVEL METRICS:", &s.turn),
+    ] {
+        println!("\n  {title}");
+        for (&k, &(r, n)) in m {
+            println!("    Recall@{k:2}: {r:.3}    NDCG@{k:2}: {n:.3}");
+        }
     }
-    for (&k, &value) in &snapshot.ndcg_any {
-        map.insert(format!("ndcg_any@{k}"), value);
-    }
-    map
-}
-
-fn truncate_log_text(text: &str) -> String {
-    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() <= 500 {
-        return compact;
-    }
-
-    compact.chars().take(500).collect::<String>()
-}
-
-fn print_summary(summary: &BenchmarkSummary) {
-    println!();
-    println!("============================================================");
-    println!("  mempal × LongMemEval");
-    println!("============================================================");
-    println!("  Questions:   {}", summary.question_count);
-    println!("  Mode:        {}", summary.mode.as_str());
-    println!("  Granularity: {}", summary.granularity.as_str());
-    println!("  Time:        {:.1}s", summary.elapsed_secs);
-    println!();
-    println!("  SESSION-LEVEL METRICS:");
-    for (&k, &recall) in &summary.session.recall_any {
-        let ndcg = summary
-            .session
-            .ndcg_any
-            .get(&k)
-            .copied()
-            .unwrap_or_default();
-        println!("    Recall@{k:2}: {recall:.3}    NDCG@{k:2}: {ndcg:.3}");
-    }
-    println!();
-    println!("  TURN-LEVEL METRICS:");
-    for (&k, &recall) in &summary.turn.recall_any {
-        let ndcg = summary.turn.ndcg_any.get(&k).copied().unwrap_or_default();
-        println!("    Recall@{k:2}: {recall:.3}    NDCG@{k:2}: {ndcg:.3}");
-    }
-    if !summary.per_type.is_empty() {
-        println!();
-        println!("  QUESTION TYPES (session Recall@5 / Recall@10 / NDCG@10):");
-        for (question_type, metrics) in &summary.per_type {
-            let r5 = metrics.recall_any.get(&5).copied().unwrap_or_default();
-            let r10 = metrics.recall_any.get(&10).copied().unwrap_or_default();
-            let nd10 = metrics.ndcg_any.get(&10).copied().unwrap_or_default();
-            println!("    {question_type}: R@5={r5:.3} R@10={r10:.3} NDCG@10={nd10:.3}");
+    if !s.per_type.is_empty() {
+        println!("\n  QUESTION TYPES (session Recall@5 / Recall@10 / NDCG@10):");
+        for (qt, m) in &s.per_type {
+            let (r5, _) = m.get(&5).copied().unwrap_or_default();
+            let (r10, n10) = m.get(&10).copied().unwrap_or_default();
+            println!("    {qt}: R@5={r5:.3} R@10={r10:.3} NDCG@10={n10:.3}");
         }
     }
 }
 
-fn write_results_log(path: &Path, entries: &[BenchmarkLogEntry]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create results directory {}", parent.display()))?;
-    }
-
-    let body = entries
-        .iter()
-        .map(|entry| {
-            serde_json::to_string(entry).context("failed to serialize LongMemEval log entry")
-        })
-        .collect::<Result<Vec<_>>>()?
-        .join("\n");
-    fs::write(path, body)
-        .with_context(|| format!("failed to write LongMemEval results to {}", path.display()))?;
-    Ok(())
-}
-
-fn dcg(relevances: &[f64], k: usize) -> f64 {
-    relevances
-        .iter()
+fn dcg(rels: &[f64], k: usize) -> f64 {
+    rels.iter()
         .take(k)
         .enumerate()
-        .map(|(index, relevance)| relevance / ((index + 2) as f64).log2())
+        .map(|(i, r)| r / ((i + 2) as f64).log2())
         .sum()
-}
-
-fn ndcg(rankings: &[usize], correct_ids: &BTreeSet<&str>, corpus_ids: &[String], k: usize) -> f64 {
-    let relevances = rankings
-        .iter()
-        .take(k)
-        .map(|&index| {
-            if correct_ids.contains(corpus_ids[index].as_str()) {
-                1.0
-            } else {
-                0.0
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut ideal = relevances.clone();
-    ideal.sort_by(|left, right| right.partial_cmp(left).unwrap_or(std::cmp::Ordering::Equal));
-    let ideal_dcg = dcg(&ideal, k);
-    if ideal_dcg == 0.0 {
-        return 0.0;
-    }
-
-    dcg(&relevances, k) / ideal_dcg
 }
 
 fn evaluate_retrieval(
     rankings: &[usize],
-    correct_ids: &BTreeSet<&str>,
-    corpus_ids: &[String],
+    correct: &BTreeSet<&str>,
+    cids: &[String],
     k: usize,
 ) -> (f64, f64, f64) {
-    let top_k_ids = rankings
+    let top: BTreeSet<&str> = rankings.iter().take(k).map(|&i| cids[i].as_str()).collect();
+    let rels: Vec<f64> = rankings
         .iter()
         .take(k)
-        .map(|&index| corpus_ids[index].as_str())
-        .collect::<BTreeSet<_>>();
-    let recall_any = if correct_ids.iter().any(|id| top_k_ids.contains(id)) {
-        1.0
-    } else {
-        0.0
-    };
-    let recall_all = if correct_ids.iter().all(|id| top_k_ids.contains(id)) {
-        1.0
-    } else {
-        0.0
-    };
-    let ndcg = ndcg(rankings, correct_ids, corpus_ids, k);
-
-    (recall_any, recall_all, ndcg)
-}
-
-fn session_id_from_corpus_id(corpus_id: &str) -> String {
-    corpus_id
-        .split_once("_turn_")
-        .map(|(session_id, _)| session_id.to_string())
-        .unwrap_or_else(|| corpus_id.to_string())
-}
-
-impl BenchMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::Aaak => "aaak",
-            Self::Rooms => "rooms",
-        }
-    }
-}
-
-impl LongMemEvalGranularity {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Session => "session",
-            Self::Turn => "turn",
-        }
-    }
+        .map(|&i| f64::from(correct.contains(cids[i].as_str())))
+        .collect();
+    let mut ideal = rels.clone();
+    ideal.sort_by(|l, r| r.partial_cmp(l).unwrap_or(std::cmp::Ordering::Equal));
+    let idcg = dcg(&ideal, k);
+    let any = f64::from(correct.iter().any(|id| top.contains(id)));
+    let all = f64::from(correct.iter().all(|id| top.contains(id)));
+    (
+        any,
+        all,
+        if idcg == 0.0 {
+            0.0
+        } else {
+            dcg(&rels, k) / idcg
+        },
+    )
 }
 
 pub fn default_top_k() -> usize {
@@ -802,272 +473,140 @@ pub fn default_top_k() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use LongMemEvalGranularity::{Session, Turn as GranTurn};
 
-    #[derive(Default)]
     struct TestEmbedder;
-
     #[async_trait::async_trait]
     impl Embedder for TestEmbedder {
         async fn embed(
             &self,
             texts: &[&str],
         ) -> std::result::Result<Vec<Vec<f32>>, crate::embed::EmbedError> {
-            Ok(texts.iter().map(|text| fake_embedding(text)).collect())
+            Ok(texts
+                .iter()
+                .map(|t| {
+                    let mut v = vec![0.0_f32; 384];
+                    for tok in t
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let h = tok.to_ascii_lowercase().bytes().fold(0usize, |a, b| {
+                            a.wrapping_mul(33).wrapping_add(usize::from(b))
+                        });
+                        v[h % 384] += 1.0;
+                    }
+                    v
+                })
+                .collect())
         }
-
         fn dimensions(&self) -> usize {
             384
         }
-
         fn name(&self) -> &str {
             "test"
         }
     }
 
-    fn fake_embedding(text: &str) -> Vec<f32> {
-        let mut embedding = vec![0.0_f32; 384];
-        for token in text
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|token| !token.is_empty())
-        {
-            let mut hash = 0usize;
-            for byte in token.to_ascii_lowercase().bytes() {
-                hash = hash.wrapping_mul(33).wrapping_add(usize::from(byte));
-            }
-            embedding[hash % 384] += 1.0;
+    fn mk_entry(sessions: &[&[(&str, &str)]], sids: &[&str], ans: &[&str]) -> Entry {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).into()).collect();
+        Entry {
+            question_id: "q-1".into(),
+            question_type: "decision".into(),
+            question: "Which auth provider did the user decide to use?".into(),
+            answer: "Clerk".into(),
+            haystack_sessions: sessions
+                .iter()
+                .map(|s| {
+                    s.iter()
+                        .map(|&(r, c)| Turn {
+                            role: r.into(),
+                            content: c.into(),
+                        })
+                        .collect()
+                })
+                .collect(),
+            haystack_session_ids: to_vec(sids),
+            haystack_dates: to_vec(&["2026-04-08", "2026-04-09"]),
+            answer_session_ids: to_vec(ans),
         }
-        embedding
     }
 
-    fn sample_entry() -> LongMemEvalEntry {
-        LongMemEvalEntry {
-            question_id: "q-1".to_string(),
-            question_type: "decision".to_string(),
-            question: "Which auth provider did the user decide to use?".to_string(),
-            answer: "Clerk".to_string(),
-            haystack_sessions: vec![
-                vec![
-                    LongMemEvalTurn {
-                        role: "user".to_string(),
-                        content: "We decided to use Clerk for auth because pricing was better."
-                            .to_string(),
-                    },
-                    LongMemEvalTurn {
-                        role: "assistant".to_string(),
-                        content: "I will note the auth choice.".to_string(),
-                    },
+    #[tokio::test]
+    async fn longmemeval_corpus_metrics_and_benchmark() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("longmemeval.json");
+        fs::write(&path, r#"[{"question_id":"q-1","question_type":"multi-session","question":"How many?","answer":3,"answer_session_ids":["a1"],"haystack_dates":["2023/02/15"],"haystack_session_ids":["s1"],"haystack_sessions":[[{"role":"user","content":"Pick up three shirts."}]]}]"#).unwrap();
+        let entries = load_entries(&path, 0, 0).unwrap();
+        assert!(entries.len() == 1 && entries[0].answer == "3");
+
+        let cids = ["sess_other", "sess_auth", "sess_third"].map(str::to_string);
+        let (any, all, ndcg) =
+            evaluate_retrieval(&[1, 0, 2], &BTreeSet::from(["sess_auth"]), &cids, 1);
+        assert!(any == 1.0 && all == 1.0 && (ndcg - 1.0).abs() < f64::EPSILON);
+
+        for (sids, txt) in [
+            (["sess_1", "sess_2"], "Pick up three shirts from the store."),
+            (
+                ["sess_dup", "sess_dup"],
+                "Remember the pickup is at the downtown store.",
+            ),
+        ] {
+            let e = mk_entry(&[&[("user", txt)], &[("user", txt)]], &sids, &[sids[0]]);
+            let items = build_corpus(&e, Session, BenchMode::Raw);
+            assert!(items.len() == 2 && items[0].drawer_id != items[1].drawer_id);
+        }
+        let sample = mk_entry(
+            &[
+                &[
+                    (
+                        "user",
+                        "We decided to use Clerk for auth because pricing was better.",
+                    ),
+                    ("assistant", "I will note the auth choice."),
                 ],
-                vec![LongMemEvalTurn {
-                    role: "user".to_string(),
-                    content: "Deployment notes for Render and Postgres.".to_string(),
-                }],
+                &[("user", "Deployment notes for Render and Postgres.")],
             ],
-            haystack_session_ids: vec!["sess_auth".to_string(), "sess_deploy".to_string()],
-            haystack_dates: vec!["2026-04-08".to_string(), "2026-04-09".to_string()],
-            answer_session_ids: vec!["sess_auth".to_string()],
-        }
-    }
-
-    fn duplicate_session_entry() -> LongMemEvalEntry {
-        LongMemEvalEntry {
-            question_id: "q-dup".to_string(),
-            question_type: "multi-session".to_string(),
-            question: "How many times did I repeat the note?".to_string(),
-            answer: "2".to_string(),
-            haystack_sessions: vec![
-                vec![LongMemEvalTurn {
-                    role: "user".to_string(),
-                    content: "Pick up three shirts from the store.".to_string(),
-                }],
-                vec![LongMemEvalTurn {
-                    role: "user".to_string(),
-                    content: "Pick up three shirts from the store.".to_string(),
-                }],
-            ],
-            haystack_session_ids: vec!["sess_1".to_string(), "sess_2".to_string()],
-            haystack_dates: vec!["2026-04-08".to_string(), "2026-04-09".to_string()],
-            answer_session_ids: vec!["sess_1".to_string(), "sess_2".to_string()],
-        }
-    }
-
-    fn duplicate_session_id_entry() -> LongMemEvalEntry {
-        LongMemEvalEntry {
-            question_id: "q-dup-id".to_string(),
-            question_type: "multi-session".to_string(),
-            question: "Which repeated session should be recalled?".to_string(),
-            answer: "2".to_string(),
-            haystack_sessions: vec![
-                vec![LongMemEvalTurn {
-                    role: "user".to_string(),
-                    content: "Remember the pickup is at the downtown store.".to_string(),
-                }],
-                vec![LongMemEvalTurn {
-                    role: "user".to_string(),
-                    content: "Remember the pickup is at the downtown store.".to_string(),
-                }],
-            ],
-            haystack_session_ids: vec!["sess_dup".to_string(), "sess_dup".to_string()],
-            haystack_dates: vec!["2026-04-08".to_string(), "2026-04-09".to_string()],
-            answer_session_ids: vec!["sess_dup".to_string()],
-        }
-    }
-
-    #[test]
-    fn test_load_entries_accepts_numeric_answer() {
-        let temp = tempdir().expect("tempdir should be created");
-        let path = temp.path().join("longmemeval.json");
-        fs::write(
-            &path,
-            r#"[{
-                "question_id":"q-1",
-                "question_type":"multi-session",
-                "question":"How many items do I need to pick up?",
-                "question_date":"2023/02/15 (Wed) 23:50",
-                "answer":3,
-                "answer_session_ids":["answer_1"],
-                "haystack_dates":["2023/02/15 (Wed) 01:41"],
-                "haystack_session_ids":["sess_1"],
-                "haystack_sessions":[[
-                    {"role":"user","content":"Remember to pick up three shirts."}
-                ]]
-            }]"#,
-        )
-        .expect("fixture should be written");
-
-        let entries = load_entries(&path, 0, 0).expect("numeric answer should parse");
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].answer, "3");
-    }
-
-    #[test]
-    fn test_build_corpus_assigns_unique_drawer_ids_for_duplicate_content() {
-        let items = build_corpus(
-            &duplicate_session_entry(),
-            LongMemEvalGranularity::Session,
-            BenchMode::Raw,
+            &["sess_auth", "sess_deploy"],
+            &["sess_auth"],
         );
-
-        assert_eq!(items.len(), 2);
-        assert_ne!(items[0].drawer_id, items[1].drawer_id);
-    }
-
-    #[test]
-    fn test_build_corpus_assigns_unique_drawer_ids_for_duplicate_session_ids() {
-        let items = build_corpus(
-            &duplicate_session_id_entry(),
-            LongMemEvalGranularity::Session,
-            BenchMode::Raw,
-        );
-
-        assert_eq!(items.len(), 2);
-        assert_ne!(items[0].drawer_id, items[1].drawer_id);
-    }
-
-    #[test]
-    fn test_build_corpus_session_granularity() {
-        let items = build_corpus(
-            &sample_entry(),
-            LongMemEvalGranularity::Session,
-            BenchMode::Raw,
-        );
-
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].corpus_id, "sess_auth");
-        assert!(items[0].original_text.contains("We decided to use Clerk"));
-    }
-
-    #[test]
-    fn test_build_corpus_turn_granularity() {
-        let items = build_corpus(
-            &sample_entry(),
-            LongMemEvalGranularity::Turn,
-            BenchMode::Raw,
-        );
-
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].corpus_id, "sess_auth_turn_0");
-        assert_eq!(items[1].corpus_id, "sess_deploy_turn_0");
-    }
-
-    #[test]
-    fn test_build_corpus_aaak_mode_uses_encoded_text() {
-        let items = build_corpus(
-            &sample_entry(),
-            LongMemEvalGranularity::Session,
-            BenchMode::Aaak,
-        );
-
+        let s = build_corpus(&sample, Session, BenchMode::Raw);
         assert!(
-            items[0]
-                .retrieval_text
-                .starts_with("V1|longmemeval|benchmark|")
+            s.len() == 2
+                && s[0].corpus_id == "sess_auth"
+                && s[0].original_text.contains("We decided to use Clerk")
         );
-        assert!(items[0].retrieval_text.contains("Clerk"));
-    }
-
-    #[test]
-    fn test_evaluate_retrieval_matches_expected_metrics() {
-        let rankings = vec![1, 0, 2];
-        let correct_ids = BTreeSet::from(["sess_auth"]);
-        let corpus_ids = vec![
-            "sess_other".to_string(),
-            "sess_auth".to_string(),
-            "sess_third".to_string(),
-        ];
-
-        let (recall_any, recall_all, ndcg_score) =
-            evaluate_retrieval(&rankings, &correct_ids, &corpus_ids, 1);
-
-        assert_eq!(recall_any, 1.0);
-        assert_eq!(recall_all, 1.0);
-        assert!((ndcg_score - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[tokio::test]
-    async fn test_run_benchmark_raw_small_sample() {
-        let args = LongMemEvalArgs {
-            data_file: PathBuf::from("unused.json"),
-            mode: BenchMode::Raw,
-            granularity: LongMemEvalGranularity::Session,
-            limit: 0,
-            skip: 0,
-            top_k: 5,
-            out: None,
-        };
-        let entry = sample_entry();
-
-        let (summary, logs) = run_benchmark_with_embedder(&TestEmbedder, &[entry], &args)
-            .await
-            .expect("benchmark should run");
-
-        assert_eq!(summary.question_count, 1);
-        assert_eq!(summary.session.recall_any.get(&1), Some(&1.0));
-        assert_eq!(logs.len(), 1);
-        assert_eq!(
-            logs[0].retrieval_results.metrics.session["recall_any@1"],
-            1.0
+        let t = build_corpus(&sample, GranTurn, BenchMode::Raw);
+        assert!(
+            t.len() == 2
+                && t[0].corpus_id == "sess_auth_turn_0"
+                && t[1].corpus_id == "sess_deploy_turn_0"
         );
-    }
+        let a = build_corpus(&sample, Session, BenchMode::Aaak);
+        assert!(
+            a[0].retrieval_text.starts_with("V1|longmemeval|benchmark|")
+                && a[0].retrieval_text.contains("Clerk")
+        );
 
-    #[tokio::test]
-    async fn test_run_benchmark_rooms_small_sample() {
-        let args = LongMemEvalArgs {
-            data_file: PathBuf::from("unused.json"),
-            mode: BenchMode::Rooms,
-            granularity: LongMemEvalGranularity::Session,
-            limit: 0,
-            skip: 0,
-            top_k: 5,
-            out: None,
-        };
-        let entry = sample_entry();
-
-        let (summary, _logs) = run_benchmark_with_embedder(&TestEmbedder, &[entry], &args)
-            .await
-            .expect("rooms benchmark should run");
-
-        assert_eq!(summary.question_count, 1);
-        assert_eq!(summary.session.recall_any.get(&1), Some(&1.0));
+        for mode in [BenchMode::Raw, BenchMode::Rooms] {
+            let args = LongMemEvalArgs {
+                data_file: PathBuf::from("unused.json"),
+                mode,
+                granularity: Session,
+                limit: 0,
+                skip: 0,
+                top_k: 5,
+                out: None,
+            };
+            let (summary, logs) =
+                run_benchmark_with_embedder(&TestEmbedder, std::slice::from_ref(&sample), &args)
+                    .await
+                    .unwrap();
+            assert!(summary.question_count == 1 && logs.len() == 1);
+            assert_eq!(summary.session.get(&1).map(|v| v.0), Some(1.0));
+            assert_eq!(
+                logs[0]["retrieval_results"]["metrics"]["session"]["recall_any@1"],
+                1.0
+            );
+        }
     }
 }
