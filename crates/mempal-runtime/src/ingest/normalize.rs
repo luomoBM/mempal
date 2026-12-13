@@ -11,7 +11,6 @@ pub type Result<T> = std::result::Result<T, NormalizeError>;
 pub struct NormalizeOptions {
     pub strip_noise: bool,
 }
-
 impl Default for NormalizeOptions {
     fn default() -> Self {
         Self { strip_noise: true }
@@ -37,7 +36,7 @@ pub fn normalize_content_with_options(
     format: Format,
     opts: NormalizeOptions,
 ) -> Result<NormalizeOutput> {
-    let plain = |c: String| NormalizeOutput {
+    let plain = |c| NormalizeOutput {
         content: c,
         noise_bytes_stripped: None,
     };
@@ -50,30 +49,39 @@ pub fn normalize_content_with_options(
     }
 }
 
+fn finish_pairs(
+    mut pairs: Vec<(String, String)>,
+    strip_noise: bool,
+    strip_fn: fn(&str) -> String,
+) -> NormalizeOutput {
+    let stripped = strip_noise.then(|| {
+        let mut total = 0u64;
+        for (_, m) in &mut pairs {
+            let cleaned = strip_fn(m);
+            total += m.len().saturating_sub(cleaned.len()) as u64;
+            *m = cleaned;
+        }
+        total
+    });
+    NormalizeOutput {
+        content: render_transcript(pairs),
+        noise_bytes_stripped: stripped,
+    }
+}
+
 fn normalize_claude_jsonl(content: &str, strip_noise: bool) -> Result<NormalizeOutput> {
-    let (mut pairs, mut stripped) = (Vec::new(), 0u64);
+    let mut pairs = Vec::new();
     for raw in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let val: Value = serde_json::from_str(raw)?;
         let role = val
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("assistant")
-            .to_string();
-        let msg = extract_message_text(&val).unwrap_or_default();
-        let msg = msg.trim();
-        let text = if strip_noise {
-            let cleaned = strip_claude_jsonl_noise(msg);
-            stripped += msg.len().saturating_sub(cleaned.len()) as u64;
-            cleaned
-        } else {
-            msg.to_string()
-        };
-        pairs.push((role, text));
+            .into();
+        let msg = extract_message_text(&val).unwrap_or_default().trim().into();
+        pairs.push((role, msg));
     }
-    Ok(NormalizeOutput {
-        content: render_transcript(pairs),
-        noise_bytes_stripped: strip_noise.then_some(stripped),
-    })
+    Ok(finish_pairs(pairs, strip_noise, strip_claude_jsonl_noise))
 }
 
 fn normalize_chatgpt_json(content: &str) -> Result<String> {
@@ -84,8 +92,8 @@ fn normalize_chatgpt_json(content: &str) -> Result<String> {
     {
         return Ok(render_transcript(msgs.iter().filter_map(|m| {
             Some((
-                m.get("role").and_then(Value::as_str)?.into(),
-                m.get("content").and_then(extract_content_text)?,
+                m.get("role")?.as_str()?.into(),
+                extract_content_text(m.get("content")?)?,
             ))
         })));
     }
@@ -145,7 +153,7 @@ fn normalize_codex_jsonl(content: &str, strip_noise: bool) -> Result<NormalizeOu
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                 {
-                    items.push((role.to_string(), m));
+                    items.push((role.into(), m));
                 }
             }
             Some("event_msg") => {
@@ -165,19 +173,8 @@ fn normalize_codex_jsonl(content: &str, strip_noise: bool) -> Result<NormalizeOu
             _ => {}
         }
     }
-    let mut pairs = if items.is_empty() { legacy } else { items };
-    let mut stripped = 0u64;
-    if strip_noise {
-        for (_, m) in &mut pairs {
-            let cleaned = strip_codex_rollout_noise(m);
-            stripped += m.len().saturating_sub(cleaned.len()) as u64;
-            *m = cleaned;
-        }
-    }
-    Ok(NormalizeOutput {
-        content: render_transcript(pairs),
-        noise_bytes_stripped: strip_noise.then_some(stripped),
-    })
+    let pairs = if items.is_empty() { legacy } else { items };
+    Ok(finish_pairs(pairs, strip_noise, strip_codex_rollout_noise))
 }
 
 fn normalize_slack_json(content: &str) -> Result<String> {

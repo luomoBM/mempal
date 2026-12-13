@@ -8,6 +8,7 @@ use crate::core::{
     db::{Database, DbError},
     utils::current_unix_secs,
 };
+use crate::dto;
 
 pub mod contradictions;
 pub mod names;
@@ -38,12 +39,12 @@ pub enum FactIssue {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
-pub struct FactCheckReport {
-    pub issues: Vec<FactIssue>,
-    pub checked_entities: Vec<String>,
-    #[schemars(with = "i64")]
-    pub kg_triples_scanned: usize,
+dto! {
+    #[derive(Serialize, Deserialize, JsonSchema, Default)]
+    struct FactCheckReport {
+        issues: Vec<FactIssue>, checked_entities: Vec<String>,
+        #[schemars(with = "i64")] kg_triples_scanned: usize,
+    }
 }
 
 #[derive(Debug, Error)]
@@ -74,19 +75,15 @@ pub fn validate_scope<'a>(
 }
 
 pub fn resolve_now(now: Option<&str>) -> Result<u64, FactCheckError> {
-    match now {
-        Some(raw) => {
-            let ts = crate::cowork::peek::parse_rfc3339(raw).ok_or_else(|| {
-                FactCheckError::InvalidNow(format!("expected RFC3339 timestamp, got `{raw}`"))
-            })?;
-            u64::try_from(ts).map_err(|_| {
-                FactCheckError::InvalidNow(format!(
-                    "timestamp before Unix epoch is unsupported: {raw}"
-                ))
-            })
-        }
-        None => Ok(current_unix_secs()),
-    }
+    let Some(raw) = now else {
+        return Ok(current_unix_secs());
+    };
+    let ts = crate::cowork::peek::parse_rfc3339(raw).ok_or_else(|| {
+        FactCheckError::InvalidNow(format!("expected RFC3339 timestamp, got `{raw}`"))
+    })?;
+    u64::try_from(ts).map_err(|_| {
+        FactCheckError::InvalidNow(format!("timestamp before Unix epoch is unsupported: {raw}"))
+    })
 }
 
 pub fn check(
@@ -95,27 +92,26 @@ pub fn check(
     now_unix_secs: u64,
     scope: Option<(&str, Option<&str>)>,
 ) -> Result<FactCheckReport, FactCheckError> {
-    let scope = match scope {
-        Some((wing, room)) => validate_scope(Some(wing), room)?,
-        None => None,
-    };
-    let text_names = names::candidates_from_text(text);
+    let scope = scope
+        .map(|(w, r)| validate_scope(Some(w), r))
+        .transpose()?
+        .flatten();
+    let checked_entities = names::candidates_from_text(text);
     let known = names::query_known_entities(db, scope)?;
-    let mut issues = names::detect_similar_name_conflicts(&text_names, &known);
-    let text_triples = relations::extract_triples(text);
+    let mut issues = names::detect_similar_name_conflicts(&checked_entities, &known);
+    let triples = relations::extract_triples(text);
     let kg_triples_scanned = db.triple_count().unwrap_or(0) as usize;
     issues.extend(contradictions::detect_relation_contradictions(
-        db,
-        &text_triples,
+        db, &triples,
     )?);
     issues.extend(contradictions::detect_stale_facts(
         db,
-        &text_triples,
+        &triples,
         now_unix_secs,
     )?);
     Ok(FactCheckReport {
         issues,
-        checked_entities: text_names,
+        checked_entities,
         kg_triples_scanned,
     })
 }

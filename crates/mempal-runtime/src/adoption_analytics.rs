@@ -2,53 +2,42 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::core::{
-    phase3::RuntimeAdoptionSignalCounts, slugs::adoption_track_slug, types::RuntimeAdoptionEvent,
-};
+use crate::core::{phase3::RuntimeAdoptionSignalCounts, types::RuntimeAdoptionEvent};
+use crate::dto;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RuntimeAdoptionAnalyticsReport {
-    pub writes: bool,
-    pub total_events: usize,
-    pub groups: Vec<RuntimeAdoptionAnalyticsGroup>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RuntimeAdoptionAnalyticsGroup {
-    pub track: String,
-    pub feature: String,
-    pub total: usize,
-    pub used: usize,
-    pub accepted: usize,
-    pub rejected: usize,
-    pub misses: usize,
-    pub rollbacks: usize,
-    pub contradictions: usize,
-    pub neutral: usize,
-    pub recommendation: String,
+dto! {
+    #[derive(Serialize)]
+    struct RuntimeAdoptionAnalyticsReport {
+        writes: bool, total_events: usize, groups: Vec<RuntimeAdoptionAnalyticsGroup>,
+    }
+    #[derive(Serialize)]
+    struct RuntimeAdoptionAnalyticsGroup {
+        track: String, feature: String,
+        #[serde(flatten)] counts: RuntimeAdoptionSignalCounts,
+        recommendation: String,
+    }
 }
 
 pub fn build_runtime_adoption_analytics(
     events: &[RuntimeAdoptionEvent],
 ) -> RuntimeAdoptionAnalyticsReport {
-    let mut by_key = BTreeMap::<(&'static str, &str), Vec<&RuntimeAdoptionEvent>>::new();
-    for event in events {
+    let mut by_key = BTreeMap::<(&'static str, &str), RuntimeAdoptionSignalCounts>::new();
+    for ev in events {
         by_key
-            .entry((adoption_track_slug(&event.track), event.feature.as_str()))
+            .entry((ev.track.as_str(), ev.feature.as_str()))
             .or_default()
-            .push(event);
+            .record(&ev.signal);
     }
     let groups = by_key
         .into_iter()
-        .map(|((track, feature), group_events)| {
-            let c = RuntimeAdoptionSignalCounts::from_events(group_events);
-            let recommendation = if c.rollbacks > 0 || c.contradictions > 0 {
+        .map(|((track, feature), counts)| {
+            let recommendation = if counts.rollbacks > 0 || counts.contradictions > 0 {
                 "review_before_default_change"
-            } else if c.misses > c.accepted {
+            } else if counts.misses > counts.accepted {
                 "investigate_misses"
-            } else if c.rejected > c.accepted {
+            } else if counts.rejected > counts.accepted {
                 "observe_or_rollback"
-            } else if c.accepted >= 3 && c.rejected <= c.accepted {
+            } else if counts.accepted >= 3 && counts.rejected <= counts.accepted {
                 "candidate_for_workflow_hardening"
             } else {
                 "observe_more_evidence"
@@ -56,14 +45,7 @@ pub fn build_runtime_adoption_analytics(
             RuntimeAdoptionAnalyticsGroup {
                 track: track.into(),
                 feature: feature.into(),
-                total: c.total,
-                used: c.used,
-                accepted: c.accepted,
-                rejected: c.rejected,
-                misses: c.misses,
-                rollbacks: c.rollbacks,
-                contradictions: c.contradictions,
-                neutral: c.neutral,
+                counts,
                 recommendation: recommendation.into(),
             }
         })

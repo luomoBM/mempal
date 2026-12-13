@@ -15,7 +15,6 @@ pub fn parse_document(input: &str) -> Result<AaakDocument, ParseError> {
     let mut lines = input.lines().filter(|l| !l.trim().is_empty());
     let header = parse_header(lines.next().ok_or(ParseError::MissingHeader)?)?;
     let (mut body, mut zettels, mut zids) = (Vec::new(), Vec::new(), BTreeSet::new());
-
     for line in lines {
         let parsed = if let Some(rest) = line.strip_prefix("T:") {
             parse_tunnel(rest).map(AaakLine::Tunnel)
@@ -74,10 +73,12 @@ fn parse_zettel(line: &str) -> Option<Zettel> {
     let [ent, top, quo, wgt, emo, flg] = parts.as_slice() else {
         return None;
     };
-    let entities = split_field(ent, '+');
-    let topics = split_field(top, '_');
-    let emotions = split_field(emo, '+');
-    let flags = split_field(flg, '+');
+    let (entities, topics, emotions, flags) = (
+        split_field(ent, '+'),
+        split_field(top, '_'),
+        split_field(emo, '+'),
+        split_field(flg, '+'),
+    );
     let quote = quo.strip_prefix('"')?.strip_suffix('"')?.to_string();
     let stars = wgt.chars().count();
     let valid = !entities.is_empty()

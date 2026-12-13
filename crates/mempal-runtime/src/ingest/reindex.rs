@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::core::db::Database;
+use crate::dto;
 use crate::embed::Embedder;
 
 use super::{
@@ -16,25 +17,17 @@ pub enum ReindexMode {
     Force,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReindexOptions {
-    pub mode: ReindexMode,
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ReindexReport {
-    pub candidate_drawers: u64,
-    pub candidate_sources: u64,
-    pub processed_sources: u64,
-    pub reingested_files: usize,
-    pub reingested_chunks: usize,
-    pub skipped_existing_chunks: usize,
-    pub skipped_missing_sources: u64,
-    pub skipped_missing_drawers: u64,
-    pub skipped_protected_sources: u64,
-    pub skipped_protected_drawers: u64,
-    pub protecting_references: u64,
+dto! {
+    #[derive(Copy, PartialEq, Eq)]
+    struct ReindexOptions { mode: ReindexMode, dry_run: bool }
+    #[derive(PartialEq, Eq, Default)]
+    struct ReindexReport {
+        candidate_drawers: u64, candidate_sources: u64, processed_sources: u64,
+        reingested_files: usize, reingested_chunks: usize, skipped_existing_chunks: usize,
+        skipped_missing_sources: u64, skipped_missing_drawers: u64,
+        skipped_protected_sources: u64, skipped_protected_drawers: u64,
+        protecting_references: u64,
+    }
 }
 
 #[derive(Debug, Error)]

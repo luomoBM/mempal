@@ -8,10 +8,13 @@ use thiserror::Error;
 
 use crate::core::{
     db::Database,
-    slugs::{parse_anchor_kind, parse_domain, parse_memory_kind, parse_status, parse_tier},
-    types::{RouteDecision, SearchResult},
+    types::{
+        AnchorKind, KnowledgeStatus, KnowledgeTier, MemoryDomain, MemoryKind, RouteDecision,
+        SearchResult,
+    },
     utils::source_file_or_synthetic,
 };
+use crate::dto;
 use crate::embed::Embedder;
 use crate::search::filter::build_filter_clause;
 
@@ -24,20 +27,14 @@ const DRAWER_SELECT_COLS: &str = "d.id, d.content, d.wing, d.room, d.source_file
     d.memory_kind, d.domain, d.field, d.statement, d.tier, d.status, \
     d.anchor_kind, d.anchor_id, d.parent_anchor_id, d.chunk_index";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SearchFilters {
-    pub memory_kind: Option<String>,
-    pub domain: Option<String>,
-    pub field: Option<String>,
-    pub tier: Option<String>,
-    pub status: Option<String>,
-    pub anchor_kind: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SearchOptions {
-    pub filters: SearchFilters,
-    pub with_neighbors: bool,
+dto! {
+    #[derive(Default, PartialEq, Eq)]
+    struct SearchFilters {
+        memory_kind: Option<String>, domain: Option<String>, field: Option<String>,
+        tier: Option<String>, status: Option<String>, anchor_kind: Option<String>,
+    }
+    #[derive(Default, PartialEq, Eq)]
+    struct SearchOptions { filters: SearchFilters, with_neighbors: bool }
 }
 
 #[derive(Debug, Error)]
@@ -138,11 +135,8 @@ pub fn search_with_vector_options(
     let mut results = if fts_res.is_empty() {
         vec_res
     } else {
-        let to_hits = |v: Vec<SearchResult>| {
-            v.into_iter()
-                .map(|r| (r.drawer_id.clone(), r))
-                .collect::<Vec<_>>()
-        };
+        let to_hits =
+            |v: Vec<SearchResult>| v.into_iter().map(|r| (r.drawer_id.clone(), r)).collect();
         reciprocal_rank_fusion(
             vec![to_hits(vec_res), to_hits(fts_res)],
             top_k,
@@ -216,19 +210,24 @@ fn filter_params<'a>(r: &'a RouteDecision, f: &'a SearchFilters) -> [&'a dyn ToS
     ]
 }
 
-fn query_rows<F>(
+fn query_filtered(
     db: &Database,
     sql: &str,
-    params: &[&dyn ToSql],
-    map_row: F,
-) -> Result<Vec<SearchResult>>
-where
-    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<SearchResult>,
-{
+    prefix: &[&dyn ToSql],
+    route: &RouteDecision,
+    f: &SearchFilters,
+    limit: usize,
+    map_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<SearchResult>,
+) -> Result<Vec<SearchResult>> {
+    let limit =
+        i64::try_from(limit).map_err(|_| SearchError::Message("top_k does not fit into i64"))?;
+    let mut params: Vec<&dyn ToSql> = prefix.to_vec();
+    params.extend_from_slice(&filter_params(route, f));
+    params.push(&limit);
     db.conn()
         .prepare(sql)
         .map_err(err("failed to prepare search statement"))?
-        .query_map(params, map_row)
+        .query_map(params.as_slice(), map_row)
         .map_err(err("failed to execute search query"))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err("failed to collect search rows"))
@@ -244,14 +243,15 @@ fn search_by_vector_with_filters(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let fp = filter_params(&route, f);
     let count_sql = format!(
         "SELECT COUNT(*) FROM drawers d {}",
         build_filter_clause("d", 1)
     );
     let cand: i64 = db
         .conn()
-        .query_row(&count_sql, fp.as_slice(), |row| row.get(0))
+        .query_row(&count_sql, filter_params(&route, f).as_slice(), |r| {
+            r.get(0)
+        })
         .map_err(err("failed to count candidate drawers"))?;
     if cand == 0 {
         return Ok(Vec::new());
@@ -261,24 +261,19 @@ fn search_by_vector_with_filters(
         .query_row(
             "SELECT COUNT(*) FROM drawers WHERE deleted_at IS NULL",
             [],
-            |row| row.get(0),
+            |r| r.get(0),
         )
         .map_err(err("failed to count total drawers"))?;
     let knn_k = total.min(4096);
     let qjson =
         serde_json::to_string(query_vector).map_err(err("failed to serialize query vector"))?;
-    let top_k =
-        i64::try_from(top_k).map_err(|_| SearchError::Message("top_k does not fit into i64"))?;
     let sql = format!(
         "WITH matches AS (SELECT id, distance FROM drawer_vectors WHERE embedding MATCH vec_f32(?1) AND k = ?2) \
          SELECT {DRAWER_SELECT_COLS}, matches.distance FROM matches JOIN drawers d ON d.id = matches.id {} \
          ORDER BY matches.distance ASC LIMIT ?11",
         build_filter_clause("d", 3)
     );
-    let mut params: Vec<&dyn ToSql> = vec![&qjson, &knn_k];
-    params.extend_from_slice(&fp);
-    params.push(&top_k);
-    query_rows(db, &sql, &params, |row| {
+    query_filtered(db, &sql, &[&qjson, &knn_k], &route, f, top_k, |row| {
         map_row(row, &route, (1.0_f64 - row.get::<_, f64>(15)?) as f32)
     })
 }
@@ -293,30 +288,37 @@ fn search_fts_with_filters(
     let Some(mq) = build_fts_match_query(query) else {
         return Ok(Vec::new());
     };
-    let limit =
-        i64::try_from(limit).map_err(|_| SearchError::Message("top_k does not fit into i64"))?;
     let sql = format!(
         "SELECT {DRAWER_SELECT_COLS}, fts.rank FROM drawers_fts fts JOIN drawers d ON d.rowid = fts.rowid {} \
          AND drawers_fts MATCH ?1 ORDER BY fts.rank LIMIT ?10",
         build_filter_clause("d", 2)
     );
-    let mut params: Vec<&dyn ToSql> = vec![&mq];
-    params.extend_from_slice(&filter_params(route, f));
-    params.push(&limit);
-    query_rows(db, &sql, &params, |row| map_row(row, route, 0.0))
+    query_filtered(db, &sql, &[&mq], route, f, limit, |row| {
+        map_row(row, route, 0.0)
+    })
 }
 
-fn parse_enum<T>(
-    raw: String,
-    parse: fn(&str) -> std::result::Result<T, String>,
-) -> rusqlite::Result<T> {
-    parse(&raw).map_err(|msg| {
+fn parse_enum<T>(raw: String, parse: fn(&str) -> Option<T>) -> rusqlite::Result<T> {
+    parse(raw.trim()).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
             rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported value: {raw}"),
+            )),
         )
     })
+}
+
+fn parse_opt<T>(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+    parse: fn(&str) -> Option<T>,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(idx)?
+        .map(|v| parse_enum(v, parse))
+        .transpose()
 }
 
 fn map_row(
@@ -324,15 +326,6 @@ fn map_row(
     route: &RouteDecision,
     similarity: f32,
 ) -> rusqlite::Result<SearchResult> {
-    fn opt_enum<T>(
-        row: &rusqlite::Row<'_>,
-        idx: usize,
-        p: fn(&str) -> std::result::Result<T, String>,
-    ) -> rusqlite::Result<Option<T>> {
-        row.get::<_, Option<String>>(idx)?
-            .map(|v| parse_enum(v, p))
-            .transpose()
-    }
     let drawer_id: String = row.get(0)?;
     let source_file = row.get::<_, Option<String>>(4)?;
     Ok(SearchResult {
@@ -341,13 +334,13 @@ fn map_row(
         wing: row.get(2)?,
         room: row.get(3)?,
         source_file: source_file_or_synthetic(&drawer_id, source_file.as_deref()),
-        memory_kind: parse_enum(row.get(5)?, parse_memory_kind)?,
-        domain: parse_enum(row.get(6)?, parse_domain)?,
+        memory_kind: parse_enum(row.get(5)?, MemoryKind::parse)?,
+        domain: parse_enum(row.get(6)?, MemoryDomain::parse)?,
         field: row.get(7)?,
         statement: row.get(8)?,
-        tier: opt_enum(row, 9, parse_tier)?,
-        status: opt_enum(row, 10, parse_status)?,
-        anchor_kind: parse_enum(row.get(11)?, parse_anchor_kind)?,
+        tier: parse_opt(row, 9, KnowledgeTier::parse)?,
+        status: parse_opt(row, 10, KnowledgeStatus::parse)?,
+        anchor_kind: parse_enum(row.get(11)?, AnchorKind::parse)?,
         anchor_id: row.get(12)?,
         parent_anchor_id: row.get(13)?,
         similarity,

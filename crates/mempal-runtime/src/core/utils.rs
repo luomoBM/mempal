@@ -3,14 +3,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+pub use super::db::{current_timestamp, format_tunnel_endpoint};
 use super::{
     anchor,
-    slugs::{
-        anchor_kind_slug, domain_slug, memory_kind_slug, provenance_slug, status_slug, tier_slug,
-    },
     types::{
         AnchorKind, BootstrapIdentityParts, KnowledgeTier, MemoryDomain, MemoryKind, Provenance,
-        SourceType, TaxonomyEntry, TunnelEndpoint,
+        SourceType, TaxonomyEntry,
     },
 };
 
@@ -31,13 +29,16 @@ pub(crate) fn hashed_id(prefix: &str, hex_len: usize, parts: &[&str]) -> String 
     format!("{prefix}_{}", sha256_hex_joined(parts, hex_len))
 }
 
-pub fn build_drawer_id(wing: &str, room: Option<&str>, content: &str) -> String {
+fn format_drawer_id(wing: &str, room: Option<&str>, hex: &str) -> String {
     format!(
-        "drawer_{}_{}_{}",
+        "drawer_{}_{}_{hex}",
         sanitize_component(wing),
-        sanitize_component(room.unwrap_or(DEFAULT_ROOM)),
-        sha256_hex_joined(&[content], 8)
+        sanitize_component(room.unwrap_or(DEFAULT_ROOM))
     )
+}
+
+pub fn build_drawer_id(wing: &str, room: Option<&str>, content: &str) -> String {
+    format_drawer_id(wing, room, &sha256_hex_joined(&[content], 8))
 }
 
 fn hash_bootstrap_id(
@@ -47,13 +48,14 @@ fn hash_bootstrap_id(
     p: BootstrapIdentityParts<'_>,
     source_file: Option<Option<&str>>,
 ) -> String {
-    fn kv(h: &mut Sha256, k: &str, v: &str) {
+    let mut h = Sha256::new();
+    let kv = |h: &mut Sha256, k: &str, v: &str| {
         h.update([0]);
         h.update(k.as_bytes());
         h.update(b"=");
         h.update(v.as_bytes());
-    }
-    fn kv_sorted(h: &mut Sha256, k: &str, vals: &[String]) {
+    };
+    let kv_sorted = |h: &mut Sha256, k: &str, vals: &[String]| {
         let mut out: Vec<&str> = vals
             .iter()
             .map(|v| v.trim())
@@ -61,23 +63,19 @@ fn hash_bootstrap_id(
             .collect();
         out.sort_unstable();
         kv(h, k, &out.join(","));
-    }
-    let mut h = Sha256::new();
+    };
     h.update(content.as_bytes());
     for (k, v) in [
-        ("memory_kind", memory_kind_slug(p.memory_kind)),
-        ("domain", domain_slug(p.domain)),
+        ("memory_kind", p.memory_kind.as_str()),
+        ("domain", p.domain.as_str()),
         ("field", p.field),
-        ("anchor_kind", anchor_kind_slug(p.anchor_kind)),
+        ("anchor_kind", p.anchor_kind.as_str()),
         ("anchor_id", p.anchor_id),
         ("parent_anchor_id", p.parent_anchor_id.unwrap_or("")),
-        (
-            "provenance",
-            p.provenance.map(provenance_slug).unwrap_or(""),
-        ),
+        ("provenance", p.provenance.map_or("", Provenance::as_str)),
         ("statement", p.statement.unwrap_or("")),
-        ("tier", p.tier.map(tier_slug).unwrap_or("")),
-        ("status", p.status.map(status_slug).unwrap_or("")),
+        ("tier", p.tier.map_or("", KnowledgeTier::as_str)),
+        ("status", p.status.map_or("", |s| s.as_str())),
         ("scope_constraints", p.scope_constraints.unwrap_or("")),
     ] {
         kv(&mut h, k, v);
@@ -91,23 +89,19 @@ fn hash_bootstrap_id(
         kv_sorted(&mut h, k, v);
     }
     if let Some(hints) = p.trigger_hints {
-        kv_sorted(&mut h, "intent_tags", &hints.intent_tags);
-        kv_sorted(&mut h, "workflow_bias", &hints.workflow_bias);
-        kv_sorted(&mut h, "tool_needs", &hints.tool_needs);
+        for (k, v) in [
+            ("intent_tags", &hints.intent_tags),
+            ("workflow_bias", &hints.workflow_bias),
+            ("tool_needs", &hints.tool_needs),
+        ] {
+            kv_sorted(&mut h, k, v);
+        }
     }
     if let Some(sf) = source_file {
-        kv(
-            &mut h,
-            "source_file",
-            sf.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(""),
-        );
+        let sf = sf.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("");
+        kv(&mut h, "source_file", sf);
     }
-    format!(
-        "drawer_{}_{}_{}",
-        sanitize_component(wing),
-        sanitize_component(room.unwrap_or(DEFAULT_ROOM)),
-        &format!("{:x}", h.finalize())[..12]
-    )
+    format_drawer_id(wing, room, &format!("{:x}", h.finalize())[..12])
 }
 
 pub(crate) fn evidence_identity_parts<'a>(
@@ -187,21 +181,16 @@ pub fn build_triple_id(subject: &str, predicate: &str, object: &str) -> String {
     )
 }
 
-pub fn format_tunnel_endpoint(ep: &TunnelEndpoint) -> String {
-    match ep.room.as_deref() {
-        Some(room) if !room.is_empty() => format!("{}:{room}", ep.wing),
-        _ => ep.wing.clone(),
-    }
-}
-
 pub(crate) fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-pub fn current_timestamp() -> String {
-    current_unix_secs().to_string()
+pub(crate) fn current_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
 }
 
 pub fn knowledge_source_file(
@@ -212,9 +201,9 @@ pub fn knowledge_source_file(
 ) -> String {
     format!(
         "knowledge://{}/{}/{}/{}",
-        domain_slug(domain).replace('_', "-"),
+        domain.as_str().replace('_', "-"),
         slugify(field),
-        tier_slug(tier),
+        tier.as_str(),
         slugify(statement)
     )
 }
@@ -266,6 +255,15 @@ pub fn route_room_from_taxonomy(content: &str, wing: &str, taxonomy: &[TaxonomyE
         .filter(|r| !r.trim().is_empty())
         .unwrap_or(DEFAULT_ROOM)
         .to_string()
+}
+
+pub(crate) fn trim_non_empty(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn sanitize_component(value: &str) -> String {

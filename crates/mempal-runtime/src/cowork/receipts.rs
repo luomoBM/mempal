@@ -7,45 +7,30 @@ use std::path::{Path, PathBuf};
 
 use super::inbox::{self, InboxError};
 use super::peek::Tool;
+use crate::dto;
 
 pub const MAX_RECEIPT_EVENTS: usize = 400;
 pub const EVENT_QUEUED: &str = "queued";
 pub const EVENT_DRAINED: &str = "drained";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReceiptEvent {
-    pub event: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    pub from: String,
-    pub to: String,
-    pub at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub injected_as: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hook_runtime: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct DrainMeta {
-    pub injected_as: String,
-    pub hook_runtime: Option<String>,
-    pub drained_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct MessageReceiptState {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    pub from: String,
-    pub to: String,
-    pub queued_at: Option<String>,
-    pub drained_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub injected_as: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hook_runtime: Option<String>,
-    pub status: String,
+dto! {
+    #[derive(Serialize, Deserialize)]
+    struct ReceiptEvent {
+        event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] message_id: Option<String>,
+        from: String, to: String, at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] injected_as: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] hook_runtime: Option<String>,
+    }
+    struct DrainMeta { injected_as: String, hook_runtime: Option<String>, drained_at: String }
+    #[derive(Serialize, PartialEq, Eq)]
+    struct MessageReceiptState {
+        #[serde(skip_serializing_if = "Option::is_none")] message_id: Option<String>,
+        from: String, to: String, queued_at: Option<String>, drained_at: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] injected_as: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] hook_runtime: Option<String>,
+        status: String,
+    }
 }
 
 pub fn receipts_path(home: &Path, cwd: &Path) -> Result<PathBuf, InboxError> {
@@ -193,26 +178,15 @@ pub fn message_states(home: &Path, cwd: &Path) -> Result<Vec<MessageReceiptState
         });
     }
     states.sort_by(|a, b| {
-        b.queued_at.cmp(&a.queued_at).then_with(|| {
-            (
-                &a.message_id,
-                &a.from,
-                &a.to,
-                &a.drained_at,
-                &a.status,
-                &a.injected_as,
-                &a.hook_runtime,
-            )
-                .cmp(&(
-                    &b.message_id,
-                    &b.from,
-                    &b.to,
-                    &b.drained_at,
-                    &b.status,
-                    &b.injected_as,
-                    &b.hook_runtime,
-                ))
-        })
+        b.queued_at
+            .cmp(&a.queued_at)
+            .then_with(|| a.message_id.cmp(&b.message_id))
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| a.drained_at.cmp(&b.drained_at))
+            .then_with(|| a.status.cmp(&b.status))
+            .then_with(|| a.injected_as.cmp(&b.injected_as))
+            .then_with(|| a.hook_runtime.cmp(&b.hook_runtime))
     });
     Ok(states)
 }

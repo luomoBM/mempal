@@ -10,6 +10,7 @@ use crate::context::{
     ContextError, ContextEvidenceCitation, ContextPack, ContextRequest, assemble_context,
 };
 use crate::core::types::{AnchorKind, MemoryDomain};
+use crate::dto;
 use crate::embed::Embedder;
 
 pub type Result<T> = std::result::Result<T, BriefError>;
@@ -21,84 +22,44 @@ pub enum BriefError {
     Context(#[from] ContextError),
 }
 
-#[derive(Debug, Clone)]
-pub struct BriefRequest {
-    pub query: String,
-    pub domain: MemoryDomain,
-    pub field: String,
-    pub cwd: PathBuf,
-    pub max_items: usize,
-    pub dao_tian_limit: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CognitiveBrief {
-    pub query: String,
-    pub domain: MemoryDomain,
-    pub field: String,
-    pub summary: BriefSummary,
-    pub key_facts: Vec<BriefFact>,
-    pub evidence: Vec<BriefEvidence>,
-    pub cards: Vec<BriefCard>,
-    pub entities: Vec<String>,
-    pub unresolved_items: Vec<BriefUnresolvedItem>,
-    pub uncertainty: Vec<BriefUncertainty>,
-    pub next_actions: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefSummary {
-    pub narrative: String,
-    pub key_fact_count: usize,
-    pub evidence_count: usize,
-    pub card_count: usize,
-    pub unresolved_count: usize,
-    pub uncertainty_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefFact {
-    pub text: String,
-    pub section: String,
-    pub citation: BriefCitation,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefEvidence {
-    pub text: String,
-    pub citation: BriefCitation,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefCard {
-    pub card_id: String,
-    pub text: String,
-    pub citation: BriefCitation,
-    pub evidence_citations: Vec<BriefEvidenceCitation>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefUnresolvedItem {
-    pub text: String,
-    pub citation: BriefCitation,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefUncertainty {
-    pub kind: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub citations: Vec<BriefCitation>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefCitation {
-    pub drawer_id: String,
-    pub source_file: String,
-    pub anchor_kind: AnchorKind,
-    pub anchor_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub card_id: Option<String>,
+dto! {
+    struct BriefRequest {
+        query: String, domain: MemoryDomain, field: String, cwd: PathBuf,
+        max_items: usize, dao_tian_limit: usize,
+    }
+    #[derive(Serialize)]
+    struct CognitiveBrief {
+        query: String, domain: MemoryDomain, field: String, summary: BriefSummary,
+        key_facts: Vec<BriefFact>, evidence: Vec<BriefEvidence>, cards: Vec<BriefCard>,
+        entities: Vec<String>, unresolved_items: Vec<BriefUnresolvedItem>,
+        uncertainty: Vec<BriefUncertainty>, next_actions: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct BriefSummary {
+        narrative: String, key_fact_count: usize, evidence_count: usize, card_count: usize,
+        unresolved_count: usize, uncertainty_count: usize,
+    }
+    #[derive(Serialize)]
+    struct BriefFact { text: String, section: String, citation: BriefCitation }
+    #[derive(Serialize)]
+    struct BriefEvidence { text: String, citation: BriefCitation }
+    #[derive(Serialize)]
+    struct BriefCard {
+        card_id: String, text: String, citation: BriefCitation,
+        evidence_citations: Vec<BriefEvidenceCitation>,
+    }
+    #[derive(Serialize)]
+    struct BriefUnresolvedItem { text: String, citation: BriefCitation }
+    #[derive(Serialize)]
+    struct BriefUncertainty {
+        kind: String, message: String,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)] citations: Vec<BriefCitation>,
+    }
+    #[derive(Serialize)]
+    struct BriefCitation {
+        drawer_id: String, source_file: String, anchor_kind: AnchorKind, anchor_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")] card_id: Option<String>,
+    }
 }
 
 pub async fn assemble_brief<E: Embedder + ?Sized>(
@@ -106,23 +67,20 @@ pub async fn assemble_brief<E: Embedder + ?Sized>(
     embedder: &E,
     req: BriefRequest,
 ) -> Result<CognitiveBrief> {
-    let ctx = assemble_context(
-        db,
-        embedder,
-        ContextRequest {
-            query: req.query,
-            domain: req.domain,
-            field: req.field,
-            cwd: req.cwd,
-            include_evidence: true,
-            include_cards: true,
-            max_items: req.max_items,
-            dao_tian_limit: req.dao_tian_limit,
-            include_distill_suggestions: false,
-        },
-    )
-    .await?;
-    Ok(brief_from_context(ctx))
+    let ctx_req = ContextRequest {
+        query: req.query,
+        domain: req.domain,
+        field: req.field,
+        cwd: req.cwd,
+        include_evidence: true,
+        include_cards: true,
+        max_items: req.max_items,
+        dao_tian_limit: req.dao_tian_limit,
+        include_distill_suggestions: false,
+    };
+    Ok(brief_from_context(
+        assemble_context(db, embedder, ctx_req).await?,
+    ))
 }
 
 fn has_any(text: &str, cues: &str) -> bool {
@@ -191,6 +149,13 @@ pub fn brief_from_context(ctx: ContextPack) -> CognitiveBrief {
     }
 
     let (mut uncertainty, mut next_actions) = (Vec::new(), Vec::new());
+    let mut add_unc = |kind: &str, msg: String, citations| {
+        uncertainty.push(BriefUncertainty {
+            kind: kind.into(),
+            message: msg,
+            citations,
+        });
+    };
     for (empty, kind, unc_msg, act_msg) in [
         (
             evidence.is_empty(),
@@ -212,34 +177,28 @@ pub fn brief_from_context(ctx: ContextPack) -> CognitiveBrief {
         ),
     ] {
         if empty {
-            uncertainty.push(BriefUncertainty {
-                kind: kind.into(),
-                message: unc_msg.into(),
-                citations: vec![],
-            });
+            add_unc(kind, unc_msg.into(), vec![]);
             next_actions.push(act_msg.into());
         }
     }
     if !unresolved_items.is_empty() {
-        uncertainty.push(BriefUncertainty {
-            kind: "unresolved_items".into(),
-            message: format!(
-                "{} cited item(s) mention unresolved work or follow-up.",
-                unresolved_items.len()
-            ),
-            citations: unresolved_items
-                .iter()
-                .map(|i| i.citation.clone())
-                .collect(),
-        });
+        let msg = format!(
+            "{} cited item(s) mention unresolved work or follow-up.",
+            unresolved_items.len()
+        );
+        let cits = unresolved_items
+            .iter()
+            .map(|i| i.citation.clone())
+            .collect();
+        add_unc("unresolved_items", msg, cits);
         next_actions.push("Review and resolve the cited unresolved items.".into());
     }
     if !conflicts.is_empty() {
-        uncertainty.push(BriefUncertainty {
-            kind: "conflict_cue".into(),
-            message: "Relevant cited text contains contradiction, rollback, stale, or counterexample language.".into(),
-            citations: conflicts,
-        });
+        add_unc(
+            "conflict_cue",
+            "Relevant cited text contains contradiction, rollback, stale, or counterexample language.".into(),
+            conflicts,
+        );
     }
     if next_actions.is_empty() {
         next_actions.push("Review the cited evidence before acting on the brief.".into());

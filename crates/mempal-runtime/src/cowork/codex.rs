@@ -1,7 +1,9 @@
 //! Codex session reader.
 
 use crate::core::utils::current_unix_secs;
-use crate::cowork::peek::{PeekError, PeekMessage, days_to_ymd, parse_session_jsonl};
+use crate::cowork::peek::{
+    PeekError, PeekMessage, days_to_ymd, make_peek_msg, parse_session_jsonl,
+};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -78,15 +80,7 @@ fn extract_codex_message(val: &Value) -> Option<PeekMessage> {
         Value::String(s) => s.clone(),
         _ => return None,
     };
-    (!text.is_empty()).then(|| PeekMessage {
-        role: role.into(),
-        at: val
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .into(),
-        text,
-    })
+    make_peek_msg(val, role, text)
 }
 
 #[cfg(test)]

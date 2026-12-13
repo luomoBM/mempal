@@ -51,11 +51,7 @@ pub fn query_known_entities(
         {
             continue;
         }
-        seen.extend(
-            crate::aaak::codec::extract_entities(&d.content)
-                .into_iter()
-                .filter(|e| e.len() >= 3),
-        );
+        seen.extend(candidates_from_text(&d.content));
     }
     Ok(seen.into_iter().collect())
 }

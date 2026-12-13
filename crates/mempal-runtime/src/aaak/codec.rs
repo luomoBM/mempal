@@ -56,12 +56,6 @@ PIVOT:turning point|changed everything|realized|breakthrough|epiphany|\u{8f6c}\u
 TECHNICAL:api|database|architecture|deploy|infrastructure|framework|server|config|auth|\u{63a5}\u{53e3}|\u{6570}\u{636e}\u{5e93}|\u{67b6}\u{6784}|\u{90e8}\u{7f72}|\u{6846}\u{67b6}|\u{670d}\u{52a1}\u{5668}|\u{914d}\u{7f6e}|\u{8ba4}\u{8bc1}
 SENSITIVE:token|password|secret|credential|private|sensitive|pii|\u{5bc6}\u{7801}|\u{5bc6}\u{94a5}|\u{51ed}\u{8bc1}|\u{9690}\u{79c1}";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SegKind {
-    Ascii,
-    Cjk,
-}
-
 #[derive(Debug, Clone)]
 pub struct AaakCodec {
     max_topics: usize,
@@ -77,32 +71,33 @@ impl Default for AaakCodec {
 
 impl AaakCodec {
     pub fn encode(&self, text: &str, meta: &AaakMeta) -> EncodeOutput {
-        let normalized = normalize_whitespace(text);
-        let all_topics = extract_topics(&normalized);
+        let norm = normalize_whitespace(text);
+        let all_topics = extract_topics(&norm);
         let topics: Vec<String> = all_topics.iter().take(self.max_topics).cloned().collect();
         let topics_truncated = all_topics.len().saturating_sub(self.max_topics);
-        let flags = detect_flags(&normalized);
+        let flags = detect_flags(&norm);
         let zettel = Zettel {
             id: 0,
-            entities: extract_entity_codes(&normalized),
+            entities: extract_entity_codes(&norm),
             topics: if topics.is_empty() {
                 vec!["note".into()]
             } else {
                 topics
             },
-            quote: normalized.clone(),
+            quote: norm.clone(),
             weight: infer_weight(&flags),
-            emotions: detect_emotions(&normalized),
+            emotions: detect_emotions(&norm),
             flags,
         };
+        let header = AaakHeader {
+            version: 1,
+            wing: meta.wing.clone(),
+            room: meta.room.clone(),
+            date: meta.date.clone(),
+            source: meta.source.clone(),
+        };
         let document = AaakDocument {
-            header: AaakHeader {
-                version: 1,
-                wing: meta.wing.clone(),
-                room: meta.room.clone(),
-                date: meta.date.clone(),
-                source: meta.source.clone(),
-            },
+            header,
             body: vec![AaakLine::Zettel(zettel.clone())],
             zettels: vec![zettel],
         };
@@ -167,7 +162,7 @@ pub(crate) fn normalize_whitespace(text: &str) -> String {
         .join(" ")
         .replace('"', "'")
         .trim()
-        .to_string()
+        .into()
 }
 
 pub(crate) fn extract_entity_codes(normalized: &str) -> Vec<String> {
@@ -194,25 +189,24 @@ pub(crate) fn extract_topics(text: &str) -> Vec<String> {
 fn extract_tokens(text: &str, entities: bool) -> Vec<String> {
     const STOP: &str = "the|and|for|with|over|based|this|that|was|use|why";
     let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
-    for (kind, seg) in text_segments(text) {
-        let cands: Vec<String> = match (kind, entities) {
-            (SegKind::Ascii, true) => (seg.len() >= 2
-                && seg.bytes().next().is_some_and(|b| b.is_ascii_uppercase()))
-            .then_some(seg)
-            .into_iter()
-            .collect(),
-            (SegKind::Ascii, false) => {
-                let tok = seg.to_lowercase();
-                (!tok.is_empty() && !STOP.split('|').any(|s| s == tok))
-                    .then_some(tok)
-                    .into_iter()
-                    .collect()
+    let mut push = |tok: String| {
+        if seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    };
+    for (is_cjk, seg) in text_segments(text) {
+        if is_cjk {
+            extract_cjk_words(&seg, entities)
+                .into_iter()
+                .for_each(&mut push);
+        } else if entities {
+            if seg.len() >= 2 && seg.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                push(seg);
             }
-            (SegKind::Cjk, _) => extract_cjk_words(&seg, entities),
-        };
-        for c in cands {
-            if seen.insert(c.clone()) {
-                out.push(c);
+        } else {
+            let tok = seg.to_lowercase();
+            if !tok.is_empty() && !STOP.split('|').any(|s| s == tok) {
+                push(tok);
             }
         }
     }
@@ -269,15 +263,14 @@ fn default_entity_code(entity: &str) -> String {
         .collect()
 }
 
-fn text_segments(text: &str) -> Vec<(SegKind, String)> {
-    let mut segs = Vec::new();
-    let (mut cur, mut kind) = (String::new(), None);
+fn text_segments(text: &str) -> Vec<(bool, String)> {
+    let (mut segs, mut cur, mut kind) = (Vec::new(), String::new(), None::<bool>);
     for ch in text.chars() {
         let next = if ch.is_ascii_alphanumeric() {
-            Some(SegKind::Ascii)
+            Some(false)
         } else if matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}')
         {
-            Some(SegKind::Cjk)
+            Some(true)
         } else {
             None
         };

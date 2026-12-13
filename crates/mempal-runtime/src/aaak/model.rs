@@ -4,45 +4,33 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::parse::parse_document;
+use crate::dto;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AaakMeta {
-    pub wing: String,
-    pub room: String,
-    pub date: String,
-    pub source: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AaakHeader {
-    pub version: u8,
-    pub wing: String,
-    pub room: String,
-    pub date: String,
-    pub source: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Zettel {
-    pub id: usize,
-    pub entities: Vec<String>,
-    pub topics: Vec<String>,
-    pub quote: String,
-    pub weight: u8,
-    pub emotions: Vec<String>,
-    pub flags: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tunnel {
-    pub left: usize,
-    pub right: usize,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArcLine {
-    pub emotions: Vec<String>,
+dto! {
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct AaakMeta { wing: String, room: String, date: String, source: String }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct AaakHeader { version: u8, wing: String, room: String, date: String, source: String }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct Zettel {
+        id: usize, entities: Vec<String>, topics: Vec<String>, quote: String,
+        weight: u8, emotions: Vec<String>, flags: Vec<String>,
+    }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct Tunnel { left: usize, right: usize, label: String }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct ArcLine { emotions: Vec<String> }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct AaakDocument { header: AaakHeader, body: Vec<AaakLine>, zettels: Vec<Zettel> }
+    #[derive(PartialEq, Serialize, Deserialize)]
+    struct EncodeReport {
+        topics_truncated: usize, key_sentence_truncated: bool,
+        coverage: f32, lost_assertions: Vec<String>,
+    }
+    #[derive(PartialEq, Serialize, Deserialize)]
+    struct EncodeOutput { document: AaakDocument, report: EncodeReport }
+    #[derive(PartialEq, Serialize, Deserialize)]
+    struct RoundtripReport { preserved: Vec<String>, lost: Vec<String>, coverage: f32 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,13 +38,6 @@ pub enum AaakLine {
     Zettel(Zettel),
     Tunnel(Tunnel),
     Arc(ArcLine),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AaakDocument {
-    pub header: AaakHeader,
-    pub body: Vec<AaakLine>,
-    pub zettels: Vec<Zettel>,
 }
 
 impl AaakDocument {
@@ -99,15 +80,17 @@ impl Display for AaakDocument {
             }
             match line {
                 AaakLine::Zettel(z) => {
-                    let (ent, top, q, stars, emo, flg) = (
+                    let stars = "★".repeat(usize::from(z.weight.max(1)));
+                    write!(
+                        f,
+                        "{}:{}|{}|\"{}\"|{stars}|{}|{}",
+                        z.id,
                         z.entities.join("+"),
                         z.topics.join("_"),
                         z.quote.replace('"', "'"),
-                        "★".repeat(usize::from(z.weight.max(1))),
                         z.emotions.join("+"),
-                        z.flags.join("+"),
-                    );
-                    write!(f, "{}:{ent}|{top}|\"{q}\"|{stars}|{emo}|{flg}", z.id)?;
+                        z.flags.join("+")
+                    )?;
                 }
                 AaakLine::Tunnel(t) => write!(f, "T:{}<->{}|{}", t.left, t.right, t.label)?,
                 AaakLine::Arc(a) => write!(f, "ARC:{}", a.emotions.join("->"))?,
@@ -115,27 +98,6 @@ impl Display for AaakDocument {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EncodeReport {
-    pub topics_truncated: usize,
-    pub key_sentence_truncated: bool,
-    pub coverage: f32,
-    pub lost_assertions: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EncodeOutput {
-    pub document: AaakDocument,
-    pub report: EncodeReport,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoundtripReport {
-    pub preserved: Vec<String>,
-    pub lost: Vec<String>,
-    pub coverage: f32,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

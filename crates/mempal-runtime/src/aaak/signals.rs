@@ -7,13 +7,14 @@ use super::codec::{
     normalize_whitespace,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AaakSignals {
-    pub entities: Vec<String>,
-    pub topics: Vec<String>,
-    pub flags: Vec<String>,
-    pub emotions: Vec<String>,
-    pub importance_stars: u8,
+use crate::dto;
+
+dto! {
+    #[derive(Serialize, Deserialize)]
+    struct AaakSignals {
+        entities: Vec<String>, topics: Vec<String>, flags: Vec<String>,
+        emotions: Vec<String>, importance_stars: u8,
+    }
 }
 
 pub fn analyze(text: &str) -> AaakSignals {

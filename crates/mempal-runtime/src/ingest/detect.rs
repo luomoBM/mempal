@@ -23,12 +23,20 @@ pub fn detect_format(content: &str) -> Format {
     }
 }
 
-fn is_codex_jsonl(content: &str) -> bool {
-    let (mut has_meta, mut has_msg) = (false, false);
+fn parse_jsonl(content: &str) -> Option<Vec<Value>> {
+    let mut vals = Vec::new();
     for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
+        vals.push(serde_json::from_str(line).ok()?);
+    }
+    (!vals.is_empty()).then_some(vals)
+}
+
+fn is_codex_jsonl(content: &str) -> bool {
+    let Some(vals) = parse_jsonl(content) else {
+        return false;
+    };
+    let (mut has_meta, mut has_msg) = (false, false);
+    for v in &vals {
         match v.get("type").and_then(Value::as_str) {
             Some("session_meta") => has_meta = true,
             Some("event_msg" | "response_item") => has_msg = true,
@@ -51,17 +59,11 @@ fn is_slack_json(content: &str) -> bool {
 }
 
 fn is_claude_jsonl(content: &str) -> bool {
-    let mut saw = false;
-    for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
-        if v.get("type").and_then(Value::as_str).is_none() || extract_message_text(&v).is_none() {
-            return false;
-        }
-        saw = true;
-    }
-    saw
+    parse_jsonl(content).is_some_and(|vals| {
+        vals.iter().all(|v| {
+            v.get("type").and_then(Value::as_str).is_some() && extract_message_text(v).is_some()
+        })
+    })
 }
 
 fn is_chatgpt_json(content: &str) -> bool {

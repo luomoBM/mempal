@@ -24,12 +24,6 @@ impl Default for ProjectPathFilterOptions {
 pub enum ProjectPathFilterError {
     #[error("custom ignore file does not exist: {path}")]
     MissingCustomIgnoreFile { path: PathBuf },
-    #[error("project traversal failed for {path}")]
-    Walk {
-        path: PathBuf,
-        #[source]
-        source: ignore::Error,
-    },
 }
 
 pub fn project_walk(
@@ -55,34 +49,13 @@ pub fn project_walk(
     for p in &opts.custom_ignore_files {
         b.add_ignore(p);
     }
-    b.filter_entry(|e| !is_hard_skipped_dir(e.path()));
+    b.filter_entry(|e| {
+        !e.path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches!(n, ".git" | "target" | "node_modules"))
+    });
     Ok(b.build())
-}
-
-pub fn is_hard_skipped_dir(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| matches!(n, ".git" | "target" | "node_modules"))
-}
-
-pub fn collect_relative_paths(
-    root: &Path,
-    opts: &ProjectPathFilterOptions,
-) -> Result<Vec<String>, ProjectPathFilterError> {
-    let mut paths = Vec::new();
-    for entry in project_walk(root, opts)? {
-        let entry = entry.map_err(|source| ProjectPathFilterError::Walk {
-            path: root.to_path_buf(),
-            source,
-        })?;
-        if entry.path() != root
-            && let Ok(rel) = entry.path().strip_prefix(root)
-        {
-            paths.push(rel.to_string_lossy().replace('\\', "/"));
-        }
-    }
-    paths.sort();
-    Ok(paths)
 }
 
 #[cfg(test)]
@@ -90,6 +63,23 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    fn collect_relative_paths(
+        root: &Path,
+        opts: &ProjectPathFilterOptions,
+    ) -> Result<Vec<String>, ProjectPathFilterError> {
+        let mut paths: Vec<String> = project_walk(root, opts)?
+            .map(|e| e.unwrap())
+            .filter_map(|e| {
+                (e.path() != root)
+                    .then(|| e.path().strip_prefix(root).ok())
+                    .flatten()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            })
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
 
     #[test]
     fn project_path_filter_rules_and_errors() {

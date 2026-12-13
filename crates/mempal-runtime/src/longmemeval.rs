@@ -16,12 +16,12 @@ use crate::core::{
     types::{BootstrapEvidenceArgs, Drawer, SourceType, TaxonomyEntry},
     utils::{build_drawer_id, route_room_from_taxonomy},
 };
+use crate::dto;
 use crate::embed::{ConfiguredEmbedderFactory, Embedder, EmbedderFactory};
 use crate::ingest::normalize::CURRENT_NORMALIZE_VERSION;
 use crate::search::search;
 
 const BENCH_WING: &str = "longmemeval";
-const DEFAULT_TOP_K: usize = 50;
 const METRIC_KS: [usize; 6] = [1, 3, 5, 10, 30, 50];
 const ROOM_KEYWORDS: &str = "\
 technical:code python function bug error api database server deploy git test debug refactor
@@ -46,15 +46,11 @@ pub enum LongMemEvalGranularity {
     Turn,
 }
 
-#[derive(Debug, Clone)]
-pub struct LongMemEvalArgs {
-    pub data_file: PathBuf,
-    pub mode: BenchMode,
-    pub granularity: LongMemEvalGranularity,
-    pub limit: usize,
-    pub skip: usize,
-    pub top_k: usize,
-    pub out: Option<PathBuf>,
+dto! {
+    struct LongMemEvalArgs {
+        data_file: PathBuf, mode: BenchMode, granularity: LongMemEvalGranularity,
+        limit: usize, skip: usize, top_k: usize, out: Option<PathBuf>,
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -117,9 +113,7 @@ pub async fn run_longmemeval_command(config: &Config, args: LongMemEvalArgs) -> 
     let (summary, logs) = run_benchmark_with_embedder(&*embedder, &entries, &args).await?;
     print_summary(&summary);
     if let Some(out) = args.out.as_deref() {
-        if let Some(p) = out.parent()
-            && !p.as_os_str().is_empty()
-        {
+        if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(p)
                 .with_context(|| format!("failed to create results directory {}", p.display()))?;
         }
@@ -141,7 +135,7 @@ fn load_entries(path: &Path, limit: usize, skip: usize) -> Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse LongMemEval JSON {}", path.display()))?;
     if skip > 0 {
-        entries = entries.into_iter().skip(skip).collect();
+        entries.drain(..skip.min(entries.len()));
     }
     if limit > 0 {
         entries.truncate(limit);
@@ -199,37 +193,37 @@ async fn run_benchmark_with_embedder<E: Embedder + ?Sized>(
             .collect();
         let (sess_m, turn_m) = score_entry(entry, &rankings, &items, &ks);
         let qt_acc = per_type.entry(entry.question_type.clone()).or_default();
-        for &k in &ks {
-            if let Some(&v) = sess_m.get(&k) {
-                sess_acc.entry(k).or_default().push(v);
-                qt_acc.entry(k).or_default().push(v);
-            }
-            if let Some(&v) = turn_m.get(&k) {
-                turn_acc.entry(k).or_default().push(v);
-            }
+        for (&k, &v) in &sess_m {
+            sess_acc.entry(k).or_default().push(v);
+            qt_acc.entry(k).or_default().push(v);
+        }
+        for (&k, &v) in &turn_m {
+            turn_acc.entry(k).or_default().push(v);
         }
         logs.push(build_log_entry(
             entry, &items, &rankings, &sess_m, &turn_m, args.top_k,
         ));
     }
-    let summary = BenchmarkSummary {
-        mode: args.mode,
-        granularity: args.granularity,
-        question_count: logs.len(),
-        elapsed_secs: started.elapsed().as_secs_f64(),
-        session: avg_metrics(&sess_acc),
-        turn: avg_metrics(&turn_acc),
-        per_type: per_type
-            .into_iter()
-            .map(|(k, v)| (k, avg_metrics(&v)))
-            .collect(),
-    };
-    Ok((summary, logs))
+    let per_type = per_type
+        .into_iter()
+        .map(|(k, v)| (k, avg_metrics(&v)))
+        .collect();
+    Ok((
+        BenchmarkSummary {
+            mode: args.mode,
+            granularity: args.granularity,
+            question_count: logs.len(),
+            elapsed_secs: started.elapsed().as_secs_f64(),
+            session: avg_metrics(&sess_acc),
+            turn: avg_metrics(&turn_acc),
+            per_type,
+        },
+        logs,
+    ))
 }
 
 fn build_corpus(entry: &Entry, gran: LongMemEvalGranularity, mode: BenchMode) -> Vec<CorpusItem> {
-    let codec = AaakCodec::default();
-    let mut items = Vec::new();
+    let (codec, mut items) = (AaakCodec::default(), Vec::new());
     let mut push = |corpus_id: String, original_text: String, timestamp: String| {
         let retrieval_text = if mode == BenchMode::Aaak {
             let meta = AaakMeta {
@@ -242,11 +236,8 @@ fn build_corpus(entry: &Entry, gran: LongMemEvalGranularity, mode: BenchMode) ->
         } else {
             original_text.clone()
         };
-        let drawer_id = build_drawer_id(
-            BENCH_WING,
-            None,
-            &format!("{}\n{corpus_id}\n{retrieval_text}", items.len()),
-        );
+        let key = format!("{}\n{corpus_id}\n{retrieval_text}", items.len());
+        let drawer_id = build_drawer_id(BENCH_WING, None, &key);
         items.push(CorpusItem {
             corpus_id,
             original_text,
@@ -327,14 +318,10 @@ fn score_entry(
     items: &[CorpusItem],
     ks: &[usize],
 ) -> (MetricMap, MetricMap) {
-    let cids: Vec<String> = items.iter().map(|i| i.corpus_id.clone()).collect();
-    let sids: Vec<String> = cids
+    let cids: Vec<&str> = items.iter().map(|i| i.corpus_id.as_str()).collect();
+    let sids: Vec<&str> = cids
         .iter()
-        .map(|id| {
-            id.split_once("_turn_")
-                .map_or(id.as_str(), |(s, _)| s)
-                .into()
-        })
+        .map(|&id| id.split_once("_turn_").map_or(id, |(s, _)| s))
         .collect();
     let ans_s: BTreeSet<&str> = entry
         .answer_session_ids
@@ -344,8 +331,8 @@ fn score_entry(
     let ans_t: BTreeSet<&str> = cids
         .iter()
         .zip(&sids)
-        .filter(|(_, s)| ans_s.contains(s.as_str()))
-        .map(|(c, _)| c.as_str())
+        .filter(|(_, s)| ans_s.contains(**s))
+        .map(|(&c, _)| c)
         .collect();
     let (mut sm, mut tm) = (MetricMap::new(), MetricMap::new());
     for &k in ks {
@@ -384,10 +371,21 @@ fn build_log_entry(
             })
             .collect()
     };
-    let ranked: Vec<Value> = rankings.iter().take(top_k.min(items.len())).map(|&i| {
-        let text: String = items[i].original_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect();
-        json!({ "corpus_id": items[i].corpus_id, "text": text, "timestamp": items[i].timestamp })
-    }).collect();
+    let ranked: Vec<Value> = rankings
+        .iter()
+        .take(top_k.min(items.len()))
+        .map(|&i| {
+            let text: String = items[i]
+                .original_text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(500)
+                .collect();
+            json!({ "corpus_id": items[i].corpus_id, "text": text, "timestamp": items[i].timestamp })
+        })
+        .collect();
     json!({
         "question_id": entry.question_id,
         "question_type": entry.question_type,
@@ -398,15 +396,8 @@ fn build_log_entry(
 }
 
 fn print_summary(s: &BenchmarkSummary) {
-    let mode = match s.mode {
-        BenchMode::Raw => "raw",
-        BenchMode::Aaak => "aaak",
-        BenchMode::Rooms => "rooms",
-    };
-    let gran = match s.granularity {
-        LongMemEvalGranularity::Session => "session",
-        LongMemEvalGranularity::Turn => "turn",
-    };
+    let mode = format!("{:?}", s.mode).to_ascii_lowercase();
+    let gran = format!("{:?}", s.granularity).to_ascii_lowercase();
     println!(
         "\n============================================================\n  mempal × LongMemEval\n============================================================\n  Questions:   {}\n  Mode:        {mode}\n  Granularity: {gran}\n  Time:        {:.1}s",
         s.question_count, s.elapsed_secs
@@ -430,44 +421,30 @@ fn print_summary(s: &BenchmarkSummary) {
     }
 }
 
-fn dcg(rels: &[f64], k: usize) -> f64 {
-    rels.iter()
-        .take(k)
-        .enumerate()
-        .map(|(i, r)| r / ((i + 2) as f64).log2())
-        .sum()
-}
-
 fn evaluate_retrieval(
     rankings: &[usize],
     correct: &BTreeSet<&str>,
-    cids: &[String],
+    cids: &[&str],
     k: usize,
 ) -> (f64, f64, f64) {
-    let top: BTreeSet<&str> = rankings.iter().take(k).map(|&i| cids[i].as_str()).collect();
-    let rels: Vec<f64> = rankings
-        .iter()
-        .take(k)
-        .map(|&i| f64::from(correct.contains(cids[i].as_str())))
-        .collect();
-    let mut ideal = rels.clone();
-    ideal.sort_by(|l, r| r.partial_cmp(l).unwrap_or(std::cmp::Ordering::Equal));
-    let idcg = dcg(&ideal, k);
+    let mut top = BTreeSet::new();
+    let (mut dcg, mut hits) = (0.0, 0usize);
+    for (pos, &i) in rankings.iter().take(k).enumerate() {
+        let cid = cids[i];
+        top.insert(cid);
+        if correct.contains(cid) {
+            dcg += 1.0 / ((pos + 2) as f64).log2();
+            hits += 1;
+        }
+    }
+    let idcg: f64 = (0..hits).map(|i| 1.0 / ((i + 2) as f64).log2()).sum();
     let any = f64::from(correct.iter().any(|id| top.contains(id)));
     let all = f64::from(correct.iter().all(|id| top.contains(id)));
-    (
-        any,
-        all,
-        if idcg == 0.0 {
-            0.0
-        } else {
-            dcg(&rels, k) / idcg
-        },
-    )
+    (any, all, if idcg == 0.0 { 0.0 } else { dcg / idcg })
 }
 
 pub fn default_top_k() -> usize {
-    DEFAULT_TOP_K
+    50
 }
 
 #[cfg(test)]
@@ -539,7 +516,7 @@ mod tests {
         let entries = load_entries(&path, 0, 0).unwrap();
         assert!(entries.len() == 1 && entries[0].answer == "3");
 
-        let cids = ["sess_other", "sess_auth", "sess_third"].map(str::to_string);
+        let cids = ["sess_other", "sess_auth", "sess_third"];
         let (any, all, ndcg) =
             evaluate_retrieval(&[1, 0, 2], &BTreeSet::from(["sess_auth"]), &cids, 1);
         assert!(any == 1.0 && all == 1.0 && (ndcg - 1.0).abs() < f64::EPSILON);

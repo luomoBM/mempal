@@ -4,23 +4,21 @@ use crate::core::db::{Database, DbError};
 
 use super::FactIssue;
 
-const INCOMPATIBLE_PREDICATES: &[(&str, &str)] = &[
-    ("husband_of", "brother_of"),
-    ("husband_of", "father_of"),
-    ("husband_of", "son_of"),
-    ("wife_of", "sister_of"),
-    ("wife_of", "mother_of"),
-    ("wife_of", "daughter_of"),
-    ("employee_of", "founder_of"),
-    ("employee_of", "owner_of"),
-    ("reports_to", "manages"),
-    ("subordinate_of", "manager_of"),
-];
+const INCOMPATIBLE: &str = "\
+husband_of:brother_of|father_of|son_of
+wife_of:sister_of|mother_of|daughter_of
+employee_of:founder_of|owner_of
+reports_to:manages
+subordinate_of:manager_of";
 
 pub fn are_incompatible(p1: &str, p2: &str) -> bool {
-    INCOMPATIBLE_PREDICATES
-        .iter()
-        .any(|&(a, b)| (a == p1 && b == p2) || (a == p2 && b == p1))
+    INCOMPATIBLE
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(a, bs)| {
+            bs.split('|')
+                .any(|b| (a == p1 && b == p2) || (a == p2 && b == p1))
+        })
 }
 
 pub fn detect_relation_contradictions(

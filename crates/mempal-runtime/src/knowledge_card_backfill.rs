@@ -1,37 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::db::{Database, DbError};
-use crate::core::slugs::{
-    anchor_kind_slug, domain_slug, evidence_role_slug, status_slug, tier_slug,
-};
 use crate::core::types::{
     Drawer, KnowledgeCard, KnowledgeCardEvent, KnowledgeCardFilter, KnowledgeEventType,
     KnowledgeEvidenceLink, KnowledgeEvidenceRole,
 };
 use crate::core::utils::{current_timestamp, hashed_id};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeCardBackfillReport {
-    pub ready_count: usize,
-    pub skipped_count: usize,
-    pub already_exists_count: usize,
-    pub candidates: Vec<KnowledgeCardBackfillCandidate>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeCardBackfillCandidate {
-    pub source_drawer_id: String,
-    pub prospective_card_id: String,
-    pub status: KnowledgeCardBackfillStatus,
-    pub reasons: Vec<String>,
-    pub statement: Option<String>,
-    pub tier: Option<String>,
-    pub knowledge_status: Option<String>,
-    pub domain: String,
-    pub field: String,
-    pub anchor_kind: String,
-    pub anchor_id: String,
-}
+use crate::dto;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,30 +16,32 @@ pub enum KnowledgeCardBackfillStatus {
     AlreadyExists,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeCardBackfillApplyOptions {
-    pub execute: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeCardBackfillApplyResult {
-    pub dry_run: bool,
-    pub ready_count: usize,
-    pub skipped_count: usize,
-    pub already_exists_count: usize,
-    pub created_count: usize,
-    pub linked_count: usize,
-    pub event_count: usize,
-    pub link_errors: Vec<KnowledgeCardBackfillLinkError>,
-    pub candidates: Vec<KnowledgeCardBackfillCandidate>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeCardBackfillLinkError {
-    pub card_id: String,
-    pub evidence_drawer_id: String,
-    pub role: String,
-    pub error: String,
+dto! {
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct KnowledgeCardBackfillReport {
+        ready_count: usize, skipped_count: usize, already_exists_count: usize,
+        candidates: Vec<KnowledgeCardBackfillCandidate>,
+    }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct KnowledgeCardBackfillCandidate {
+        source_drawer_id: String, prospective_card_id: String,
+        status: KnowledgeCardBackfillStatus, reasons: Vec<String>,
+        statement: Option<String>, tier: Option<String>, knowledge_status: Option<String>,
+        domain: String, field: String, anchor_kind: String, anchor_id: String,
+    }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct KnowledgeCardBackfillApplyOptions { execute: bool }
+    #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct KnowledgeCardBackfillApplyResult {
+        dry_run: bool, ready_count: usize, skipped_count: usize, already_exists_count: usize,
+        created_count: usize, linked_count: usize, event_count: usize,
+        link_errors: Vec<KnowledgeCardBackfillLinkError>,
+        candidates: Vec<KnowledgeCardBackfillCandidate>,
+    }
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct KnowledgeCardBackfillLinkError {
+        card_id: String, evidence_drawer_id: String, role: String, error: String,
+    }
 }
 
 pub fn build_backfill_report(
@@ -103,40 +80,7 @@ pub fn apply_backfill(
                     create_card_and_event(db, &d, cid)?;
                     res.created_count += 1;
                     res.event_count += 1;
-                    for (role, refs) in [
-                        (KnowledgeEvidenceRole::Supporting, &d.supporting_refs),
-                        (KnowledgeEvidenceRole::Verification, &d.verification_refs),
-                        (
-                            KnowledgeEvidenceRole::Counterexample,
-                            &d.counterexample_refs,
-                        ),
-                        (KnowledgeEvidenceRole::Teaching, &d.teaching_refs),
-                    ] {
-                        let rs = evidence_role_slug(&role);
-                        for eid in refs {
-                            let link = KnowledgeEvidenceLink {
-                                id: hashed_id(
-                                    "link",
-                                    16,
-                                    &["knowledge-card-backfill-link-v1", cid, eid, rs],
-                                ),
-                                card_id: cid.clone(),
-                                evidence_drawer_id: eid.clone(),
-                                role: role.clone(),
-                                note: Some(format!("backfilled from {}", d.id)),
-                                created_at: current_timestamp(),
-                            };
-                            match db.insert_knowledge_evidence_link(&link) {
-                                Ok(()) => res.linked_count += 1,
-                                Err(e) => res.link_errors.push(KnowledgeCardBackfillLinkError {
-                                    card_id: cid.clone(),
-                                    evidence_drawer_id: eid.clone(),
-                                    role: rs.into(),
-                                    error: e.to_string(),
-                                }),
-                            }
-                        }
-                    }
+                    link_drawer_evidence(db, &d, cid, &mut res);
                 }
             }
             KnowledgeCardBackfillStatus::Skipped => res.skipped_count += 1,
@@ -153,6 +97,48 @@ pub fn prospective_card_id(source_drawer_id: &str) -> String {
         16,
         &["knowledge-card-backfill-v1", source_drawer_id],
     )
+}
+
+fn link_drawer_evidence(
+    db: &Database,
+    d: &Drawer,
+    cid: &str,
+    res: &mut KnowledgeCardBackfillApplyResult,
+) {
+    for (role, refs) in [
+        (KnowledgeEvidenceRole::Supporting, &d.supporting_refs),
+        (KnowledgeEvidenceRole::Verification, &d.verification_refs),
+        (
+            KnowledgeEvidenceRole::Counterexample,
+            &d.counterexample_refs,
+        ),
+        (KnowledgeEvidenceRole::Teaching, &d.teaching_refs),
+    ] {
+        let rs = role.as_str();
+        for eid in refs {
+            let link = KnowledgeEvidenceLink {
+                id: hashed_id(
+                    "link",
+                    16,
+                    &["knowledge-card-backfill-link-v1", cid, eid, rs],
+                ),
+                card_id: cid.into(),
+                evidence_drawer_id: eid.clone(),
+                role: role.clone(),
+                note: Some(format!("backfilled from {}", d.id)),
+                created_at: current_timestamp(),
+            };
+            match db.insert_knowledge_evidence_link(&link) {
+                Ok(()) => res.linked_count += 1,
+                Err(e) => res.link_errors.push(KnowledgeCardBackfillLinkError {
+                    card_id: cid.into(),
+                    evidence_drawer_id: eid.clone(),
+                    role: rs.into(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+    }
 }
 
 fn classify_drawer(db: &Database, d: &Drawer) -> Result<KnowledgeCardBackfillCandidate, DbError> {
@@ -184,11 +170,11 @@ fn classify_drawer(db: &Database, d: &Drawer) -> Result<KnowledgeCardBackfillCan
         status,
         reasons,
         statement: d.statement.clone(),
-        tier: d.tier.as_ref().map(tier_slug).map(str::to_string),
-        knowledge_status: d.status.as_ref().map(status_slug).map(str::to_string),
-        domain: domain_slug(&d.domain).into(),
+        tier: d.tier.as_ref().map(|t| t.as_str().into()),
+        knowledge_status: d.status.as_ref().map(|s| s.as_str().into()),
+        domain: d.domain.as_str().into(),
         field: d.field.clone(),
-        anchor_kind: anchor_kind_slug(&d.anchor_kind).into(),
+        anchor_kind: d.anchor_kind.as_str().into(),
         anchor_id: d.anchor_id.clone(),
     })
 }

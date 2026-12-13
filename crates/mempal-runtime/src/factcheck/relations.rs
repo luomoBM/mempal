@@ -1,12 +1,7 @@
 //! Heuristic text -> (subject, predicate, object) extraction.
 
 fn trim_punct(word: &str) -> &str {
-    word.trim_end_matches(|c: char| {
-        matches!(
-            c,
-            '.' | ',' | ';' | ':' | '?' | '!' | ')' | ']' | '"' | '\''
-        )
-    })
+    word.trim_end_matches(|c: char| ".,;:?!)]\"'".contains(c))
 }
 
 fn is_proper_noun(word: &str) -> bool {
@@ -25,8 +20,8 @@ pub fn extract_triples(text: &str) -> Vec<(String, String, String)> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut triples = Vec::new();
     for i in 0..words.len() {
-        let win = &words[i..];
-        for t in [try_possessive(win), try_works_at(win), try_role_of(win)]
+        let w = &words[i..];
+        for t in [try_possessive(w), try_works_at(w), try_role_of(w)]
             .into_iter()
             .flatten()
         {
@@ -38,19 +33,22 @@ pub fn extract_triples(text: &str) -> Vec<(String, String, String)> {
     triples
 }
 
+fn role_triple(subj: &str, role: &str, obj: &str) -> Option<(String, String, String)> {
+    (is_proper_noun(subj) && is_proper_noun(obj) && is_lower_word(role)).then(|| {
+        (
+            trim_punct(subj).into(),
+            format!("{}_of", role.to_lowercase()),
+            obj.into(),
+        )
+    })
+}
+
 fn try_possessive(w: &[&str]) -> Option<(String, String, String)> {
     let [subj, is_w, poss, role_w, ..] = w else {
         return None;
     };
-    let (obj, role) = (trim_punct(poss).strip_suffix("'s")?, trim_punct(role_w));
-    (is_proper_noun(subj) && trim_punct(is_w) == "is" && is_proper_noun(obj) && is_lower_word(role))
-        .then(|| {
-            (
-                trim_punct(subj).into(),
-                format!("{}_of", role.to_lowercase()),
-                obj.into(),
-            )
-        })
+    let obj = (trim_punct(is_w) == "is").then(|| trim_punct(poss).strip_suffix("'s"))??;
+    role_triple(subj, trim_punct(role_w), obj)
 }
 
 fn try_works_at(w: &[&str]) -> Option<(String, String, String)> {
@@ -71,36 +69,20 @@ fn try_works_at(w: &[&str]) -> Option<(String, String, String)> {
 }
 
 fn try_role_of(w: &[&str]) -> Option<(String, String, String)> {
-    if w.len() < 5 {
-        return None;
-    }
     let [subj, is_w, rest @ ..] = w else {
         return None;
     };
-    let rest = if rest
-        .first()
-        .is_some_and(|t| matches!(trim_punct(t), "the" | "a" | "an"))
-    {
-        &rest[1..]
-    } else {
-        rest
+    if w.len() < 5 || trim_punct(is_w) != "is" {
+        return None;
+    }
+    let rest = match rest {
+        [art, tail @ ..] if matches!(trim_punct(art), "the" | "a" | "an") => tail,
+        _ => rest,
     };
     let [role_w, of_w, obj, ..] = rest else {
         return None;
     };
-    let role = trim_punct(role_w);
-    (is_proper_noun(subj)
-        && trim_punct(is_w) == "is"
-        && is_lower_word(role)
-        && trim_punct(of_w) == "of"
-        && is_proper_noun(obj))
-    .then(|| {
-        (
-            trim_punct(subj).into(),
-            format!("{}_of", role.to_lowercase()),
-            trim_punct(obj).into(),
-        )
-    })
+    (trim_punct(of_w) == "of").then(|| role_triple(subj, trim_punct(role_w), trim_punct(obj)))?
 }
 
 #[cfg(test)]

@@ -9,12 +9,12 @@ use thiserror::Error;
 use crate::core::{
     anchor,
     db::{Database, DbError},
-    slugs::{anchor_kind_slug, domain_slug, memory_kind_slug, status_slug, tier_slug},
     types::{
         AnchorKind, KnowledgeCard, KnowledgeCardFilter, KnowledgeEvidenceRole, KnowledgeStatus,
         KnowledgeTier, MemoryDomain, MemoryKind, RouteDecision, TriggerHints,
     },
 };
+use crate::dto;
 use crate::embed::{EmbedError, Embedder};
 use crate::search::{SearchError, SearchFilters, SearchOptions, search_with_vector_options};
 
@@ -36,79 +36,46 @@ pub enum ContextError {
     LoadCard(#[source] DbError),
 }
 
-#[derive(Debug, Clone)]
-pub struct ContextRequest {
-    pub query: String,
-    pub domain: MemoryDomain,
-    pub field: String,
-    pub cwd: PathBuf,
-    pub include_evidence: bool,
-    pub include_cards: bool,
-    pub max_items: usize,
-    pub dao_tian_limit: usize,
-    pub include_distill_suggestions: bool,
-}
-
 pub const DISTILL_SIGNAL_MIN_EVIDENCE: i64 = 5;
 pub const DISTILL_SIGNAL_MAX_SUGGESTIONS: usize = 3;
 pub const DISTILL_SIGNAL_SAMPLE_LIMIT: usize = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ContextAnchor {
-    pub anchor_kind: AnchorKind,
-    pub anchor_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ContextPack {
-    pub query: String,
-    pub domain: MemoryDomain,
-    pub field: String,
-    pub anchors: Vec<ContextAnchor>,
-    pub sections: Vec<ContextSection>,
-    pub distill_suggestions: Vec<DistillSuggestion>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DistillSuggestion {
-    pub field: String,
-    pub evidence_count: usize,
-    pub sample_evidence_drawer_ids: Vec<String>,
-    pub suggested_tier: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ContextSection {
-    pub name: String,
-    pub items: Vec<ContextItem>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ContextItem {
-    pub drawer_id: String,
-    pub source_file: String,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub card_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tier: Option<KnowledgeTier>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<KnowledgeStatus>,
-    pub anchor_kind: AnchorKind,
-    pub anchor_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_anchor_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trigger_hints: Option<TriggerHints>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub evidence_citations: Vec<ContextEvidenceCitation>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ContextEvidenceCitation {
-    pub evidence_drawer_id: String,
-    pub role: KnowledgeEvidenceRole,
-    pub source_file: String,
+dto! {
+    struct ContextRequest {
+        query: String, domain: MemoryDomain, field: String, cwd: PathBuf,
+        include_evidence: bool, include_cards: bool, max_items: usize,
+        dao_tian_limit: usize, include_distill_suggestions: bool,
+    }
+    #[derive(PartialEq, Eq, Serialize)]
+    struct ContextAnchor { anchor_kind: AnchorKind, anchor_id: String }
+    #[derive(Serialize)]
+    struct ContextPack {
+        query: String, domain: MemoryDomain, field: String,
+        anchors: Vec<ContextAnchor>, sections: Vec<ContextSection>,
+        distill_suggestions: Vec<DistillSuggestion>,
+    }
+    #[derive(PartialEq, Eq, Serialize)]
+    struct DistillSuggestion {
+        field: String, evidence_count: usize,
+        sample_evidence_drawer_ids: Vec<String>, suggested_tier: String,
+    }
+    #[derive(Serialize)]
+    struct ContextSection { name: String, items: Vec<ContextItem> }
+    #[derive(Serialize)]
+    struct ContextItem {
+        drawer_id: String, source_file: String, text: String,
+        #[serde(skip_serializing_if = "Option::is_none")] card_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] tier: Option<KnowledgeTier>,
+        #[serde(skip_serializing_if = "Option::is_none")] status: Option<KnowledgeStatus>,
+        anchor_kind: AnchorKind, anchor_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")] parent_anchor_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] trigger_hints: Option<TriggerHints>,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)] evidence_citations: Vec<ContextEvidenceCitation>,
+    }
+    #[derive(Serialize)]
+    struct ContextEvidenceCitation {
+        evidence_drawer_id: String, role: KnowledgeEvidenceRole, source_file: String,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +110,7 @@ pub(crate) fn derive_anchor_chain(
     ];
     Ok(chain
         .into_iter()
-        .filter(|(k, id, _)| seen.insert((anchor_kind_slug(k), id.clone())))
+        .filter(|(k, id, _)| seen.insert((k.as_str(), id.clone())))
         .map(|(anchor_kind, anchor_id, domain)| AnchorCandidate {
             anchor_kind,
             anchor_id,
@@ -178,6 +145,15 @@ struct Assembler<'a> {
 }
 
 impl<'a> Assembler<'a> {
+    fn take_slot(&mut self, key: String, cap: &mut usize) -> bool {
+        let ok = self.rem > 0 && *cap > 0 && self.seen.insert(key);
+        if ok {
+            self.rem -= 1;
+            *cap -= 1;
+        }
+        ok
+    }
+
     fn search_into(
         &mut self,
         anc: &AnchorCandidate,
@@ -189,17 +165,16 @@ impl<'a> Assembler<'a> {
         if self.rem == 0 || *cap == 0 {
             return Ok(());
         }
-        let filters = SearchFilters {
-            memory_kind: Some(memory_kind_slug(&kind).into()),
-            domain: Some(domain_slug(&anc.domain).into()),
-            field: self.field.clone(),
-            tier: ts.map(|(t, _)| tier_slug(t).into()),
-            status: ts.map(|(_, s)| status_slug(s).into()),
-            anchor_kind: Some(anchor_kind_slug(&anc.anchor_kind).into()),
-        };
         let opts = SearchOptions {
-            filters,
-            with_neighbors: false,
+            filters: SearchFilters {
+                memory_kind: Some(kind.as_str().into()),
+                domain: Some(anc.domain.as_str().into()),
+                field: self.field.clone(),
+                tier: ts.map(|(t, _)| t.as_str().into()),
+                status: ts.map(|(_, s)| s.as_str().into()),
+                anchor_kind: Some(anc.anchor_kind.as_str().into()),
+            },
+            ..Default::default()
         };
         let hits = search_with_vector_options(
             self.db,
@@ -214,7 +189,7 @@ impl<'a> Assembler<'a> {
             if self.rem == 0 || *cap == 0 {
                 break;
             }
-            if !self.seen.insert(r.drawer_id.clone()) {
+            if !self.take_slot(r.drawer_id.clone(), cap) {
                 continue;
             }
             let trigger_hints = self
@@ -245,8 +220,6 @@ impl<'a> Assembler<'a> {
                 card_id: None,
                 evidence_citations: Vec::new(),
             });
-            self.rem -= 1;
-            *cap -= 1;
         }
         Ok(())
     }
@@ -278,10 +251,8 @@ impl<'a> Assembler<'a> {
             if self.rem == 0 || *cap == 0 {
                 break;
             }
-            if self.seen.insert(format!("card:{}", card.id)) {
+            if self.take_slot(format!("card:{}", card.id), cap) {
                 out.push(context_item_from_card(self.db, card)?);
-                self.rem -= 1;
-                *cap -= 1;
             }
         }
         Ok(())
@@ -311,6 +282,14 @@ pub fn assemble_context_with_vector(
     };
     let active = [KnowledgeStatus::Canonical, KnowledgeStatus::Promoted];
     let mut sections = Vec::new();
+    let mut push_sec = |name: &str, items: Vec<ContextItem>| {
+        if !items.is_empty() {
+            sections.push(ContextSection {
+                name: name.into(),
+                items,
+            });
+        }
+    };
     for tier in [
         KnowledgeTier::DaoTian,
         KnowledgeTier::DaoRen,
@@ -344,26 +323,15 @@ pub fn assemble_context_with_vector(
                 }
             }
         }
-        if !items.is_empty() {
-            sections.push(ContextSection {
-                name: tier_slug(&tier).into(),
-                items,
-            });
-        }
+        push_sec(tier.as_str(), items);
     }
     if req.include_evidence && asm.rem > 0 {
         let (mut items, mut cap) = (Vec::new(), asm.rem);
         for anc in &anchors {
             asm.search_into(anc, MemoryKind::Evidence, None, &mut items, &mut cap)?;
         }
-        if !items.is_empty() {
-            sections.push(ContextSection {
-                name: "evidence".into(),
-                items,
-            });
-        }
+        push_sec("evidence", items);
     }
-
     let distill_suggestions = if req.include_distill_suggestions {
         detect_distill_suggestions(db)?
     } else {
@@ -412,12 +380,12 @@ fn detect_distill_suggestions(db: &Database) -> Result<Vec<DistillSuggestion>> {
 }
 
 fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextItem> {
-    let citations = db
+    let evidence_citations = db
         .knowledge_evidence_links(&card.id)
         .map_err(ContextError::LoadCard)?
         .into_iter()
         .map(|link| {
-            let sf = db
+            let source_file = db
                 .get_drawer(&link.evidence_drawer_id)
                 .map_err(ContextError::LoadDrawer)?
                 .and_then(|d| d.source_file)
@@ -425,7 +393,7 @@ fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextI
             Ok(ContextEvidenceCitation {
                 evidence_drawer_id: link.evidence_drawer_id,
                 role: link.role,
-                source_file: sf,
+                source_file,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -440,6 +408,6 @@ fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextI
         anchor_id: card.anchor_id,
         parent_anchor_id: card.parent_anchor_id,
         trigger_hints: card.trigger_hints,
-        evidence_citations: citations,
+        evidence_citations,
     })
 }

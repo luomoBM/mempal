@@ -4,6 +4,7 @@ use crate::core::{
     utils::{current_timestamp, current_unix_secs},
 };
 use crate::cowork::peek::days_to_ymd;
+use crate::dto;
 use crate::embed::Embedder;
 use crate::ingest::{
     IngestError, IngestStats, LOCK_TIMEOUT, err_ctx, lock, mempal_home_from_db,
@@ -22,10 +23,9 @@ pub struct DiaryRollupOptions<'a> {
     pub importance: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiaryRollupOutcome {
-    pub drawer_id: String,
-    pub stats: IngestStats,
+dto! {
+    #[derive(PartialEq, Eq)]
+    struct DiaryRollupOutcome { drawer_id: String, stats: IngestStats }
 }
 
 pub struct PreparedDiaryRollup {
@@ -82,11 +82,8 @@ pub fn prepare_diary_rollup(
     opts: DiaryRollupOptions<'_>,
 ) -> Result<PreparedDiaryRollup, IngestError> {
     let (room, day, drawer_id, mut stats) = validate_target(wing, opts)?;
-    let guard = lock::acquire_source_lock(
-        &mempal_home_from_db(db),
-        &format!("diary_rollup_{room}_{day}"),
-        LOCK_TIMEOUT,
-    )?;
+    let key = format!("diary_rollup_{room}_{day}");
+    let guard = lock::acquire_source_lock(&mempal_home_from_db(db), &key, LOCK_TIMEOUT)?;
     stats.lock_wait_ms = Some(guard.wait_duration().as_millis() as u64);
     let merged = match db
         .get_drawer(&drawer_id)
@@ -118,7 +115,7 @@ pub fn commit_prepared_diary_rollup(
     p: PreparedDiaryRollup,
     vector: &[f32],
 ) -> Result<DiaryRollupOutcome, IngestError> {
-    let mut drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+    let base = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
         id: p.drawer_id.clone(),
         content: p.content,
         wing: DIARY_ROLLUP_WING.into(),
@@ -129,13 +126,16 @@ pub fn commit_prepared_diary_rollup(
         chunk_index: Some(0),
         importance: p.importance,
     });
-    drawer.normalize_version = CURRENT_NORMALIZE_VERSION;
-    drawer.domain = MemoryDomain::Agent;
-    drawer.field = "diary".into();
-    drawer.anchor_kind = AnchorKind::Repo;
-    drawer.anchor_id = "repo://agent-diary".into();
-    drawer.parent_anchor_id = None;
-    drawer.provenance = Some(Provenance::Runtime);
+    let drawer = Drawer {
+        normalize_version: CURRENT_NORMALIZE_VERSION,
+        domain: MemoryDomain::Agent,
+        field: "diary".into(),
+        anchor_kind: AnchorKind::Repo,
+        anchor_id: "repo://agent-diary".into(),
+        parent_anchor_id: None,
+        provenance: Some(Provenance::Runtime),
+        ..base
+    };
     db.upsert_drawer_and_replace_vector(&drawer, vector)
         .map_err(err_ctx(format!("failed to insert drawer {}", p.drawer_id)))?;
     Ok(DiaryRollupOutcome {
@@ -156,13 +156,14 @@ pub async fn ingest_diary_rollup<E: Embedder + ?Sized>(
         return Ok(DiaryRollupOutcome { drawer_id, stats });
     }
     let p = prepare_diary_rollup(db, content, wing, opts)?;
+    let ctx = format!(
+        "failed to embed chunks from agent-diary://rollup/{}/{}",
+        p.room, p.day
+    );
     let vec = embedder
         .embed(&[p.content.as_str()])
         .await
-        .map_err(err_ctx(format!(
-            "failed to embed chunks from agent-diary://rollup/{}/{}",
-            p.room, p.day
-        )))?
+        .map_err(err_ctx(ctx))?
         .into_iter()
         .next()
         .ok_or_else(|| {

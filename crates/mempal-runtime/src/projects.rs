@@ -5,44 +5,30 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Serialize;
 
 use crate::core::db::{Database, DbError};
+use crate::dto;
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ProjectSummary {
-    pub wing: String,
-    pub path: Option<String>,
-    pub last_activity: String,
-    pub total: i64,
-    pub evidence: i64,
-    pub knowledge: i64,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ResumeEvidence {
-    pub drawer_id: String,
-    pub source_file: Option<String>,
-    pub snippet: String,
-    pub added_at: String,
-    pub importance: i64,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ResumeCandidate {
-    pub drawer_id: String,
-    pub statement: Option<String>,
-    pub tier: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ResumePack {
-    pub wing: String,
-    pub path: Option<String>,
-    pub last_activity: String,
-    pub total: i64,
-    pub evidence: i64,
-    pub knowledge: i64,
-    pub recent_evidence: Vec<ResumeEvidence>,
-    pub in_flight: Vec<ResumeCandidate>,
-    pub next_step: String,
+dto! {
+    #[derive(Serialize, JsonSchema)]
+    struct ProjectSummary {
+        wing: String, path: Option<String>, last_activity: String,
+        total: i64, evidence: i64, knowledge: i64,
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct ResumeEvidence {
+        drawer_id: String, source_file: Option<String>, snippet: String,
+        added_at: String, importance: i64,
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct ResumeCandidate {
+        drawer_id: String, statement: Option<String>, tier: Option<String>,
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct ResumePack {
+        wing: String, path: Option<String>, last_activity: String,
+        total: i64, evidence: i64, knowledge: i64,
+        recent_evidence: Vec<ResumeEvidence>, in_flight: Vec<ResumeCandidate>,
+        next_step: String,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

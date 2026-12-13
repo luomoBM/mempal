@@ -5,6 +5,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
 use crate::core::db::CURRENT_SCHEMA_VERSION;
+use crate::dto;
 
 pub const REQUIRED_MCP_TOOLS: &[&str] = &[
     "mempal_search",
@@ -15,81 +16,26 @@ pub const REQUIRED_MCP_TOOLS: &[&str] = &[
     "mempal_admin",
 ];
 pub const CONTEXT_MODES: &[&str] = &["pack", "brief"];
-pub const KNOWLEDGE_ACTIONS: &[&str] = &[
-    "distill",
-    "gate",
-    "policy",
-    "promote",
-    "demote",
-    "publish_anchor",
-    "card_list",
-    "card_get",
-    "card_retrieve",
-    "card_events",
-    "card_gate",
-    "card_promote",
-    "card_demote",
-];
-pub const GRAPH_ACTIONS: &[&str] = &[
-    "kg_add",
-    "kg_query",
-    "kg_invalidate",
-    "kg_timeline",
-    "kg_stats",
-    "tunnel_discover",
-    "tunnel_list",
-    "tunnel_add",
-    "tunnel_delete",
-    "tunnel_follow",
-    "fact_check",
-];
 pub const ADMIN_ACTIONS: &[&str] = &["status", "doctor", "delete"];
-pub const PHASE3_ACTIONS: &[&str] = &[
-    "guidance",
-    "instrumentation_policy",
-    "prepare_record",
-    "capture",
-    "evaluator_advise",
-    "default_proposal",
-    "rollback_control",
-    "check_record",
-    "record_checked",
-    "review",
-    "readiness",
-    "analytics",
-    "record",
-    "list",
-    "stats",
-    "gate",
-    "research_validate_plan",
-    "research_ingest_plan",
-];
 pub const COWORK_ACTIONS: &[&str] = &["peek_partner", "session_peek", "push"];
 
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorReport {
-    pub current_version: String,
-    pub supported_schema_version: u32,
-    pub db: DoctorDbReport,
-    pub install: DoctorInstallReport,
-    pub warnings: Vec<String>,
-    pub recommendations: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorDbReport {
-    pub path: String,
-    pub exists: bool,
-    pub schema_version: Option<u32>,
-    pub compatible: bool,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorInstallReport {
-    pub current_exe: Option<String>,
-    pub path_mempal: Option<String>,
-    pub path_matches_current_exe: Option<bool>,
+dto! {
+    #[derive(Serialize)]
+    struct DoctorReport {
+        current_version: String, supported_schema_version: u32,
+        db: DoctorDbReport, install: DoctorInstallReport,
+        warnings: Vec<String>, recommendations: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct DoctorDbReport {
+        path: String, exists: bool, schema_version: Option<u32>,
+        compatible: bool, error: Option<String>,
+    }
+    #[derive(Serialize)]
+    struct DoctorInstallReport {
+        current_exe: Option<String>, path_mempal: Option<String>,
+        path_matches_current_exe: Option<bool>,
+    }
 }
 
 pub fn build_doctor_report(db_path: &Path) -> DoctorReport {
@@ -100,14 +46,11 @@ pub fn build_doctor_report(db_path: &Path) -> DoctorReport {
             .map(|d| d.join("mempal"))
             .find(|c| c.is_file())
     });
-    let path_matches_current_exe =
-        current_exe
-            .as_deref()
-            .zip(path_mempal.as_deref())
-            .map(|(l, r)| {
-                l.canonicalize().unwrap_or_else(|_| l.to_path_buf())
-                    == r.canonicalize().unwrap_or_else(|_| r.to_path_buf())
-            });
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let path_matches_current_exe = current_exe
+        .as_deref()
+        .zip(path_mempal.as_deref())
+        .map(|(l, r)| canon(l) == canon(r));
     let install = DoctorInstallReport {
         current_exe: current_exe.map(|p| p.display().to_string()),
         path_mempal: path_mempal.map(|p| p.display().to_string()),

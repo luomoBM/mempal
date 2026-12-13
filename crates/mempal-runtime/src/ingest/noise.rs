@@ -17,20 +17,18 @@ pub fn strip_codex_rollout_noise(content: &str) -> String {
 }
 
 fn strip_marker_blocks(content: &str, tags: &[&str]) -> String {
-    let markers: Vec<(String, String)> = tags
+    let markers: Vec<_> = tags
         .iter()
         .map(|t| (format!("<{t}>"), format!("</{t}>")))
         .collect();
-    let mut out = String::with_capacity(content.len());
-    let (mut in_code, mut skipping) = (false, None::<usize>);
+    let (mut out, mut in_code, mut skipping) =
+        (String::with_capacity(content.len()), false, None::<usize>);
     for line in content.split_inclusive('\n') {
-        let no_nl = line.strip_suffix('\n').unwrap_or(line);
-        if skipping.is_none() && no_nl.trim_start().starts_with("```") {
+        let fence = skipping.is_none() && line.trim_start().starts_with("```");
+        if fence {
             in_code = !in_code;
-            out.push_str(line);
-            continue;
         }
-        if in_code {
+        if fence || in_code {
             out.push_str(line);
             continue;
         }
@@ -42,12 +40,12 @@ fn strip_marker_blocks(content: &str, tags: &[&str]) -> String {
                 rem = &rem[end + close.len()..];
                 skipping = None;
             }
-            let Some((start, idx)) = markers
+            let next = markers
                 .iter()
                 .enumerate()
                 .filter_map(|(i, (o, _))| rem.find(o.as_str()).map(|p| (p, i)))
-                .min()
-            else {
+                .min();
+            let Some((start, idx)) = next else {
                 out.push_str(rem);
                 break;
             };
@@ -66,36 +64,37 @@ fn strip_marker_blocks(content: &str, tags: &[&str]) -> String {
 }
 
 fn strip_noise_lines(content: &str, claude: bool) -> String {
-    let mut out = String::with_capacity(content.len());
-    let (mut in_code, mut banner) = (false, false);
+    let (mut out, mut in_code, mut banner) = (String::with_capacity(content.len()), false, false);
     for line in content.split_inclusive('\n') {
-        let no_nl = line.strip_suffix('\n').unwrap_or(line);
-        let t = no_nl.trim();
-        if no_nl.trim_start().starts_with("```") {
+        let t = line.strip_suffix('\n').unwrap_or(line).trim();
+        let fence = line.trim_start().starts_with("```");
+        if fence {
             in_code = !in_code;
-            out.push_str(line);
-            continue;
         }
-        if in_code {
+        if fence || in_code {
             out.push_str(line);
-            continue;
-        }
-        if banner {
+        } else if banner {
             banner = !t.is_empty();
-            continue;
-        }
-        if claude
-            && matches!(t, s if s.starts_with("=== DORA SKILLS LOADED ===") || s.starts_with("=== RUST SKILLS Loaded ==="))
+        } else if claude
+            && (t.starts_with("=== DORA SKILLS LOADED ===")
+                || t.starts_with("=== RUST SKILLS Loaded ==="))
         {
             banner = true;
-            continue;
-        }
-        let drop = (claude
-            && ((t.starts_with("<command-name>") && t.ends_with("</command-name>"))
-                || matches!(serde_json::from_str::<Value>(t), Ok(Value::Array(items)) if !items.is_empty() && items.iter().all(|i| i.get("type").and_then(Value::as_str) == Some("tool_use_id")))))
-            || (t.starts_with("[session ") && (t.ends_with(" started]") || t.ends_with(" ended]")));
-        if !drop {
-            out.push_str(line);
+        } else {
+            let is_tool_ids = |s: &str| {
+                matches!(
+                    serde_json::from_str::<Value>(s),
+                    Ok(Value::Array(items)) if !items.is_empty() && items.iter().all(|i| i.get("type").and_then(Value::as_str) == Some("tool_use_id"))
+                )
+            };
+            let drop = (claude
+                && ((t.starts_with("<command-name>") && t.ends_with("</command-name>"))
+                    || is_tool_ids(t)))
+                || (t.starts_with("[session ")
+                    && (t.ends_with(" started]") || t.ends_with(" ended]")));
+            if !drop {
+                out.push_str(line);
+            }
         }
     }
     out

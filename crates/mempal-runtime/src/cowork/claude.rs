@@ -1,6 +1,6 @@
 //! Claude Code session reader.
 
-use crate::cowork::peek::{PeekError, PeekMessage, parse_session_jsonl};
+use crate::cowork::peek::{PeekError, PeekMessage, make_peek_msg, parse_session_jsonl};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,15 +54,7 @@ fn extract_message(val: &Value) -> Option<PeekMessage> {
             .join("\n"),
         _ => return None,
     };
-    (!text.is_empty()).then(|| PeekMessage {
-        role: role.into(),
-        at: val
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .into(),
-        text,
-    })
+    make_peek_msg(val, role, text)
 }
 
 #[cfg(test)]

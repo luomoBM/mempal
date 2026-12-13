@@ -22,3 +22,12 @@ pub mod longmemeval;
 pub mod path_filter;
 pub mod projects;
 pub mod search;
+
+macro_rules! dto {
+    ($($(#[$meta:meta])* struct $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? })+) => {$(
+        #[derive(Debug, Clone)]
+        $(#[$meta])*
+        pub struct $name { $($(#[$fmeta])* pub $field: $ty,)* }
+    )+};
+}
+pub(crate) use dto;

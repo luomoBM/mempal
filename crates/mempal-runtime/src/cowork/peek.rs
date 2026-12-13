@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::cowork::claude::{claude_project_dir, latest_session_file, parse_jsonl_messages};
 use crate::cowork::codex::{find_latest_session_for_cwd, parse_codex_jsonl};
+use crate::dto;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,31 +53,18 @@ impl Tool {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PeekRequest {
-    pub tool: Tool,
-    pub limit: usize,
-    pub since: Option<String>,
-    pub cwd: PathBuf,
-    pub caller_tool: Option<Tool>,
-    pub home_override: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeekMessage {
-    pub role: String,
-    pub at: String,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeekResponse {
-    pub partner_tool: Tool,
-    pub session_path: Option<String>,
-    pub session_mtime: Option<String>,
-    pub partner_active: bool,
-    pub messages: Vec<PeekMessage>,
-    pub truncated: bool,
+dto! {
+    struct PeekRequest {
+        tool: Tool, limit: usize, since: Option<String>, cwd: PathBuf,
+        caller_tool: Option<Tool>, home_override: Option<PathBuf>,
+    }
+    #[derive(Serialize, Deserialize)]
+    struct PeekMessage { role: String, at: String, text: String }
+    #[derive(Serialize, Deserialize)]
+    struct PeekResponse {
+        partner_tool: Tool, session_path: Option<String>, session_mtime: Option<String>,
+        partner_active: bool, messages: Vec<PeekMessage>, truncated: bool,
+    }
 }
 
 #[derive(Debug, Error)]
@@ -149,13 +137,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
+    if b.len() < 20 || [b[4], b[7], b[10], b[13], b[16]] != *b"--T::" {
         return None;
     }
     let u = |a, e| s.get(a..e)?.parse::<u32>().ok();
@@ -197,6 +179,18 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
         .then_some(days * 86400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64 - off)
 }
 
+pub(crate) fn make_peek_msg(val: &Value, role: &str, text: String) -> Option<PeekMessage> {
+    (!text.is_empty()).then(|| PeekMessage {
+        role: role.into(),
+        at: val
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
+        text,
+    })
+}
+
 pub(crate) fn parse_session_jsonl(
     path: &Path,
     since: Option<&str>,
@@ -234,11 +228,16 @@ pub fn peek_partner(req: PeekRequest) -> Result<PeekResponse, PeekError> {
             .map(PathBuf::from)
             .ok_or_else(|| PeekError::Parse("HOME environment variable not set".into()))
     })?;
-    let found = match target {
-        Tool::Claude => latest_session_file(&claude_project_dir(&home, &req.cwd)),
-        Tool::Codex => {
-            find_latest_session_for_cwd(&home.join(".codex/sessions"), &req.cwd.to_string_lossy())?
-        }
+    type ParseFn = fn(&Path, Option<&str>, usize) -> Result<(Vec<PeekMessage>, bool), PeekError>;
+    let (found, parse): (Option<(PathBuf, SystemTime)>, ParseFn) = match target {
+        Tool::Claude => (
+            latest_session_file(&claude_project_dir(&home, &req.cwd)),
+            parse_jsonl_messages,
+        ),
+        Tool::Codex => (
+            find_latest_session_for_cwd(&home.join(".codex/sessions"), &req.cwd.to_string_lossy())?,
+            parse_codex_jsonl,
+        ),
         Tool::Auto => unreachable!(),
     };
     let Some((path, mtime)) = found else {
@@ -251,11 +250,7 @@ pub fn peek_partner(req: PeekRequest) -> Result<PeekResponse, PeekError> {
             truncated: false,
         });
     };
-    let (messages, truncated) = match target {
-        Tool::Claude => parse_jsonl_messages(&path, req.since.as_deref(), req.limit)?,
-        Tool::Codex => parse_codex_jsonl(&path, req.since.as_deref(), req.limit)?,
-        Tool::Auto => unreachable!(),
-    };
+    let (messages, truncated) = parse(&path, req.since.as_deref(), req.limit)?;
     Ok(PeekResponse {
         partner_tool: target,
         session_path: Some(path.to_string_lossy().into_owned()),

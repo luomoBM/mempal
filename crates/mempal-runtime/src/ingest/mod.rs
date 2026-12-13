@@ -16,6 +16,7 @@ use crate::core::{
     types::{BootstrapEvidenceArgs, Drawer, SourceType},
     utils::{build_bootstrap_evidence_drawer_id, current_timestamp, route_room_from_taxonomy},
 };
+use crate::dto;
 use crate::embed::Embedder;
 use crate::ingest::{
     chunk::{chunk_conversation, chunk_text},
@@ -35,13 +36,12 @@ fn mempal_home_from_db(db: &Database) -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IngestStats {
-    pub files: usize,
-    pub chunks: usize,
-    pub skipped: usize,
-    pub noise_bytes_stripped: Option<u64>,
-    pub lock_wait_ms: Option<u64>,
+dto! {
+    #[derive(Copy, Default, PartialEq, Eq)]
+    struct IngestStats {
+        files: usize, chunks: usize, skipped: usize,
+        noise_bytes_stripped: Option<u64>, lock_wait_ms: Option<u64>,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,9 +114,10 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
     wing: &str,
     opts: IngestOptions<'_>,
 ) -> Result<IngestStats> {
+    let pdisp = path.display();
     let bytes = tokio::fs::read(path)
         .await
-        .map_err(err_ctx(format!("failed to read {}", path.display())))?;
+        .map_err(err_ctx(format!("failed to read {pdisp}")))?;
     let mut stats = IngestStats {
         files: 1,
         ..Default::default()
@@ -126,14 +127,11 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
         return Ok(stats);
     }
     let format = detect_format(&content);
-    let norm = normalize_content_with_options(
-        &content,
-        format,
-        NormalizeOptions {
-            strip_noise: !opts.no_strip_noise,
-        },
-    )
-    .map_err(err_ctx(format!("failed to normalize {}", path.display())))?;
+    let nopts = NormalizeOptions {
+        strip_noise: !opts.no_strip_noise,
+    };
+    let norm = normalize_content_with_options(&content, format, nopts)
+        .map_err(err_ctx(format!("failed to normalize {pdisp}")))?;
 
     if opts.diary_rollup {
         let ro = diary::DiaryRollupOptions {
@@ -168,21 +166,18 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
         .source_file_override
         .map(str::to_string)
         .unwrap_or_else(|| normalize_source_file(path, opts.source_root));
-    let _lock = (!opts.dry_run)
-        .then(|| {
-            let g = lock::acquire_source_lock(
-                &mempal_home_from_db(db),
-                &lock::source_key(Path::new(&source_file)),
-                LOCK_TIMEOUT,
-            )?;
-            stats.lock_wait_ms = Some(g.wait_duration().as_millis() as u64);
-            Ok::<_, IngestError>(g)
-        })
-        .transpose()?;
-
-    let source_type = match format {
-        Format::PlainText => SourceType::Project,
-        _ => SourceType::Conversation,
+    let _lock = if opts.dry_run {
+        None
+    } else {
+        let key = lock::source_key(Path::new(&source_file));
+        let g = lock::acquire_source_lock(&mempal_home_from_db(db), &key, LOCK_TIMEOUT)?;
+        stats.lock_wait_ms = Some(g.wait_duration().as_millis() as u64);
+        Some(g)
+    };
+    let source_type = if format == Format::PlainText {
+        SourceType::Project
+    } else {
+        SourceType::Conversation
     };
     let replacing = opts.replace_existing_source && !opts.dry_run;
     let (mut pending, mut seen) = (Vec::new(), HashSet::new());
@@ -202,9 +197,7 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
                     .map_err(err_ctx(format!("failed to check drawer {id}")))?)
         {
             stats.skipped += 1;
-            continue;
-        }
-        if opts.dry_run {
+        } else if opts.dry_run {
             stats.chunks += 1;
         } else {
             pending.push((idx, chunk.as_str(), id));
@@ -215,10 +208,10 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
     }
 
     let refs: Vec<&str> = pending.iter().map(|(_, c, _)| *c).collect();
-    let vectors = embedder.embed(&refs).await.map_err(err_ctx(format!(
-        "failed to embed chunks from {}",
-        path.display()
-    )))?;
+    let vectors = embedder
+        .embed(&refs)
+        .await
+        .map_err(err_ctx(format!("failed to embed chunks from {pdisp}")))?;
     if vectors.len() != pending.len() {
         return Err(IngestError::EmbeddingCountMismatch {
             path: path.to_path_buf(),
@@ -227,7 +220,8 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
         });
     }
 
-    let insert_rows = |db: &Database, s: &mut IngestStats| -> Result<()> {
+    let insert_rows = |db: &Database| -> Result<(usize, usize)> {
+        let (mut ch, mut sk) = (0, 0);
         for ((idx, chunk, id), vec) in pending.iter().zip(&vectors) {
             let mut drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
                 id: id.clone(),
@@ -247,21 +241,20 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
             {
                 db.insert_vector(id, vec)
                     .map_err(err_ctx(format!("failed to insert vector for {id}")))?;
-                s.chunks += 1;
+                ch += 1;
             } else if replacing {
                 return Err(IngestError::ReplacementDrawerCollision {
                     drawer_id: drawer.id,
                 });
             } else {
-                s.skipped += 1;
+                sk += 1;
             }
         }
-        Ok(())
+        Ok((ch, sk))
     };
 
-    let mut delta = IngestStats::default();
-    if replacing {
-        db.with_immediate_transaction(|db| -> Result<()> {
+    let (ch, sk) = if replacing {
+        db.with_immediate_transaction(|db| -> Result<(usize, usize)> {
             let res = if opts.replace_across_rooms {
                 db.replace_active_source_drawers_across_rooms_in_txn(&source_file, wing)
             } else {
@@ -270,13 +263,13 @@ pub async fn ingest_file_with_options<E: Embedder + ?Sized>(
             res.map_err(err_ctx(format!(
                 "failed to replace source drawers for {source_file}"
             )))?;
-            insert_rows(db, &mut delta)
-        })?;
+            insert_rows(db)
+        })?
     } else {
-        insert_rows(db, &mut delta)?;
-    }
-    stats.chunks += delta.chunks;
-    stats.skipped += delta.skipped;
+        insert_rows(db)?
+    };
+    stats.chunks += ch;
+    stats.skipped += sk;
     Ok(stats)
 }
 
@@ -319,18 +312,19 @@ fn should_skip_file(path: &Path, filter: &ProjectPathFilterOptions) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    let is_custom = filter
+        .custom_ignore_files
+        .iter()
+        .any(|c| path == c || path.canonicalize().ok().as_ref() == c.canonicalize().ok().as_ref());
     if matches!(name, ".DS_Store" | ".gitignore" | ".mempalignore")
         || name.starts_with("._")
-        || filter.custom_ignore_files.iter().any(|c| {
-            path == c || path.canonicalize().ok().as_ref() == c.canonicalize().ok().as_ref()
-        })
+        || is_custom
     {
         return true;
     }
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        let low = e.to_ascii_lowercase();
-        BINARY_EXTS.split('|').any(|b| b == low)
-    })
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| BINARY_EXTS.split('|').any(|b| b.eq_ignore_ascii_case(e)))
 }
 
 fn normalize_source_file(path: &Path, source_root: Option<&Path>) -> String {

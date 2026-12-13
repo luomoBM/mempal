@@ -6,40 +6,29 @@ use serde::Serialize;
 use crate::core::{
     anchor,
     db::Database,
-    slugs::{parse_domain, status_slug, tier_slug},
     types::{
         AnchorKind, BootstrapIdentityParts, Drawer, KnowledgeStatus, KnowledgeTier, MemoryDomain,
         MemoryKind, SourceType, TriggerHints,
     },
-    utils::{build_bootstrap_drawer_id_from_parts, current_timestamp, knowledge_source_file},
+    utils::{
+        build_bootstrap_drawer_id_from_parts, current_timestamp, knowledge_source_file,
+        trim_non_empty,
+    },
 };
+use crate::dto;
 use crate::ingest::normalize::CURRENT_NORMALIZE_VERSION;
 use crate::knowledge_gate::{append_audit_entry, validate_evidence_refs};
 
-#[derive(Debug, Clone)]
-pub struct DistillRequest {
-    pub statement: String,
-    pub content: String,
-    pub tier: String,
-    pub supporting_refs: Vec<String>,
-    pub wing: String,
-    pub room: String,
-    pub domain: String,
-    pub field: String,
-    pub cwd: Option<PathBuf>,
-    pub scope_constraints: Option<String>,
-    pub counterexample_refs: Vec<String>,
-    pub teaching_refs: Vec<String>,
-    pub trigger_hints: Option<TriggerHints>,
-    pub importance: i32,
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DistillOutcome {
-    pub drawer_id: String,
-    pub created: bool,
-    pub dry_run: bool,
+dto! {
+    struct DistillRequest {
+        statement: String, content: String, tier: String, supporting_refs: Vec<String>,
+        wing: String, room: String, domain: String, field: String, cwd: Option<PathBuf>,
+        scope_constraints: Option<String>, counterexample_refs: Vec<String>,
+        teaching_refs: Vec<String>, trigger_hints: Option<TriggerHints>,
+        importance: i32, dry_run: bool,
+    }
+    #[derive(Serialize)]
+    struct DistillOutcome { drawer_id: String, created: bool, dry_run: bool }
 }
 
 #[derive(Debug, Clone)]
@@ -65,12 +54,15 @@ pub fn prepare_distill(db: &Database, req: DistillRequest) -> Result<DistillPlan
             .then(|| t.to_string())
             .ok_or_else(|| anyhow!("{name} must not be empty"))
     };
-    let statement = trim_req(&req.statement, "statement")?;
-    let content = trim_req(&req.content, "content")?;
-    let wing = trim_req(&req.wing, "wing")?;
-    let room = trim_req(&req.room, "room")?;
-    let field = trim_req(&req.field, "field")?;
-    let domain = parse_domain(&req.domain).map_err(|e| anyhow!(e))?;
+    let (statement, content, wing, room, field) = (
+        trim_req(&req.statement, "statement")?,
+        trim_req(&req.content, "content")?,
+        trim_req(&req.wing, "wing")?,
+        trim_req(&req.room, "room")?,
+        trim_req(&req.field, "field")?,
+    );
+    let dom = req.domain.trim();
+    let domain = MemoryDomain::parse(dom).ok_or_else(|| anyhow!("unsupported domain: {dom}"))?;
     let tier = match req.tier.trim() {
         "dao_ren" => KnowledgeTier::DaoRen,
         "qi" => KnowledgeTier::Qi,
@@ -79,9 +71,11 @@ pub fn prepare_distill(db: &Database, req: DistillRequest) -> Result<DistillPlan
     };
     let status = KnowledgeStatus::Candidate;
 
-    let supporting_refs = non_empty(&req.supporting_refs);
-    let counterexample_refs = non_empty(&req.counterexample_refs);
-    let teaching_refs = non_empty(&req.teaching_refs);
+    let (supporting_refs, counterexample_refs, teaching_refs) = (
+        trim_non_empty(&req.supporting_refs),
+        trim_non_empty(&req.counterexample_refs),
+        trim_non_empty(&req.teaching_refs),
+    );
     for (refs, label, empty_err) in [
         (
             &supporting_refs,
@@ -102,9 +96,9 @@ pub fn prepare_distill(db: &Database, req: DistillRequest) -> Result<DistillPlan
         .map(str::to_string);
     let trigger_hints = req.trigger_hints.and_then(|h| {
         let (intent_tags, workflow_bias, tool_needs) = (
-            non_empty(&h.intent_tags),
-            non_empty(&h.workflow_bias),
-            non_empty(&h.tool_needs),
+            trim_non_empty(&h.intent_tags),
+            trim_non_empty(&h.workflow_bias),
+            trim_non_empty(&h.tool_needs),
         );
         (!(intent_tags.is_empty() && workflow_bias.is_empty() && tool_needs.is_empty())).then_some(
             TriggerHints {
@@ -199,8 +193,11 @@ pub fn commit_distill(
         .context("failed to insert distilled knowledge vector")?;
     let details = serde_json::json!({
         "drawer_id": prepared.drawer_id, "statement": d.statement,
-        "tier": d.tier.as_ref().map(tier_slug), "status": d.status.as_ref().map(status_slug),
-        "supporting_refs": d.supporting_refs, "counterexample_refs": d.counterexample_refs, "teaching_refs": d.teaching_refs,
+        "tier": d.tier.as_ref().map(KnowledgeTier::as_str),
+        "status": d.status.as_ref().map(KnowledgeStatus::as_str),
+        "supporting_refs": d.supporting_refs,
+        "counterexample_refs": d.counterexample_refs,
+        "teaching_refs": d.teaching_refs,
     });
     append_audit_entry(db, "ts", "knowledge_distill", &details)
         .context("failed to append audit log")?;
@@ -209,15 +206,6 @@ pub fn commit_distill(
         created: true,
         dry_run: false,
     })
-}
-
-fn non_empty(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 fn distill_anchor(domain: &MemoryDomain, cwd: Option<&Path>) -> Result<anchor::DerivedAnchor> {

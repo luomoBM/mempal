@@ -3,9 +3,11 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+use crate::core::utils::current_unix_nanos;
 
 #[derive(Debug, Error)]
 pub enum LockError {
@@ -24,16 +26,12 @@ pub enum LockError {
 #[derive(Debug)]
 pub struct IngestLock {
     _file: File,
-    path: PathBuf,
     wait: Duration,
 }
 
 impl IngestLock {
     pub fn wait_duration(&self) -> Duration {
         self.wait
-    }
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 
@@ -52,12 +50,13 @@ pub fn acquire_source_lock(
     if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
         return Err(LockError::InvalidSourceKey(key.into()));
     }
+    let io_err = |p: &Path| {
+        let path = p.to_path_buf();
+        move |source| LockError::Io { path, source }
+    };
     let dir = mempal_home.join("locks");
     if !dir.exists() {
-        std::fs::create_dir_all(&dir).map_err(|source| LockError::Io {
-            path: dir.clone(),
-            source,
-        })?;
+        std::fs::create_dir_all(&dir).map_err(io_err(&dir))?;
     }
     let path = dir.join(format!("{key}.lock"));
     let file = OpenOptions::new()
@@ -66,17 +65,13 @@ pub fn acquire_source_lock(
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|source| LockError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        .map_err(io_err(&path))?;
     let start = Instant::now();
     loop {
         match try_lock_exclusive(&file) {
             Ok(()) => {
                 return Ok(IngestLock {
                     _file: file,
-                    path,
                     wait: start.elapsed(),
                 });
             }
@@ -84,9 +79,7 @@ pub fn acquire_source_lock(
                 if start.elapsed() >= timeout {
                     return Err(LockError::Timeout { path, timeout });
                 }
-                let jitter = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| u64::from(d.subsec_nanos()) % 30);
+                let jitter = (current_unix_nanos() % 30) as u64;
                 std::thread::sleep(Duration::from_millis(50 + jitter));
             }
             Err(LockAcquire::Io(source)) => return Err(LockError::Io { path, source }),

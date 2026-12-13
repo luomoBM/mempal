@@ -7,14 +7,14 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::peek::Tool;
 use super::receipts::{
     EVENT_QUEUED, ReceiptEvent, acquire_receipts_lock, append_event_assuming_locked,
     load_events_with_completeness,
 };
-use crate::core::utils::hashed_id;
+use crate::core::utils::{current_unix_nanos, hashed_id};
+use crate::dto;
 
 pub const MAX_MESSAGE_SIZE: usize = 8 * 1024;
 pub const MAX_PENDING_MESSAGES: usize = 16;
@@ -45,24 +45,15 @@ pub enum InboxError {
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InboxMessage {
-    pub pushed_at: String,
-    pub from: String,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PushOutcome {
-    pub inbox_path: PathBuf,
-    pub inbox_size_after: u64,
-    pub message_id: String,
+dto! {
+    #[derive(Serialize, Deserialize)]
+    struct InboxMessage {
+        pushed_at: String, from: String, content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] message_id: Option<String>,
+    }
+    struct PushOutcome { inbox_path: PathBuf, inbox_size_after: u64, message_id: String }
 }
 
 #[must_use]
@@ -103,25 +94,21 @@ pub fn push_from_client_with_receipt(
     let base_id = build_message_id(&pushed_at, &from, &content);
     let (used_ids, complete) = collect_used_message_ids(home, cwd);
     let message_id = if guard.is_some() && cfg!(unix) && complete {
-        let mut id = base_id.clone();
-        for suffix in 2usize.. {
-            if !used_ids.contains(&id) {
-                break;
-            }
-            id = format!("{base_id}-{suffix}");
-        }
-        id
+        std::iter::once(base_id.clone())
+            .chain((2usize..).map(|n| format!("{base_id}-{n}")))
+            .find(|id| !used_ids.contains(id))
+            .unwrap_or(base_id)
     } else {
-        loop {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
+        std::iter::repeat_with(|| {
             let seq = UNLOCKED_MESSAGE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let id = format!("{base_id}-u{:x}-{nanos:x}-{seq:x}", std::process::id());
-            if !used_ids.contains(&id) {
-                break id;
-            }
-        }
+            format!(
+                "{base_id}-u{:x}-{:x}-{seq:x}",
+                std::process::id(),
+                current_unix_nanos()
+            )
+        })
+        .find(|id| !used_ids.contains(id))
+        .unwrap_or(base_id)
     };
     let (inbox_path, inbox_size_after) = push_raw(
         home,
@@ -189,24 +176,18 @@ fn sanitize_caller_label(raw: &str) -> String {
 
 fn collect_used_message_ids(home: &Path, cwd: &Path) -> (HashSet<String>, bool) {
     let mut used = HashSet::new();
-    let mut complete = match load_events_with_completeness(home, cwd) {
-        Ok((evs, ok)) => {
-            used.extend(evs.into_iter().filter_map(|e| e.message_id));
-            ok
-        }
-        Err(_) => false,
-    };
+    let mut complete = load_events_with_completeness(home, cwd).is_ok_and(|(evs, ok)| {
+        used.extend(evs.into_iter().filter_map(|e| e.message_id));
+        ok
+    });
     for target in [Tool::Claude, Tool::Codex] {
-        match inbox_path(home, target, cwd)
+        complete &= inbox_path(home, target, cwd)
             .ok()
             .and_then(|p| read_jsonl_tolerant::<InboxMessage>(&p).ok())
-        {
-            Some((msgs, ok)) => {
+            .is_some_and(|(msgs, ok)| {
                 used.extend(msgs.into_iter().filter_map(|m| m.message_id));
-                complete &= ok;
-            }
-            None => complete = false,
-        }
+                ok
+            });
     }
     (used, complete)
 }
@@ -257,12 +238,16 @@ pub fn push(
     push_raw(home, &from, target, cwd, content, pushed_at, None)
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, std::io::Error> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, std::io::Error> {
     match fs::read_to_string(path) {
         Ok(c) => Ok(Some(c)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+pub(crate) fn non_empty_lines(raw: &str) -> impl Iterator<Item = &str> {
+    raw.lines().map(str::trim).filter(|l| !l.is_empty())
 }
 
 pub(crate) fn read_jsonl_tolerant<T: DeserializeOwned>(
@@ -272,7 +257,7 @@ pub(crate) fn read_jsonl_tolerant<T: DeserializeOwned>(
         return Ok((Vec::new(), true));
     };
     let (mut items, mut complete) = (Vec::new(), true);
-    for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in non_empty_lines(&content) {
         match serde_json::from_str::<T>(line) {
             Ok(item) => items.push(item),
             Err(_) => complete = false,
@@ -288,7 +273,7 @@ pub(crate) fn read_inbox_stats(
         return Ok((0, 0, Vec::new()));
     };
     let (mut count, mut preview) = (0, Vec::new());
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in non_empty_lines(&raw) {
         count += 1;
         if preview.len() < 3
             && let Ok(msg) = serde_json::from_str::<InboxMessage>(line)
@@ -333,10 +318,7 @@ pub(crate) fn drain_jsonl_file(
         Err(e) => return Err(e),
     }
     let raw = fs::read_to_string(&draining)?;
-    let msgs = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
+    let msgs = non_empty_lines(&raw)
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
     let _ = fs::remove_file(&draining);

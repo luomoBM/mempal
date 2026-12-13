@@ -4,15 +4,24 @@ use std::{env, fs};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::dto;
+
 const DEFAULT_DB_PATH: &str = "~/.mempal/palace.db";
 const DEFAULT_EMBED_BACKEND: &str = "model2vec";
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Config {
-    pub db_path: String,
-    pub embed: EmbedConfig,
-    pub context: ContextConfig,
+dto! {
+    #[derive(PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Config { db_path: String, embed: EmbedConfig, context: ContextConfig }
+    #[derive(PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct EmbedConfig {
+        backend: String, model: Option<String>, api_endpoint: Option<String>,
+        api_model: Option<String>, dimensions: Option<usize>,
+    }
+    #[derive(PartialEq, Eq, Deserialize, Serialize, Default)]
+    #[serde(default)]
+    struct ContextConfig { include_cards_default: bool }
 }
 
 impl Default for Config {
@@ -21,6 +30,18 @@ impl Default for Config {
             db_path: DEFAULT_DB_PATH.into(),
             embed: EmbedConfig::default(),
             context: ContextConfig::default(),
+        }
+    }
+}
+
+impl Default for EmbedConfig {
+    fn default() -> Self {
+        Self {
+            backend: DEFAULT_EMBED_BACKEND.into(),
+            model: None,
+            api_endpoint: None,
+            api_model: None,
+            dimensions: None,
         }
     }
 }
@@ -41,7 +62,8 @@ impl Config {
         }
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+    pub fn save_default(&self) -> Result<(), ConfigError> {
+        let path = default_config_path();
         let werr = |p: &Path| {
             let path = p.to_path_buf();
             move |source| ConfigError::Write { path, source }
@@ -49,40 +71,8 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(werr(parent))?;
         }
-        fs::write(path, toml::to_string_pretty(self)?).map_err(werr(path))
+        fs::write(&path, toml::to_string_pretty(self)?).map_err(werr(&path))
     }
-
-    pub fn save_default(&self) -> Result<(), ConfigError> {
-        self.save_to(&default_config_path())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct EmbedConfig {
-    pub backend: String,
-    pub model: Option<String>,
-    pub api_endpoint: Option<String>,
-    pub api_model: Option<String>,
-    pub dimensions: Option<usize>,
-}
-
-impl Default for EmbedConfig {
-    fn default() -> Self {
-        Self {
-            backend: DEFAULT_EMBED_BACKEND.into(),
-            model: None,
-            api_endpoint: None,
-            api_model: None,
-            dimensions: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct ContextConfig {
-    pub include_cards_default: bool,
 }
 
 #[derive(Debug, Error)]

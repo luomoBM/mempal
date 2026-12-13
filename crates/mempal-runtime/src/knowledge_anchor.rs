@@ -6,30 +6,22 @@ use serde::Serialize;
 use crate::core::{
     anchor::{self, DerivedAnchor},
     db::Database,
-    slugs::anchor_kind_slug,
     types::{AnchorKind, Drawer, KnowledgeStatus, MemoryDomain},
 };
+use crate::dto;
 use crate::knowledge_gate::{append_audit_entry, load_knowledge_drawer};
 
-#[derive(Debug, Clone)]
-pub struct PublishAnchorRequest {
-    pub drawer_id: String,
-    pub to: String,
-    pub target_anchor_id: Option<String>,
-    pub cwd: Option<PathBuf>,
-    pub reason: String,
-    pub reviewer: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PublishAnchorOutcome {
-    pub drawer_id: String,
-    pub old_anchor_kind: String,
-    pub old_anchor_id: String,
-    pub old_parent_anchor_id: Option<String>,
-    pub new_anchor_kind: String,
-    pub new_anchor_id: String,
-    pub new_parent_anchor_id: Option<String>,
+dto! {
+    struct PublishAnchorRequest {
+        drawer_id: String, to: String, target_anchor_id: Option<String>,
+        cwd: Option<PathBuf>, reason: String, reviewer: Option<String>,
+    }
+    #[derive(Serialize)]
+    struct PublishAnchorOutcome {
+        drawer_id: String, old_anchor_kind: String, old_anchor_id: String,
+        old_parent_anchor_id: Option<String>, new_anchor_kind: String,
+        new_anchor_id: String, new_parent_anchor_id: Option<String>,
+    }
 }
 
 pub fn publish_anchor(db: &Database, req: PublishAnchorRequest) -> Result<PublishAnchorOutcome> {
@@ -44,23 +36,19 @@ pub fn publish_anchor(db: &Database, req: PublishAnchorRequest) -> Result<Publis
     if drawer.anchor_kind == target.anchor_kind && drawer.anchor_id == target.anchor_id {
         bail!("same-anchor publication is not allowed");
     }
-    let err = match (&drawer.anchor_kind, &target.anchor_kind) {
-        (AnchorKind::Worktree, AnchorKind::Repo) | (AnchorKind::Repo, AnchorKind::Global) => None,
+    match (&drawer.anchor_kind, &target.anchor_kind) {
+        (AnchorKind::Worktree, AnchorKind::Repo) | (AnchorKind::Repo, AnchorKind::Global) => {}
         (AnchorKind::Worktree, AnchorKind::Global) => {
-            Some("worktree -> global publication is not allowed")
+            bail!("worktree -> global publication is not allowed")
         }
-        (AnchorKind::Global, _) => Some("inward publication from global is not allowed"),
+        (AnchorKind::Global, _) => bail!("inward publication from global is not allowed"),
         (AnchorKind::Repo | AnchorKind::Worktree, AnchorKind::Worktree) => {
-            Some("inward publication is not allowed")
+            bail!("inward publication is not allowed")
         }
-        (AnchorKind::Repo, AnchorKind::Repo) => Some("same-anchor publication is not allowed"),
-    };
-    if let Some(msg) = err {
-        bail!("{msg}");
+        (AnchorKind::Repo, AnchorKind::Repo) => bail!("same-anchor publication is not allowed"),
     }
     anchor::validate_anchor_domain(&drawer.domain, &target.anchor_kind).map_err(|m| anyhow!(m))?;
     anchor::validate_explicit_anchor(&target.anchor_kind, &target.anchor_id)?;
-
     db.update_knowledge_anchor(
         &req.drawer_id,
         &target.anchor_kind,
@@ -68,10 +56,7 @@ pub fn publish_anchor(db: &Database, req: PublishAnchorRequest) -> Result<Publis
         target.parent_anchor_id.as_deref(),
     )
     .context("failed to update knowledge anchor")?;
-    let (old_kind, new_kind) = (
-        anchor_kind_slug(&drawer.anchor_kind),
-        anchor_kind_slug(&target.anchor_kind),
-    );
+    let (old_kind, new_kind) = (drawer.anchor_kind.as_str(), target.anchor_kind.as_str());
     append_audit_entry(
         db,
         "timestamp",
@@ -84,7 +69,6 @@ pub fn publish_anchor(db: &Database, req: PublishAnchorRequest) -> Result<Publis
         }),
     )
     .context("failed to append audit log")?;
-
     Ok(PublishAnchorOutcome {
         drawer_id: drawer.id,
         old_anchor_kind: old_kind.into(),
@@ -97,7 +81,7 @@ pub fn publish_anchor(db: &Database, req: PublishAnchorRequest) -> Result<Publis
 }
 
 fn resolve_target_anchor(drawer: &Drawer, req: &PublishAnchorRequest) -> Result<DerivedAnchor> {
-    let (kind, anchor_id) = match req.to.trim() {
+    let (anchor_kind, anchor_id) = match req.to.trim() {
         "repo" => {
             let id = if let Some(id) = req
                 .target_anchor_id
@@ -131,7 +115,7 @@ fn resolve_target_anchor(drawer: &Drawer, req: &PublishAnchorRequest) -> Result<
         other => bail!("unsupported publish target: {other}"),
     };
     Ok(DerivedAnchor {
-        anchor_kind: kind,
+        anchor_kind,
         anchor_id,
         parent_anchor_id: None,
     })
