@@ -1,1058 +1,467 @@
-use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::path::Path;
-use std::process::{Command, Output};
-use std::thread;
+mod common;
 
-use async_trait::async_trait;
+use std::fs;
+
+use common::{
+    CliHome, StubEmbedder, assert_json, evidence_drawer, insert_with_vec, knowledge_drawer, svec,
+    vec384,
+};
 use mempal::context::{ContextRequest, assemble_context};
 use mempal::core::anchor;
 use mempal::core::db::Database;
 use mempal::core::types::{
-    AnchorKind, BootstrapEvidenceArgs, Drawer, KnowledgeStatus, KnowledgeTier, MemoryDomain,
-    MemoryKind, SourceType,
+    AnchorKind::{self, Global as GKind, Repo, Worktree},
+    Drawer,
+    KnowledgeStatus::{self, Candidate, Canonical, Demoted, Promoted},
+    KnowledgeTier::{self, DaoRen, DaoTian, Qi, Shu},
+    MemoryDomain::{self, Global as GDom, Project},
+    MemoryKind,
 };
-use mempal::embed::Embedder;
 use rusqlite::params;
-use serde_json::Value;
-use tempfile::TempDir;
+use serde_json::{Value, json};
 
-struct StubEmbedder;
-
-#[derive(Default)]
-struct KnowledgeRefs {
-    supporting: Vec<String>,
-    counterexample: Vec<String>,
-    teaching: Vec<String>,
-    verification: Vec<String>,
+fn seed_ev(db: &Database, id: &str, body: &str) {
+    let mut d = evidence_drawer(id, body, "lifecycle");
+    d.source_file = Some(format!("/tmp/{id}.md"));
+    d.added_at = "1713000000".into();
+    insert_with_vec(db, &d, &vec384(0.1));
 }
 
-#[async_trait]
-impl Embedder for StubEmbedder {
-    async fn embed(&self, texts: &[&str]) -> mempal::embed::Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|_| vector()).collect())
-    }
-
-    fn dimensions(&self) -> usize {
-        vector().len()
-    }
-
-    fn name(&self) -> &str {
-        "stub"
-    }
-}
-
-fn mempal_bin() -> String {
-    env!("CARGO_BIN_EXE_mempal").to_string()
-}
-
-fn vector() -> Vec<f32> {
-    vec![0.1; 384]
-}
-
-fn setup_home() -> (TempDir, Database) {
-    let tmp = TempDir::new().expect("tempdir");
-    let mempal_dir = tmp.path().join(".mempal");
-    fs::create_dir_all(&mempal_dir).expect("create .mempal");
-    let db = Database::open(&mempal_dir.join("palace.db")).expect("open db");
-    (tmp, db)
-}
-
-fn start_openai_embedding_stub(expected_input: &str) -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind embedding stub");
-    listener
-        .set_nonblocking(false)
-        .expect("set embedding stub blocking");
-    let address = listener.local_addr().expect("local addr");
-    let expected_input = expected_input.to_string();
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept embedding request");
-        let mut request = [0_u8; 8192];
-        let bytes_read = stream.read(&mut request).expect("read embedding request");
-        let request_text = String::from_utf8_lossy(&request[..bytes_read]);
-        let body = request_text.split("\r\n\r\n").nth(1).expect("request body");
-        let payload: Value = serde_json::from_str(body).expect("parse embedding request body");
-        let input = payload["input"].as_array().expect("input array");
-        assert_eq!(input[0].as_str(), Some(expected_input.as_str()));
-        let response = serde_json::json!({
-            "data": [{ "embedding": vector() }]
-        });
-        let response_body = response.to_string();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        )
-        .expect("write embedding response");
-    });
-    (format!("http://{address}/v1/embeddings"), handle)
-}
-
-fn write_api_config(home: &Path, endpoint: &str) {
-    let config_path = home.join(".mempal").join("config.toml");
-    fs::write(
-        config_path,
-        format!(
-            "[embed]\nbackend = \"api\"\napi_endpoint = \"{endpoint}\"\napi_model = \"test-model\"\n"
-        ),
-    )
-    .expect("write config");
-}
-
-fn run_mempal(home: &Path, args: &[&str]) -> Output {
-    Command::new(mempal_bin())
-        .env("HOME", home)
-        .args(args)
-        .output()
-        .expect("run mempal")
-}
-
-fn parse_drawer_id(stdout: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stdout);
-    text.split_whitespace()
-        .find_map(|part| part.strip_prefix("drawer_id="))
-        .expect("drawer_id in output")
-        .to_string()
-}
-
-fn insert_evidence(db: &Database, id: &str, content: &str) {
-    let drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
-        id: id.to_string(),
-        content: content.to_string(),
-        wing: "mempal".to_string(),
-        room: Some("lifecycle".to_string()),
-        source_file: Some(format!("/tmp/{id}.md")),
-        source_type: SourceType::Manual,
-        added_at: "1713000000".to_string(),
-        chunk_index: Some(0),
-        importance: 2,
-    });
-    db.insert_drawer(&drawer).expect("insert evidence");
-    db.insert_vector(id, &vector())
-        .expect("insert evidence vector");
-}
-
-fn insert_knowledge(
+fn seed_kn(
     db: &Database,
     id: &str,
     tier: KnowledgeTier,
-    status: KnowledgeStatus,
-    statement: &str,
-    content: &str,
+    st: KnowledgeStatus,
+    stmt: &str,
+    body: &str,
 ) {
-    insert_knowledge_with_refs(
-        db,
+    let mut d = knowledge_drawer(id, "lifecycle", tier, st, stmt, body);
+    d.added_at = "1713000000".into();
+    d.importance = 4;
+    insert_with_vec(db, &d, &vec384(0.1));
+}
+
+fn seed_kn_r(
+    db: &Database,
+    id: &str,
+    tier: KnowledgeTier,
+    st: KnowledgeStatus,
+    refs: [&[&str]; 4],
+) {
+    let mut d = knowledge_drawer(id, "lifecycle", tier, st, id, id);
+    d.added_at = "1713000000".into();
+    d.importance = 4;
+    d.supporting_refs = svec(refs[0]);
+    d.counterexample_refs = svec(refs[1]);
+    d.teaching_refs = svec(refs[2]);
+    d.verification_refs = svec(refs[3]);
+    insert_with_vec(db, &d, &vec384(0.1));
+}
+
+fn seed_anc(
+    db: &Database,
+    id: &str,
+    st: KnowledgeStatus,
+    dom: MemoryDomain,
+    kind: AnchorKind,
+    aid: &str,
+    parent: Option<&str>,
+) {
+    let mut d = knowledge_drawer(
         id,
-        tier,
-        status,
-        statement,
-        content,
-        KnowledgeRefs {
-            supporting: vec!["drawer_supporting".to_string()],
-            ..KnowledgeRefs::default()
-        },
+        "lifecycle",
+        Shu,
+        st,
+        &format!("{id} stmt"),
+        &format!("{id} body"),
     );
+    d.domain = dom;
+    d.anchor_kind = kind;
+    d.anchor_id = aid.into();
+    d.parent_anchor_id = parent.map(str::to_string);
+    insert_with_vec(db, &d, &vec384(0.1));
 }
 
-fn insert_knowledge_with_refs(
-    db: &Database,
-    id: &str,
-    tier: KnowledgeTier,
-    status: KnowledgeStatus,
-    statement: &str,
-    content: &str,
-    refs: KnowledgeRefs,
-) {
-    let drawer = Drawer {
-        id: id.to_string(),
-        content: content.to_string(),
-        wing: "mempal".to_string(),
-        room: Some("lifecycle".to_string()),
-        source_file: Some(format!("knowledge://project/lifecycle/{id}")),
-        source_type: SourceType::Manual,
-        added_at: "1713000000".to_string(),
-        chunk_index: Some(0),
-        normalize_version: 1,
-        importance: 4,
-        memory_kind: MemoryKind::Knowledge,
-        domain: MemoryDomain::Project,
-        field: anchor::DEFAULT_FIELD.to_string(),
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: anchor::LEGACY_REPO_ANCHOR_ID.to_string(),
-        parent_anchor_id: None,
-        provenance: None,
-        statement: Some(statement.to_string()),
-        tier: Some(tier),
-        status: Some(status),
-        supporting_refs: refs.supporting,
-        counterexample_refs: refs.counterexample,
-        teaching_refs: refs.teaching,
-        verification_refs: refs.verification,
-        scope_constraints: None,
-        trigger_hints: None,
+async fn context_ids(home: &CliHome, db: &Database, query: &str) -> Vec<String> {
+    let req = ContextRequest {
+        query: query.into(),
+        domain: Project,
+        field: anchor::DEFAULT_FIELD.into(),
+        cwd: home.path().to_path_buf(),
+        include_evidence: false,
+        include_cards: false,
+        max_items: 12,
+        dao_tian_limit: 1,
+        include_distill_suggestions: false,
     };
-    db.insert_drawer(&drawer).expect("insert knowledge");
-    db.insert_vector(id, &vector())
-        .expect("insert knowledge vector");
-}
-
-struct KnowledgeAnchorArgs<'a> {
-    domain: MemoryDomain,
-    anchor_kind: AnchorKind,
-    anchor_id: &'a str,
-    parent_anchor_id: Option<&'a str>,
-}
-
-fn insert_knowledge_with_anchor(
-    db: &Database,
-    id: &str,
-    status: KnowledgeStatus,
-    anchor: KnowledgeAnchorArgs<'_>,
-) {
-    let drawer = Drawer {
-        id: id.to_string(),
-        content: format!("{id} content"),
-        wing: "mempal".to_string(),
-        room: Some("lifecycle".to_string()),
-        source_file: Some(format!("knowledge://project/lifecycle/{id}")),
-        source_type: SourceType::Manual,
-        added_at: "1713000000".to_string(),
-        chunk_index: Some(0),
-        normalize_version: 1,
-        importance: 4,
-        memory_kind: MemoryKind::Knowledge,
-        domain: anchor.domain,
-        field: anchor::DEFAULT_FIELD.to_string(),
-        anchor_kind: anchor.anchor_kind,
-        anchor_id: anchor.anchor_id.to_string(),
-        parent_anchor_id: anchor.parent_anchor_id.map(str::to_string),
-        provenance: None,
-        statement: Some(format!("{id} statement")),
-        tier: Some(KnowledgeTier::Shu),
-        status: Some(status),
-        supporting_refs: vec!["drawer_supporting".to_string()],
-        counterexample_refs: Vec::new(),
-        teaching_refs: Vec::new(),
-        verification_refs: Vec::new(),
-        scope_constraints: None,
-        trigger_hints: None,
-    };
-    db.insert_drawer(&drawer)
-        .expect("insert anchored knowledge");
-    db.insert_vector(id, &vector())
-        .expect("insert anchored knowledge vector");
-}
-
-async fn default_context_ids(db: &Database, cwd: &Path, query: &str) -> Vec<String> {
-    let pack = assemble_context(
-        db,
-        &StubEmbedder,
-        ContextRequest {
-            query: query.to_string(),
-            domain: MemoryDomain::Project,
-            field: anchor::DEFAULT_FIELD.to_string(),
-            cwd: cwd.to_path_buf(),
-            include_evidence: false,
-            include_cards: false,
-            max_items: 12,
-            dao_tian_limit: 1,
-            include_distill_suggestions: false,
-        },
-    )
-    .await
-    .expect("assemble context");
+    let pack = assemble_context(db, &StubEmbedder(vec384(0.1)), req)
+        .await
+        .expect("ctx");
     pack.sections
         .into_iter()
-        .flat_map(|section| section.items)
-        .map(|item| item.drawer_id)
+        .flat_map(|s| s.items)
+        .map(|i| i.drawer_id)
         .collect()
 }
 
-fn vector_row_count(db: &Database, id: &str) -> i64 {
+fn get_d(db: &Database, id: &str) -> Drawer {
+    db.get_drawer(id).expect("g").expect("e")
+}
+fn vec_rows(db: &Database, id: &str) -> i64 {
     db.conn()
         .query_row(
             "SELECT COUNT(*) FROM drawer_vectors WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            |r| r.get(0),
         )
-        .expect("count vector rows")
+        .expect("vec")
 }
-
-fn knowledge_status(db: &Database, id: &str) -> KnowledgeStatus {
-    db.get_drawer(id)
-        .expect("load drawer")
-        .expect("drawer exists")
-        .status
-        .expect("knowledge status")
+fn audit_lines(home: &CliHome) -> Vec<String> {
+    fs::read_to_string(home.path().join(".mempal/audit.jsonl"))
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
-
-fn audit_line_count(home: &Path) -> usize {
-    let audit_path = home.join(".mempal").join("audit.jsonl");
-    fs::read_to_string(audit_path)
-        .map(|content| content.lines().count())
-        .unwrap_or(0)
+fn last_audit(home: &CliHome) -> Value {
+    serde_json::from_str(audit_lines(home).last().expect("audit")).expect("audit json")
 }
-
-fn last_audit_entry(home: &Path) -> Value {
-    let audit_path = home.join(".mempal").join("audit.jsonl");
-    let content = fs::read_to_string(audit_path).expect("read audit log");
-    serde_json::from_str(content.lines().last().expect("last audit line")).expect("audit json")
-}
-
-fn table_count(db: &Database) -> i64 {
+fn table_total(db: &Database) -> i64 {
     db.conn()
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
             [],
-            |row| row.get(0),
+            |r| r.get(0),
         )
-        .expect("table count")
+        .expect("tables")
 }
-
-fn gate_json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).expect("gate json")
+fn parse_id(out: &str) -> String {
+    out.split_whitespace()
+        .find_map(|p| p.strip_prefix("drawer_id="))
+        .expect("drawer_id")
+        .into()
 }
-
-fn policy_entry<'a>(value: &'a Value, tier: &str, target_status: &str) -> &'a Value {
-    value
-        .as_array()
-        .expect("policy array")
+fn find_entry(v: &Value, pred: impl Fn(&Value) -> bool) -> &Value {
+    v.as_array()
+        .expect("array")
         .iter()
-        .find(|entry| entry["tier"] == tier && entry["target_status"] == target_status)
-        .expect("policy entry")
-}
-
-fn field_entry<'a>(value: &'a Value, field: &str) -> &'a Value {
-    value
-        .as_array()
-        .expect("field taxonomy array")
-        .iter()
-        .find(|entry| entry["field"] == field)
-        .expect("field taxonomy entry")
+        .find(|e| pred(e))
+        .expect("entry")
 }
 
 #[test]
-fn test_cli_knowledge_publish_anchor_worktree_to_repo() {
-    let (home, db) = setup_home();
-    insert_knowledge_with_anchor(
+fn test_cli_knowledge_publish_anchor_transitions_and_rejections() {
+    let (home, db) = CliHome::with_db();
+    seed_anc(
         &db,
-        "drawer_publish_worktree",
-        KnowledgeStatus::Promoted,
-        KnowledgeAnchorArgs {
-            domain: MemoryDomain::Project,
-            anchor_kind: AnchorKind::Worktree,
-            anchor_id: "worktree:///tmp/publish-worktree",
-            parent_anchor_id: Some("repo://parent"),
-        },
+        "d_wt",
+        Promoted,
+        Project,
+        Worktree,
+        "worktree:///tmp/publish-worktree",
+        Some("repo://parent"),
     );
-    let before = db
-        .get_drawer("drawer_publish_worktree")
-        .expect("load drawer")
-        .expect("drawer exists");
-    let vector_count_before = vector_row_count(&db, "drawer_publish_worktree");
-    let audit_before = audit_line_count(home.path());
+    let before = get_d(&db, "d_wt");
+    let vecs_b = vec_rows(&db, "d_wt");
+    let audit_b = audit_lines(&home).len();
+    let schema_b = db.schema_version().expect("s");
+    let tables_b = table_total(&db);
 
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_worktree",
-            "--to",
-            "repo",
-            "--reason",
-            "share stable rule",
-        ],
+    home.ok_has(
+        "knowledge publish-anchor d_wt --to repo --reason 'share stable rule'",
+        "published d_wt: worktree:worktree:///tmp/publish-worktree -> repo:repo://parent",
     );
-
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(
-            "published drawer_publish_worktree: worktree:worktree:///tmp/publish-worktree -> repo:repo://parent"
-        ),
-        "stdout={stdout}"
-    );
-    let after = db
-        .get_drawer("drawer_publish_worktree")
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(after.anchor_kind, AnchorKind::Repo);
+    let after = get_d(&db, "d_wt");
+    assert_eq!(after.anchor_kind, Repo);
     assert_eq!(after.anchor_id, "repo://parent");
     assert_eq!(after.parent_anchor_id, None);
     assert_eq!(after.content, before.content);
     assert_eq!(after.statement, before.statement);
     assert_eq!(after.status, before.status);
     assert_eq!(after.supporting_refs, before.supporting_refs);
-    assert_eq!(
-        vector_row_count(&db, "drawer_publish_worktree"),
-        vector_count_before
-    );
-    assert_eq!(audit_line_count(home.path()), audit_before + 1);
-    assert_eq!(
-        last_audit_entry(home.path())["command"],
-        "knowledge_publish_anchor"
-    );
-}
+    assert_eq!(vec_rows(&db, "d_wt"), vecs_b);
+    assert_eq!(audit_lines(&home).len(), audit_b + 1);
+    assert_eq!(db.schema_version().expect("s"), schema_b);
+    assert_eq!(table_total(&db), tables_b);
+    assert_eq!(last_audit(&home)["command"], "knowledge_publish_anchor");
 
-#[test]
-fn test_cli_knowledge_publish_anchor_repo_to_global() {
-    let (home, db) = setup_home();
-    insert_knowledge_with_anchor(
+    seed_anc(
         &db,
-        "drawer_publish_global",
-        KnowledgeStatus::Canonical,
-        KnowledgeAnchorArgs {
-            domain: MemoryDomain::Global,
-            anchor_kind: AnchorKind::Repo,
-            anchor_id: "repo://global-ready",
-            parent_anchor_id: None,
-        },
+        "d_glob",
+        Canonical,
+        GDom,
+        Repo,
+        "repo://global-ready",
+        None,
+    );
+    home.ok_s("knowledge publish-anchor d_glob --to global --target-anchor-id global://epistemics --reason 'global law' --reviewer human");
+    let g = get_d(&db, "d_glob");
+    assert_eq!(g.anchor_kind, GKind);
+    assert_eq!(g.anchor_id, "global://epistemics");
+    assert_json(
+        &last_audit(&home),
+        json!({"command": "knowledge_publish_anchor", "details.reviewer": "human"}),
     );
 
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_global",
-            "--to",
-            "global",
-            "--target-anchor-id",
-            "global://epistemics",
-            "--reason",
-            "global law",
-            "--reviewer",
-            "human",
-        ],
-    );
-
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let drawer = db
-        .get_drawer("drawer_publish_global")
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.anchor_kind, AnchorKind::Global);
-    assert_eq!(drawer.anchor_id, "global://epistemics");
-    let audit = last_audit_entry(home.path());
-    assert_eq!(audit["command"], "knowledge_publish_anchor");
-    assert_eq!(audit["details"]["reviewer"], "human");
-}
-
-#[test]
-fn test_cli_knowledge_publish_anchor_rejects_worktree_to_global() {
-    let (home, db) = setup_home();
-    insert_knowledge_with_anchor(
+    seed_ev(&db, "d_ev", "evidence");
+    seed_anc(
         &db,
-        "drawer_publish_skip",
-        KnowledgeStatus::Promoted,
-        KnowledgeAnchorArgs {
-            domain: MemoryDomain::Global,
-            anchor_kind: AnchorKind::Worktree,
-            anchor_id: "worktree:///tmp/publish-skip",
-            parent_anchor_id: Some("repo://parent"),
-        },
+        "d_skip",
+        Promoted,
+        GDom,
+        Worktree,
+        "worktree:///tmp/skip",
+        Some("repo://parent"),
     );
-    let before = db
-        .get_drawer("drawer_publish_skip")
-        .expect("load drawer")
-        .expect("drawer exists");
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_skip",
-            "--to",
-            "global",
-            "--target-anchor-id",
-            "global://x",
-            "--reason",
-            "skip",
-        ],
-    );
-
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("worktree -> global publication is not allowed")
-    );
-    let after = db
-        .get_drawer("drawer_publish_skip")
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(after.anchor_kind, before.anchor_kind);
-    assert_eq!(after.anchor_id, before.anchor_id);
-    assert_eq!(after.parent_anchor_id, before.parent_anchor_id);
-}
-
-#[test]
-fn test_cli_knowledge_publish_anchor_rejects_inactive_or_evidence() {
-    let (home, db) = setup_home();
-    insert_evidence(
+    seed_anc(
         &db,
-        "drawer_publish_evidence",
-        "evidence cannot be published",
+        "d_cand",
+        Candidate,
+        Project,
+        Worktree,
+        "worktree:///tmp/cand",
+        Some("repo://parent"),
     );
-    insert_knowledge_with_anchor(
-        &db,
-        "drawer_publish_candidate",
-        KnowledgeStatus::Candidate,
-        KnowledgeAnchorArgs {
-            domain: MemoryDomain::Project,
-            anchor_kind: AnchorKind::Worktree,
-            anchor_id: "worktree:///tmp/publish-candidate",
-            parent_anchor_id: Some("repo://parent"),
-        },
+    seed_anc(&db, "d_inv", Promoted, GDom, Repo, "repo://inv", None);
+
+    home.err_has(
+        "knowledge publish-anchor d_skip --to global --target-anchor-id global://x --reason skip",
+        "worktree -> global publication is not allowed",
+    );
+    home.err_has(
+        "knowledge publish-anchor d_ev --to repo --reason bad",
+        "knowledge anchor publication requires a knowledge drawer",
+    );
+    home.err_has(
+        "knowledge publish-anchor d_cand --to repo --reason bad",
+        "publish-anchor requires promoted or canonical knowledge",
+    );
+    home.err_has(
+        "knowledge publish-anchor d_inv --to global --reason missing",
+        "--target-anchor-id is required for global publication",
+    );
+    home.err_has(
+        "knowledge publish-anchor d_inv --to repo --target-anchor-id global://wrong --reason bad",
+        "expected prefix repo://",
     );
 
-    let evidence_output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_evidence",
-            "--to",
-            "repo",
-            "--reason",
-            "bad",
-        ],
-    );
-    assert!(!evidence_output.status.success());
-    assert!(
-        String::from_utf8_lossy(&evidence_output.stderr)
-            .contains("knowledge anchor publication requires a knowledge drawer")
-    );
-
-    let candidate_output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_candidate",
-            "--to",
-            "repo",
-            "--reason",
-            "bad",
-        ],
-    );
-    assert!(!candidate_output.status.success());
-    assert!(
-        String::from_utf8_lossy(&candidate_output.stderr)
-            .contains("publish-anchor requires promoted or canonical knowledge")
-    );
-}
-
-#[test]
-fn test_cli_knowledge_publish_anchor_rejects_invalid_target_anchor() {
-    let (home, db) = setup_home();
-    insert_knowledge_with_anchor(
-        &db,
-        "drawer_publish_invalid_target",
-        KnowledgeStatus::Promoted,
-        KnowledgeAnchorArgs {
-            domain: MemoryDomain::Global,
-            anchor_kind: AnchorKind::Repo,
-            anchor_id: "repo://invalid-target",
-            parent_anchor_id: None,
-        },
-    );
-
-    let missing_global = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_invalid_target",
-            "--to",
-            "global",
-            "--reason",
-            "missing target",
-        ],
-    );
-    assert!(!missing_global.status.success());
-    assert!(
-        String::from_utf8_lossy(&missing_global.stderr)
-            .contains("--target-anchor-id is required for global publication")
-    );
-
-    let wrong_prefix = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_invalid_target",
-            "--to",
-            "repo",
-            "--target-anchor-id",
-            "global://wrong",
-            "--reason",
-            "bad",
-        ],
-    );
-    assert!(!wrong_prefix.status.success());
-    assert!(String::from_utf8_lossy(&wrong_prefix.stderr).contains("expected prefix repo://"));
-}
-
-#[test]
-fn test_cli_knowledge_publish_anchor_does_not_bump_schema() {
-    let (home, db) = setup_home();
-    insert_knowledge_with_anchor(
-        &db,
-        "drawer_publish_schema",
-        KnowledgeStatus::Promoted,
-        KnowledgeAnchorArgs {
-            domain: MemoryDomain::Project,
-            anchor_kind: AnchorKind::Worktree,
-            anchor_id: "worktree:///tmp/publish-schema",
-            parent_anchor_id: Some("repo://parent"),
-        },
-    );
-    let schema_before = db.schema_version().expect("schema");
-    let table_count_before = table_count(&db);
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "publish-anchor",
-            "drawer_publish_schema",
-            "--to",
-            "repo",
-            "--reason",
-            "stable",
-        ],
-    );
-
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(db.schema_version().expect("schema"), schema_before);
-    assert_eq!(table_count(&db), table_count_before);
+    let u = get_d(&db, "d_skip");
+    assert_eq!(u.anchor_kind, Worktree);
+    assert_eq!(u.anchor_id, "worktree:///tmp/skip");
+    assert_eq!(u.parent_anchor_id.as_deref(), Some("repo://parent"));
 }
 
 #[tokio::test]
-async fn test_cli_knowledge_promote_updates_status_and_verification_refs() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_verify", "validated lifecycle evidence");
-    insert_knowledge(
+async fn test_cli_knowledge_promote_demote_audit_and_rejections() {
+    let (home, db) = CliHome::with_db();
+    seed_ev(&db, "drawer_verify", "validated lifecycle evidence");
+    seed_ev(&db, "drawer_cex", "contradicted lifecycle evidence");
+    seed_kn(
         &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Use lifecycle gates before trusting knowledge.",
+        "drawer_kn",
+        DaoRen,
+        Candidate,
+        "Use lifecycle gates.",
         "lifecycle promote candidate",
     );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_knowledge",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_verify",
-            "--reason",
-            "validated in test",
-            "--reviewer",
-            "human",
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let drawer = db
-        .get_drawer("drawer_knowledge")
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.status, Some(KnowledgeStatus::Promoted));
-    assert_eq!(drawer.verification_refs, vec!["drawer_verify"]);
-
-    let ids = default_context_ids(&db, home.path(), "lifecycle promote").await;
-    assert!(ids.contains(&"drawer_knowledge".to_string()));
-}
-
-#[test]
-fn test_cli_knowledge_promote_rejects_malformed_verification_ref() {
-    let (home, db) = setup_home();
-    insert_knowledge(
+    seed_kn(
         &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Lifecycle refs must be drawer ids.",
-        "malformed ref lifecycle",
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_knowledge",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "not_a_drawer",
-            "--reason",
-            "bad",
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("lifecycle refs must contain drawer ids")
-    );
-    assert_eq!(
-        knowledge_status(&db, "drawer_knowledge"),
-        KnowledgeStatus::Candidate
-    );
-}
-
-#[test]
-fn test_cli_knowledge_promote_rejects_knowledge_verification_ref() {
-    let (home, db) = setup_home();
-    insert_knowledge(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Promotion requires evidence refs.",
-        "wrong kind lifecycle",
-    );
-    insert_knowledge(
-        &db,
-        "drawer_other_knowledge",
-        KnowledgeTier::Qi,
-        KnowledgeStatus::Candidate,
-        "Knowledge is not evidence.",
-        "wrong kind ref",
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_knowledge",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_other_knowledge",
-            "--reason",
-            "bad",
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("lifecycle refs must point to evidence drawers")
-    );
-    assert_eq!(
-        knowledge_status(&db, "drawer_knowledge"),
-        KnowledgeStatus::Candidate
-    );
-}
-
-#[test]
-fn test_cli_knowledge_demote_rejects_missing_evidence_ref() {
-    let (home, db) = setup_home();
-    insert_knowledge(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
-        "Demotion requires existing evidence refs.",
-        "missing evidence lifecycle",
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "demote",
-            "drawer_knowledge",
-            "--status",
-            "demoted",
-            "--evidence-ref",
-            "drawer_missing",
-            "--reason",
-            "bad",
-            "--reason-type",
-            "contradicted",
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ref drawer not found"));
-    assert_eq!(
-        knowledge_status(&db, "drawer_knowledge"),
-        KnowledgeStatus::Promoted
-    );
-}
-
-#[test]
-fn test_cli_knowledge_lifecycle_accepts_evidence_refs() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_verify", "validation evidence");
-    insert_knowledge(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Lifecycle accepts real evidence.",
+        "drawer_kn_norev",
+        DaoRen,
+        Candidate,
+        "Accept real evidence.",
         "accepted evidence lifecycle",
     );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_knowledge",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_verify",
-            "--reason",
-            "validated",
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let drawer = db
-        .get_drawer("drawer_knowledge")
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.status, Some(KnowledgeStatus::Promoted));
-    assert_eq!(drawer.verification_refs, vec!["drawer_verify"]);
-}
-
-#[test]
-fn test_cli_knowledge_gate_allows_dao_ren_promotion() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_supporting_a", "supporting evidence a");
-    insert_evidence(&db, "drawer_supporting_b", "supporting evidence b");
-    insert_evidence(&db, "drawer_verify", "verification evidence");
-    insert_knowledge_with_refs(
+    seed_kn(
         &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Gate dao_ren with enough evidence.",
-        "gate dao ren",
-        KnowledgeRefs {
-            supporting: vec![
-                "drawer_supporting_a".to_string(),
-                "drawer_supporting_b".to_string(),
-            ],
-            verification: vec!["drawer_verify".to_string()],
-            ..KnowledgeRefs::default()
-        },
+        "drawer_other_kn",
+        Qi,
+        Candidate,
+        "Not evidence.",
+        "wrong kind",
     );
-    let schema_before = db.schema_version().expect("schema version");
-    let audit_before = audit_line_count(home.path());
-    assert_eq!(vector_row_count(&db, "drawer_knowledge"), 1);
-
-    let output = run_mempal(home.path(), &["knowledge", "gate", "drawer_knowledge"]);
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("allowed=true"));
-    assert_eq!(
-        knowledge_status(&db, "drawer_knowledge"),
-        KnowledgeStatus::Candidate
-    );
-    assert_eq!(audit_line_count(home.path()), audit_before);
-    assert_eq!(db.schema_version().expect("schema version"), schema_before);
-    assert_eq!(vector_row_count(&db, "drawer_knowledge"), 1);
-}
-
-#[test]
-fn test_cli_knowledge_gate_rejects_missing_verification() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_supporting_a", "supporting evidence a");
-    insert_evidence(&db, "drawer_supporting_b", "supporting evidence b");
-    insert_knowledge_with_refs(
+    seed_kn(
         &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Gate needs verification.",
-        "missing verification",
-        KnowledgeRefs {
-            supporting: vec![
-                "drawer_supporting_a".to_string(),
-                "drawer_supporting_b".to_string(),
-            ],
-            ..KnowledgeRefs::default()
-        },
+        "drawer_dt",
+        DaoTian,
+        Canonical,
+        "Evidence precedes assertion.",
+        "dao tian",
     );
 
-    let output = run_mempal(
-        home.path(),
-        &["knowledge", "gate", "drawer_knowledge", "--format", "json"],
+    let schema_b = db.schema_version().expect("s");
+    assert_eq!(vec_rows(&db, "drawer_kn"), 1);
+
+    home.err_has("knowledge promote drawer_kn --status promoted --verification-ref not_a_drawer --reason bad", "lifecycle refs must contain drawer ids");
+    home.err_has("knowledge promote drawer_kn --status promoted --verification-ref drawer_other_kn --reason bad", "lifecycle refs must point to evidence drawers");
+    home.err_has("knowledge promote drawer_verify --status promoted --verification-ref drawer_verify --reason bad", "knowledge lifecycle requires a knowledge drawer");
+    home.err_has("knowledge promote drawer_dt --status promoted --verification-ref drawer_verify --reason bad", "dao_tian only allows canonical or demoted");
+    assert_eq!(get_d(&db, "drawer_kn").status, Some(Candidate));
+
+    home.ok_s("knowledge promote drawer_kn --status promoted --verification-ref drawer_verify --reason 'validated in test' --reviewer human");
+    let promoted = get_d(&db, "drawer_kn");
+    assert_eq!(promoted.status, Some(Promoted));
+    assert_eq!(promoted.verification_refs, svec(&["drawer_verify"]));
+    assert_eq!(db.schema_version().expect("s"), schema_b);
+    assert_eq!(vec_rows(&db, "drawer_kn"), 1);
+    assert_json(
+        &last_audit(&home),
+        json!({"command": "knowledge_promote", "details.drawer_id": "drawer_kn", "details.old_status": "candidate", "details.new_status": "promoted", "details.verification_refs.0": "drawer_verify", "details.reason": "validated in test", "details.reviewer": "human"}),
     );
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+        context_ids(&home, &db, "lifecycle promote")
+            .await
+            .contains(&"drawer_kn".into())
     );
-    let value = gate_json(&output);
-    assert_eq!(value["allowed"], false);
+
+    home.ok_s("knowledge promote drawer_kn_norev --status promoted --verification-ref drawer_verify --reason validated");
+    assert_eq!(get_d(&db, "drawer_kn_norev").status, Some(Promoted));
+
+    home.err_has("knowledge demote drawer_kn --status demoted --evidence-ref drawer_missing --reason bad --reason-type contradicted", "ref drawer not found");
+    assert_eq!(get_d(&db, "drawer_kn").status, Some(Promoted));
+
+    home.ok_s("knowledge demote drawer_kn --status demoted --evidence-ref drawer_cex --reason 'contradicted in test' --reason-type contradicted");
+    let demoted = get_d(&db, "drawer_kn");
+    assert_eq!(demoted.status, Some(Demoted));
+    assert_eq!(demoted.counterexample_refs, svec(&["drawer_cex"]));
     assert!(
-        value["reasons"]
-            .as_array()
-            .expect("reasons")
-            .iter()
-            .any(|reason| reason.as_str().expect("reason").contains("verification"))
+        !context_ids(&home, &db, "lifecycle promote")
+            .await
+            .contains(&"drawer_kn".into())
     );
 }
 
 #[test]
-fn test_cli_knowledge_gate_requires_reviewer_for_dao_tian() {
-    let (home, db) = setup_home();
+fn test_cli_knowledge_gate_policy_and_field_taxonomy() {
+    let (home, db) = CliHome::with_db();
     for id in [
-        "drawer_supporting_a",
-        "drawer_supporting_b",
-        "drawer_supporting_c",
-        "drawer_verify_a",
-        "drawer_verify_b",
-        "drawer_teaching",
+        "drawer_sup_a",
+        "drawer_sup_b",
+        "drawer_sup_c",
+        "drawer_ver_a",
+        "drawer_ver_b",
+        "drawer_teach",
+        "drawer_cex",
     ] {
-        insert_evidence(&db, id, "dao tian gate evidence");
+        seed_ev(&db, id, &format!("evidence {id}"));
     }
-    insert_knowledge_with_refs(
+    let s1 = &["drawer_sup_a"][..];
+    let s2 = &["drawer_sup_a", "drawer_sup_b"][..];
+    let s3 = &["drawer_sup_a", "drawer_sup_b", "drawer_sup_c"][..];
+    let v1 = &["drawer_ver_a"][..];
+    let v2 = &["drawer_ver_a", "drawer_ver_b"][..];
+    seed_kn_r(&db, "drawer_dr_ok", DaoRen, Candidate, [s2, &[], &[], v1]);
+    seed_kn_r(
         &db,
-        "drawer_dao_tian",
-        KnowledgeTier::DaoTian,
-        KnowledgeStatus::Canonical,
-        "Dao tian requires reviewer.",
-        "dao tian gate",
-        KnowledgeRefs {
-            supporting: vec![
-                "drawer_supporting_a".to_string(),
-                "drawer_supporting_b".to_string(),
-                "drawer_supporting_c".to_string(),
-            ],
-            teaching: vec!["drawer_teaching".to_string()],
-            verification: vec!["drawer_verify_a".to_string(), "drawer_verify_b".to_string()],
-            ..KnowledgeRefs::default()
-        },
+        "drawer_dr_nover",
+        DaoRen,
+        Candidate,
+        [s2, &[], &[], &[]],
+    );
+    seed_kn_r(
+        &db,
+        "drawer_dt",
+        DaoTian,
+        Canonical,
+        [s3, &[], &["drawer_teach"], v2],
+    );
+    seed_kn_r(&db, "drawer_shu", Shu, Promoted, [s1, &[], &[], v1]);
+    seed_kn_r(
+        &db,
+        "drawer_qi_cex",
+        Qi,
+        Candidate,
+        [s1, &["drawer_cex"], &[], v1],
+    );
+    seed_kn_r(
+        &db,
+        "drawer_bad_ref",
+        DaoRen,
+        Candidate,
+        [&["drawer_shu"], &[], &[], v1],
     );
 
-    let missing_reviewer = run_mempal(home.path(), &["knowledge", "gate", "drawer_dao_tian"]);
-    assert!(missing_reviewer.status.success());
-    assert!(String::from_utf8_lossy(&missing_reviewer.stdout).contains("allowed=false"));
-    assert!(String::from_utf8_lossy(&missing_reviewer.stdout).contains("reviewer"));
+    let schema_b = db.schema_version().expect("s");
+    let audit_b = audit_lines(&home).len();
+    home.ok_has("knowledge gate drawer_dr_ok", "allowed=true");
+    assert_eq!(get_d(&db, "drawer_dr_ok").status, Some(Candidate));
+    assert_eq!(audit_lines(&home).len(), audit_b);
+    assert_eq!(db.schema_version().expect("s"), schema_b);
+    assert_eq!(vec_rows(&db, "drawer_dr_ok"), 1);
 
-    let reviewed = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "gate",
-            "drawer_dao_tian",
-            "--reviewer",
-            "human",
-            "--format",
-            "json",
-        ],
-    );
-    assert!(reviewed.status.success());
-    let value = gate_json(&reviewed);
-    assert_eq!(value["allowed"], true);
-}
-
-#[test]
-fn test_cli_knowledge_policy_json_lists_stage1_thresholds() {
-    let (home, _db) = setup_home();
-    let output = run_mempal(home.path(), &["knowledge", "policy", "--format", "json"]);
+    let nover = home.json_s("knowledge gate drawer_dr_nover --format json");
+    assert_eq!(nover["allowed"], false);
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("policy json");
-    let dao_tian = policy_entry(&value, "dao_tian", "canonical");
-    assert_eq!(
-        dao_tian["requirements"]["min_supporting_refs"],
-        serde_json::json!(3)
-    );
-    assert_eq!(
-        dao_tian["requirements"]["min_verification_refs"],
-        serde_json::json!(2)
-    );
-    assert_eq!(
-        dao_tian["requirements"]["min_teaching_refs"],
-        serde_json::json!(1)
-    );
-    assert_eq!(
-        dao_tian["requirements"]["reviewer_required"],
-        serde_json::json!(true)
+        nover["reasons"]
+            .as_array()
+            .expect("r")
+            .iter()
+            .any(|r| r.as_str().expect("s").contains("verification"))
     );
 
-    let dao_ren = policy_entry(&value, "dao_ren", "promoted");
+    let no_rev = home.ok_has("knowledge gate drawer_dt", "allowed=false");
+    assert!(no_rev.contains("reviewer"));
     assert_eq!(
-        dao_ren["requirements"]["min_supporting_refs"],
-        serde_json::json!(2)
+        home.json_s("knowledge gate drawer_dt --reviewer human --format json")["allowed"],
+        true
     );
-    assert_eq!(
-        dao_ren["requirements"]["min_verification_refs"],
-        serde_json::json!(1)
+
+    assert_json(
+        &home.json_s("knowledge gate drawer_shu --target-status promoted --format json"),
+        json!({"allowed": true, "evidence_counts.supporting": 1, "evidence_counts.verification": 1}),
     );
-}
-
-#[test]
-fn test_cli_knowledge_policy_plain_lists_reviewer_rule() {
-    let (home, _db) = setup_home();
-    let output = run_mempal(home.path(), &["knowledge", "policy"]);
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("dao_tian -> canonical"));
-    assert!(stdout.contains("reviewer_required=true"));
-}
-
-#[test]
-fn test_cli_knowledge_policy_rejects_invalid_format() {
-    let (home, _db) = setup_home();
-    let output = run_mempal(home.path(), &["knowledge", "policy", "--format", "yaml"]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unsupported policy format"));
-}
-
-#[test]
-fn test_cli_field_taxonomy_json_lists_stage1_fields() {
-    let (home, _db) = setup_home();
-    let output = run_mempal(home.path(), &["field-taxonomy", "--format", "json"]);
+    let qi_blk = home.json_s("knowledge gate drawer_qi_cex --format json");
+    assert_eq!(qi_blk["allowed"], false);
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+        qi_blk["reasons"]
+            .as_array()
+            .expect("r")
+            .iter()
+            .any(|r| r.as_str().expect("s").contains("counterexample"))
     );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("field taxonomy json");
+    assert_eq!(
+        home.json_s("knowledge gate drawer_qi_cex --allow-counterexamples --format json")["allowed"],
+        true
+    );
+
+    home.err_has(
+        "knowledge gate drawer_sup_a",
+        "knowledge gate requires a knowledge drawer",
+    );
+    home.err_has(
+        "knowledge gate drawer_bad_ref",
+        "gate refs must point to evidence drawers",
+    );
+    home.err_has(
+        "knowledge gate drawer_dt --target-status promoted",
+        "dao_tian only allows canonical or demoted",
+    );
+    home.err_has(
+        "knowledge policy --format yaml",
+        "unsupported policy format",
+    );
+    home.err_has(
+        "field-taxonomy --format yaml",
+        "unsupported field taxonomy format",
+    );
+
+    let pol = home.json_s("knowledge policy --format json");
+    let dt = find_entry(&pol, |e| {
+        e["tier"] == "dao_tian" && e["target_status"] == "canonical"
+    });
+    assert_json(
+        dt,
+        json!({"requirements.min_supporting_refs": 3, "requirements.min_verification_refs": 2, "requirements.min_teaching_refs": 1, "requirements.reviewer_required": true}),
+    );
+    let dr = find_entry(&pol, |e| {
+        e["tier"] == "dao_ren" && e["target_status"] == "promoted"
+    });
+    assert_json(
+        dr,
+        json!({"requirements.min_supporting_refs": 2, "requirements.min_verification_refs": 1}),
+    );
+    let pol_plain = home.ok_has("knowledge policy", "dao_tian -> canonical");
+    assert!(pol_plain.contains("reviewer_required=true"));
+
+    let tax = home.json_s("field-taxonomy --format json");
     for field in [
         "general",
         "epistemics",
@@ -1060,605 +469,66 @@ fn test_cli_field_taxonomy_json_lists_stage1_fields() {
         "tooling",
         "diary",
     ] {
-        let _ = field_entry(&value, field);
+        let _ = find_entry(&tax, |e| e["field"] == field);
     }
-    let epistemics = field_entry(&value, "epistemics");
+    let epi = find_entry(&tax, |e| e["field"] == "epistemics");
     assert!(
-        epistemics["domains"]
+        epi["domains"]
             .as_array()
-            .expect("domains")
+            .expect("d")
             .iter()
-            .any(|domain| domain == "global")
+            .any(|d| d == "global")
     );
-}
-
-#[test]
-fn test_cli_field_taxonomy_plain_lists_descriptions() {
-    let (home, _db) = setup_home();
-    let output = run_mempal(home.path(), &["field-taxonomy"]);
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("epistemics"));
-    assert!(stdout.contains("domains="));
-}
-
-#[test]
-fn test_cli_field_taxonomy_rejects_invalid_format() {
-    let (home, _db) = setup_home();
-    let output = run_mempal(home.path(), &["field-taxonomy", "--format", "yaml"]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unsupported field taxonomy format"));
-}
-
-#[test]
-fn test_cli_knowledge_gate_allows_shu_promotion() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_supporting", "supporting evidence");
-    insert_evidence(&db, "drawer_verify", "verification evidence");
-    insert_knowledge_with_refs(
-        &db,
-        "drawer_shu",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
-        "Shu gate uses one support and verification.",
-        "shu gate",
-        KnowledgeRefs {
-            supporting: vec!["drawer_supporting".to_string()],
-            verification: vec!["drawer_verify".to_string()],
-            ..KnowledgeRefs::default()
-        },
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "gate",
-            "drawer_shu",
-            "--target-status",
-            "promoted",
-            "--format",
-            "json",
-        ],
-    );
-    assert!(output.status.success());
-    let value = gate_json(&output);
-    assert_eq!(value["allowed"], true);
-    assert_eq!(value["evidence_counts"]["supporting"], 1);
-    assert_eq!(value["evidence_counts"]["verification"], 1);
-}
-
-#[test]
-fn test_cli_knowledge_gate_blocks_counterexamples_by_default() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_supporting", "supporting evidence");
-    insert_evidence(&db, "drawer_verify", "verification evidence");
-    insert_evidence(&db, "drawer_counterexample", "counterexample evidence");
-    insert_knowledge_with_refs(
-        &db,
-        "drawer_qi",
-        KnowledgeTier::Qi,
-        KnowledgeStatus::Candidate,
-        "Qi gate blocks counterexamples.",
-        "qi gate",
-        KnowledgeRefs {
-            supporting: vec!["drawer_supporting".to_string()],
-            counterexample: vec!["drawer_counterexample".to_string()],
-            verification: vec!["drawer_verify".to_string()],
-            ..KnowledgeRefs::default()
-        },
-    );
-
-    let blocked = run_mempal(
-        home.path(),
-        &["knowledge", "gate", "drawer_qi", "--format", "json"],
-    );
-    assert!(blocked.status.success());
-    let blocked_json = gate_json(&blocked);
-    assert_eq!(blocked_json["allowed"], false);
-    assert!(
-        blocked_json["reasons"]
-            .as_array()
-            .expect("reasons")
-            .iter()
-            .any(|reason| reason.as_str().expect("reason").contains("counterexample"))
-    );
-
-    let allowed = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "gate",
-            "drawer_qi",
-            "--allow-counterexamples",
-            "--format",
-            "json",
-        ],
-    );
-    assert!(allowed.status.success());
-    let allowed_json = gate_json(&allowed);
-    assert_eq!(allowed_json["allowed"], true);
-}
-
-#[test]
-fn test_cli_knowledge_gate_rejects_evidence_drawer() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "raw evidence");
-
-    let output = run_mempal(home.path(), &["knowledge", "gate", "drawer_evidence"]);
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("knowledge gate requires a knowledge drawer")
-    );
-}
-
-#[test]
-fn test_cli_knowledge_gate_validates_role_refs() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_verify", "verification evidence");
-    insert_knowledge(
-        &db,
-        "drawer_other_knowledge",
-        KnowledgeTier::Qi,
-        KnowledgeStatus::Candidate,
-        "Knowledge ref is not evidence.",
-        "wrong gate ref",
-    );
-    insert_knowledge_with_refs(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Gate validates refs.",
-        "bad role refs",
-        KnowledgeRefs {
-            supporting: vec!["drawer_other_knowledge".to_string()],
-            verification: vec!["drawer_verify".to_string()],
-            ..KnowledgeRefs::default()
-        },
-    );
-
-    let output = run_mempal(home.path(), &["knowledge", "gate", "drawer_knowledge"]);
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("gate refs must point to evidence drawers")
-    );
-}
-
-#[test]
-fn test_cli_knowledge_gate_rejects_invalid_target_status() {
-    let (home, db) = setup_home();
-    insert_knowledge(
-        &db,
-        "drawer_dao_tian",
-        KnowledgeTier::DaoTian,
-        KnowledgeStatus::Canonical,
-        "Dao tian rejects promoted.",
-        "invalid target",
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "gate",
-            "drawer_dao_tian",
-            "--target-status",
-            "promoted",
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("dao_tian only allows canonical or demoted")
-    );
+    let tax_plain = home.ok_has("field-taxonomy", "epistemics");
+    assert!(tax_plain.contains("domains="));
 }
 
 #[tokio::test]
-async fn test_cli_knowledge_demote_updates_status_and_counterexample_refs() {
-    let (home, db) = setup_home();
-    insert_evidence(
-        &db,
-        "drawer_counterexample",
-        "contradicted lifecycle evidence",
-    );
-    insert_knowledge(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
-        "Use the old lifecycle workflow.",
-        "lifecycle demote promoted",
-    );
+async fn test_cli_knowledge_distill_candidate_dry_run_hints_audit_and_rejections() {
+    let (home, db) = CliHome::with_db();
+    seed_ev(&db, "drawer_evidence", "evidence first observation");
+    let baseline = db.drawer_count().expect("count");
 
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "demote",
-            "drawer_knowledge",
-            "--status",
-            "demoted",
-            "--evidence-ref",
-            "drawer_counterexample",
-            "--reason",
-            "contradicted in test",
-            "--reason-type",
-            "contradicted",
-        ],
+    let dry = "knowledge distill --statement 'Dry run candidate' --content 'This should not be written.' --tier qi --supporting-ref drawer_evidence --dry-run";
+    assert_eq!(parse_id(&home.ok_s(dry)), parse_id(&home.ok_s(dry)));
+    assert_eq!(db.drawer_count().expect("count"), baseline);
+
+    home.err_has("knowledge distill --statement 'Universal law' --content 'No candidate dao_tian.' --tier dao_tian --supporting-ref drawer_evidence", "distill only allows candidate dao_ren or qi");
+    let _ = home.err_s(
+        "knowledge distill --statement 'Missing refs' --content 'Fail before write.' --tier qi",
     );
+    assert_eq!(db.drawer_count().expect("count"), baseline);
+
+    let schema_b = db.schema_version().expect("s");
+    let body = "Use cited evidence before asserting project facts.";
+    let cmd = format!(
+        "knowledge distill --statement 'Prefer evidence first' --content '{body}' --tier dao_ren --supporting-ref drawer_evidence"
+    );
+    let drawer_id = parse_id(&home.ok_embed_s(body, vec384(0.1), &cmd));
+    let d = get_d(&db, &drawer_id);
+    assert_eq!(d.memory_kind, MemoryKind::Knowledge);
+    assert_eq!(d.status, Some(Candidate));
+    assert_eq!(d.tier, Some(DaoRen));
+    assert_eq!(d.supporting_refs, svec(&["drawer_evidence"]));
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+        !context_ids(&home, &db, "evidence first")
+            .await
+            .contains(&drawer_id)
+    );
+    assert_eq!(db.schema_version().expect("s"), schema_b);
+    assert_json(
+        &last_audit(&home),
+        json!({"command": "knowledge_distill", "details.status": "candidate", "details.tier": "dao_ren", "details.supporting_refs.0": "drawer_evidence"}),
     );
 
-    let drawer = db
-        .get_drawer("drawer_knowledge")
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.status, Some(KnowledgeStatus::Demoted));
-    assert_eq!(drawer.counterexample_refs, vec!["drawer_counterexample"]);
-
-    let ids = default_context_ids(&db, home.path(), "lifecycle demote").await;
-    assert!(!ids.contains(&"drawer_knowledge".to_string()));
-}
-
-#[test]
-fn test_cli_knowledge_lifecycle_rejects_evidence_drawer() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "raw evidence");
-    insert_evidence(&db, "drawer_verify", "validation evidence");
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_evidence",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_verify",
-            "--reason",
-            "bad",
-        ],
+    let hbody = "Reproduce failures before changing code.";
+    let hcmd = format!(
+        "knowledge distill --statement 'Reproduce before patching' --content '{hbody}' --tier qi --supporting-ref drawer_evidence --intent-tag debugging --workflow-bias reproduce-first --tool-need cargo-test"
     );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("knowledge lifecycle requires a knowledge drawer")
-    );
-}
-
-#[test]
-fn test_cli_knowledge_lifecycle_rejects_invalid_tier_status() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_verify", "validation evidence");
-    insert_knowledge(
-        &db,
-        "drawer_dao_tian",
-        KnowledgeTier::DaoTian,
-        KnowledgeStatus::Canonical,
-        "Evidence precedes assertion.",
-        "dao tian lifecycle",
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_dao_tian",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_verify",
-            "--reason",
-            "bad",
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("dao_tian only allows canonical or demoted")
-    );
-}
-
-#[test]
-fn test_cli_knowledge_lifecycle_writes_audit_entry() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_verify", "validation evidence");
-    insert_knowledge(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Lifecycle changes require audit.",
-        "audit lifecycle",
-    );
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_knowledge",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_verify",
-            "--reason",
-            "validated in test",
-            "--reviewer",
-            "human",
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let audit_path = home.path().join(".mempal").join("audit.jsonl");
-    let audit = fs::read_to_string(audit_path).expect("read audit");
-    let last_line = audit.lines().last().expect("audit line");
-    let value: Value = serde_json::from_str(last_line).expect("audit json");
-    assert_eq!(value["command"], "knowledge_promote");
-    assert_eq!(value["details"]["drawer_id"], "drawer_knowledge");
-    assert_eq!(value["details"]["old_status"], "candidate");
-    assert_eq!(value["details"]["new_status"], "promoted");
-    assert_eq!(value["details"]["verification_refs"][0], "drawer_verify");
-    assert_eq!(value["details"]["reason"], "validated in test");
-    assert_eq!(value["details"]["reviewer"], "human");
-}
-
-#[test]
-fn test_knowledge_lifecycle_does_not_bump_schema_or_rewrite_vectors() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_verify", "validation evidence");
-    insert_knowledge(
-        &db,
-        "drawer_knowledge",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Candidate,
-        "Lifecycle keeps vector rows stable.",
-        "schema vector lifecycle",
-    );
-    let schema_before = db.schema_version().expect("schema version");
-    assert_eq!(vector_row_count(&db, "drawer_knowledge"), 1);
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "promote",
-            "drawer_knowledge",
-            "--status",
-            "promoted",
-            "--verification-ref",
-            "drawer_verify",
-            "--reason",
-            "validated in test",
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    assert_eq!(db.schema_version().expect("schema version"), schema_before);
-    assert_eq!(vector_row_count(&db, "drawer_knowledge"), 1);
-}
-
-#[tokio::test]
-async fn test_cli_knowledge_distill_creates_candidate_knowledge() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "evidence first observation");
-    let content = "Use cited evidence before asserting project facts.";
-    let (endpoint, handle) = start_openai_embedding_stub(content);
-    write_api_config(home.path(), &endpoint);
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "distill",
-            "--statement",
-            "Prefer evidence first",
-            "--content",
-            content,
-            "--tier",
-            "dao_ren",
-            "--supporting-ref",
-            "drawer_evidence",
-        ],
-    );
-    handle.join().expect("join embedding stub");
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let drawer_id = parse_drawer_id(&output.stdout);
-    let drawer = db
-        .get_drawer(&drawer_id)
-        .expect("load drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.memory_kind, MemoryKind::Knowledge);
-    assert_eq!(drawer.status, Some(KnowledgeStatus::Candidate));
-    assert_eq!(drawer.tier, Some(KnowledgeTier::DaoRen));
-    assert_eq!(drawer.supporting_refs, vec!["drawer_evidence"]);
-
-    let ids = default_context_ids(&db, home.path(), "evidence first").await;
-    assert!(!ids.contains(&drawer_id));
-}
-
-#[test]
-fn test_cli_knowledge_distill_dry_run_no_write() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "dry run evidence");
-    let baseline = db.drawer_count().expect("drawer count");
-    let args = [
-        "knowledge",
-        "distill",
-        "--statement",
-        "Dry run candidate",
-        "--content",
-        "This should not be written.",
-        "--tier",
-        "qi",
-        "--supporting-ref",
-        "drawer_evidence",
-        "--dry-run",
-    ];
-
-    let first = run_mempal(home.path(), &args);
-    let second = run_mempal(home.path(), &args);
-    assert!(first.status.success());
-    assert!(second.status.success());
-    assert_eq!(
-        parse_drawer_id(&first.stdout),
-        parse_drawer_id(&second.stdout)
-    );
-    assert_eq!(db.drawer_count().expect("drawer count"), baseline);
-}
-
-#[test]
-fn test_cli_knowledge_distill_rejects_dao_tian_candidate() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "dao tian evidence");
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "distill",
-            "--statement",
-            "Universal law",
-            "--content",
-            "This should not be candidate dao_tian.",
-            "--tier",
-            "dao_tian",
-            "--supporting-ref",
-            "drawer_evidence",
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("distill only allows candidate dao_ren or qi")
-    );
-}
-
-#[test]
-fn test_cli_knowledge_distill_rejects_missing_supporting_refs() {
-    let (home, db) = setup_home();
-    let baseline = db.drawer_count().expect("drawer count");
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "distill",
-            "--statement",
-            "Missing refs",
-            "--content",
-            "This should fail before writing.",
-            "--tier",
-            "qi",
-        ],
-    );
-    assert!(!output.status.success());
-    assert_eq!(db.drawer_count().expect("drawer count"), baseline);
-}
-
-#[test]
-fn test_cli_knowledge_distill_stores_trigger_hints() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "trigger hint evidence");
-    let content = "Reproduce failures before changing code.";
-    let (endpoint, handle) = start_openai_embedding_stub(content);
-    write_api_config(home.path(), &endpoint);
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "distill",
-            "--statement",
-            "Reproduce before patching",
-            "--content",
-            content,
-            "--tier",
-            "qi",
-            "--supporting-ref",
-            "drawer_evidence",
-            "--intent-tag",
-            "debugging",
-            "--workflow-bias",
-            "reproduce-first",
-            "--tool-need",
-            "cargo-test",
-        ],
-    );
-    handle.join().expect("join embedding stub");
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let drawer_id = parse_drawer_id(&output.stdout);
-    let drawer = db
-        .get_drawer(&drawer_id)
-        .expect("load drawer")
-        .expect("drawer exists");
-    let hints = drawer.trigger_hints.expect("trigger hints");
-    assert_eq!(hints.intent_tags, vec!["debugging"]);
-    assert_eq!(hints.workflow_bias, vec!["reproduce-first"]);
-    assert_eq!(hints.tool_needs, vec!["cargo-test"]);
-}
-
-#[test]
-fn test_cli_knowledge_distill_writes_audit_and_preserves_schema() {
-    let (home, db) = setup_home();
-    insert_evidence(&db, "drawer_evidence", "audit distill evidence");
-    let schema_before = db.schema_version().expect("schema version");
-    let content = "Audit every distilled candidate.";
-    let (endpoint, handle) = start_openai_embedding_stub(content);
-    write_api_config(home.path(), &endpoint);
-
-    let output = run_mempal(
-        home.path(),
-        &[
-            "knowledge",
-            "distill",
-            "--statement",
-            "Audit distilled candidates",
-            "--content",
-            content,
-            "--tier",
-            "dao_ren",
-            "--supporting-ref",
-            "drawer_evidence",
-        ],
-    );
-    handle.join().expect("join embedding stub");
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(db.schema_version().expect("schema version"), schema_before);
-
-    let audit_path = home.path().join(".mempal").join("audit.jsonl");
-    let audit = fs::read_to_string(audit_path).expect("read audit");
-    let last_line = audit.lines().last().expect("audit line");
-    let value: Value = serde_json::from_str(last_line).expect("audit json");
-    assert_eq!(value["command"], "knowledge_distill");
-    assert_eq!(value["details"]["status"], "candidate");
-    assert_eq!(value["details"]["tier"], "dao_ren");
-    assert_eq!(value["details"]["supporting_refs"][0], "drawer_evidence");
+    let hints = get_d(&db, &parse_id(&home.ok_embed_s(hbody, vec384(0.1), &hcmd)))
+        .trigger_hints
+        .expect("hints");
+    assert_eq!(hints.intent_tags, svec(&["debugging"]));
+    assert_eq!(hints.workflow_bias, svec(&["reproduce-first"]));
+    assert_eq!(hints.tool_needs, svec(&["cargo-test"]));
 }

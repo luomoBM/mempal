@@ -1,111 +1,57 @@
 //! Executable architecture invariants replacing prose rules in AGENTS.md / specs/project.spec.md.
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 
+use common::{
+    collect_files, evidence_drawer, new_db, read_toml, workspace_members, workspace_root,
+};
 use mempal::aaak::{AaakCodec, AaakMeta};
-use mempal::core::db::{CURRENT_SCHEMA_VERSION, Database};
-use mempal_agent_memory::types::SearchResult;
+use mempal::core::db::CURRENT_SCHEMA_VERSION;
+use mempal_agent_memory::types::{SearchResult, SourceType};
 use mempal_mcp_protocol::MCP_INSTRUCTIONS;
-use tempfile::TempDir;
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn read_toml(path: &Path) -> toml::Value {
-    let content = fs::read_to_string(path)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-    toml::from_str(&content)
-        .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
-}
-
-fn workspace_members(root: &Path) -> Vec<String> {
-    let manifest = read_toml(&root.join("Cargo.toml"));
-    manifest
-        .get("workspace")
-        .and_then(|ws| ws.get("members"))
-        .and_then(toml::Value::as_array)
-        .expect("workspace.members array")
-        .iter()
-        .map(|val| val.as_str().expect("member path string").to_string())
-        .collect()
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    if !dir.exists() {
-        return;
-    }
-    let mut entries = fs::read_dir(dir)
-        .unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()))
-        .map(|entry| entry.expect("dir entry").path())
-        .collect::<Vec<_>>();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
 
 fn non_test_source(content: &str) -> &str {
     content.split("#[cfg(test)]").next().unwrap_or(content)
 }
 
+fn toml_get<'a>(v: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+    path.split('.').try_fold(v, |cur, k| cur.get(k))
+}
+
 #[test]
 fn test_all_workspace_crates_use_edition_2024_and_workspace_lints() {
     let root = workspace_root();
-    let root_manifest = read_toml(&root.join("Cargo.toml"));
-
-    let clippy = root_manifest
-        .get("workspace")
-        .and_then(|ws| ws.get("lints"))
-        .and_then(|lints| lints.get("clippy"))
-        .expect("[workspace.lints.clippy] must be configured in root Cargo.toml");
+    let manifest = read_toml(&root.join("Cargo.toml"));
+    let clippy = toml_get(&manifest, "workspace.lints.clippy").expect("[workspace.lints.clippy]");
 
     assert_eq!(
         clippy.get("unwrap_used").and_then(toml::Value::as_str),
-        Some("deny"),
-        "unwrap_used must be denied across workspace"
+        Some("deny")
     );
-
-    let all_level = clippy.get("all").and_then(|v| {
+    let all_lvl = clippy.get("all").and_then(|v| {
         v.as_str()
             .or_else(|| v.get("level").and_then(toml::Value::as_str))
     });
-    assert_eq!(
-        all_level,
-        Some("warn"),
-        "clippy::all must be enabled across workspace"
-    );
-
-    let clippy_toml = fs::read_to_string(root.join("clippy.toml")).expect("read clippy.toml");
+    assert_eq!(all_lvl, Some("warn"));
     assert!(
-        clippy_toml.contains("allow-unwrap-in-tests = true"),
-        "clippy.toml must allow unwrap in tests while denying it in production code"
+        fs::read_to_string(root.join("clippy.toml"))
+            .expect("clippy.toml")
+            .contains("allow-unwrap-in-tests = true")
     );
 
     for member in workspace_members(&root) {
-        let manifest_path = root.join(&member).join("Cargo.toml");
-        let manifest = read_toml(&manifest_path);
-
+        let m = read_toml(&root.join(&member).join("Cargo.toml"));
         assert_eq!(
-            manifest
-                .get("package")
-                .and_then(|p| p.get("edition"))
-                .and_then(toml::Value::as_str),
+            toml_get(&m, "package.edition").and_then(toml::Value::as_str),
             Some("2024"),
-            "{member} must use Rust edition 2024"
+            "{member}"
         );
         assert_eq!(
-            manifest
-                .get("lints")
-                .and_then(|l| l.get("workspace"))
-                .and_then(toml::Value::as_bool),
+            toml_get(&m, "lints.workspace").and_then(toml::Value::as_bool),
             Some(true),
-            "{member} must inherit [lints] workspace = true"
+            "{member}"
         );
     }
 }
@@ -113,29 +59,24 @@ fn test_all_workspace_crates_use_edition_2024_and_workspace_lints() {
 #[test]
 fn test_core_library_crates_do_not_depend_on_anyhow() {
     let root = workspace_root();
-    let core_libs = [
+    let crates = [
         ("crates/mempal-agent-memory", true),
         ("crates/mempal-embed", true),
         ("crates/mempal-store-sqlite", true),
         ("crates/mempal-search-core", false),
         ("crates/mempal-mcp-protocol", false),
     ];
-
-    for (crate_dir, expects_thiserror) in core_libs {
-        let manifest = read_toml(&root.join(crate_dir).join("Cargo.toml"));
-        let deps = manifest.get("dependencies").and_then(toml::Value::as_table);
-
-        let has_anyhow = deps.is_some_and(|table| table.contains_key("anyhow"));
+    for (dir, wants_thiserror) in crates {
+        let m = read_toml(&root.join(dir).join("Cargo.toml"));
+        let deps = m.get("dependencies").and_then(toml::Value::as_table);
         assert!(
-            !has_anyhow,
-            "{crate_dir} is a library crate and must use typed errors (thiserror), not anyhow"
+            !deps.is_some_and(|t| t.contains_key("anyhow")),
+            "{dir} must not depend on anyhow"
         );
-
-        if expects_thiserror {
-            let has_thiserror = deps.is_some_and(|table| table.contains_key("thiserror"));
+        if wants_thiserror {
             assert!(
-                has_thiserror,
-                "{crate_dir} should declare thiserror for typed library errors"
+                deps.is_some_and(|t| t.contains_key("thiserror")),
+                "{dir} must depend on thiserror"
             );
         }
     }
@@ -144,99 +85,88 @@ fn test_core_library_crates_do_not_depend_on_anyhow() {
 #[test]
 fn test_aaak_is_not_imported_by_ingest_search_or_store() {
     let root = workspace_root();
-    let forbidden_dirs = [
-        root.join("crates/mempal-runtime/src/ingest"),
-        root.join("crates/mempal-runtime/src/search"),
-        root.join("crates/mempal-store-sqlite/src"),
-    ];
-
     let mut offenders = Vec::new();
-    for dir in &forbidden_dirs {
+    for rel in [
+        "crates/mempal-runtime/src/ingest",
+        "crates/mempal-runtime/src/search",
+        "crates/mempal-store-sqlite/src",
+    ] {
+        let dir = root.join(rel);
         let mut files = Vec::new();
-        collect_rs_files(dir, &mut files);
+        collect_files(&dir, Some("rs"), &mut files);
         assert!(
             !files.is_empty(),
             "expected .rs files under {}",
             dir.display()
         );
         for file in files {
-            let content = fs::read_to_string(&file).expect("read source file");
-            for (idx, line) in non_test_source(&content).lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                if trimmed.contains("aaak") || trimmed.contains("Aaak") {
-                    offenders.push(format!("{}:{}: {trimmed}", file.display(), idx + 1));
+            let src = fs::read_to_string(&file).expect("read");
+            for (idx, line) in non_test_source(&src).lines().enumerate() {
+                let t = line.trim();
+                if !t.starts_with("//") && (t.contains("aaak") || t.contains("Aaak")) {
+                    offenders.push(format!("{}:{}: {t}", file.display(), idx + 1));
                 }
             }
         }
     }
-
     assert!(
         offenders.is_empty(),
-        "AAAK is an output-only formatter and must not be imported/called by ingest, search, or store:\n{}",
+        "AAAK must not be imported/called by ingest, search, or store:\n{}",
         offenders.join("\n")
     );
 }
 
 #[test]
 fn test_search_result_requires_verbatim_citation_fields() {
-    fn assert_citation_shape(result: &SearchResult) {
-        let _drawer_id: &String = &result.drawer_id;
-        let _source_file: &String = &result.source_file;
-        let _content: &String = &result.content;
-        let _wing: &String = &result.wing;
-        let _tunnel_hints: &Vec<String> = &result.tunnel_hints;
+    fn check(r: &SearchResult) {
+        let _: (&String, &String, &String, &String, &Vec<String>) = (
+            &r.drawer_id,
+            &r.source_file,
+            &r.content,
+            &r.wing,
+            &r.tunnel_hints,
+        );
     }
-
-    let _check: fn(&SearchResult) = assert_citation_shape;
+    let _: fn(&SearchResult) = check;
 }
 
 #[test]
 fn test_drawers_store_verbatim_raw_text_and_aaak_roundtrips() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db = Database::open(&tmp.path().join("palace.db")).expect("open db");
+    let (_tmp, db) = new_db();
     assert_eq!(CURRENT_SCHEMA_VERSION, 9);
-
-    let drawer = mempal_agent_memory::types::Drawer::new_bootstrap_evidence(
-        mempal_agent_memory::types::BootstrapEvidenceArgs {
-            id: "drawer_invariant_verbatim_001".to_string(),
-            content: "Verbatim decision: use SQLite + sqlite-vec for local palace storage."
-                .to_string(),
-            wing: "mempal".to_string(),
-            room: Some("architecture".to_string()),
-            source_file: Some("docs/adr/0001.md".to_string()),
-            source_type: mempal_agent_memory::types::SourceType::Project,
-            added_at: "1710000000".to_string(),
-            chunk_index: Some(0),
-            importance: 4,
-        },
+    let mut d = evidence_drawer(
+        "drawer_invariant_verbatim_001",
+        "Verbatim decision: use SQLite + sqlite-vec for local palace storage.",
+        "architecture",
     );
-    db.insert_drawer(&drawer).expect("insert verbatim drawer");
-    let fetched = db
-        .get_drawer("drawer_invariant_verbatim_001")
-        .expect("get drawer")
-        .expect("drawer exists");
-    assert_eq!(fetched.content, drawer.content);
+    d.source_file = Some("docs/adr/0001.md".into());
+    d.source_type = SourceType::Project;
+    d.importance = 4;
+    db.insert_drawer(&d).expect("insert");
+    assert_eq!(
+        db.get_drawer("drawer_invariant_verbatim_001")
+            .expect("g")
+            .expect("e")
+            .content,
+        d.content
+    );
 
     let codec = AaakCodec::default();
     let meta = AaakMeta {
-        wing: "mempal".to_string(),
-        room: "architecture".to_string(),
-        date: "2026-12-12".to_string(),
-        source: "test".to_string(),
+        wing: "mempal".into(),
+        room: "architecture".into(),
+        date: "2026-12-12".into(),
+        source: "test".into(),
     };
     let text = "Decided to keep online MCP surface at 6 tools and keep governance offline on CLI.";
-    let encoded = codec.encode(text, &meta);
-    assert_eq!(encoded.document.header.version, 1);
-    let decoded = codec.decode(&encoded.document);
-    assert!(!decoded.is_empty());
-    let report = codec.verify_roundtrip(text, &encoded.document);
+    let enc = codec.encode(text, &meta);
+    assert_eq!(enc.document.header.version, 1);
+    assert!(!codec.decode(&enc.document).is_empty());
+    let rep = codec.verify_roundtrip(text, &enc.document);
     assert!(
-        report.coverage >= 0.99,
-        "AAAK roundtrip coverage must remain high, got {}",
-        report.coverage
+        rep.coverage >= 0.99,
+        "AAAK roundtrip coverage dropped to {}",
+        rep.coverage
     );
 }
 
@@ -251,44 +181,37 @@ fn test_mcp_instructions_budget_invariant() {
 
 #[test]
 fn test_no_new_raw_sqlite_in_mempal_runtime() {
-    let root = workspace_root();
-    let runtime_src = root.join("crates/mempal-runtime/src");
-    // Frozen legacy allowlist: new storage queries/mutations must live in mempal-store-sqlite.
-    let legacy_allowlist = [
+    let runtime_src = workspace_root().join("crates/mempal-runtime/src");
+    let allow = [
         "doctor.rs",
         "knowledge_card_backfill.rs",
         "knowledge_card_lifecycle.rs",
         "projects.rs",
         "search/mod.rs",
     ];
-
     let mut files = Vec::new();
-    collect_rs_files(&runtime_src, &mut files);
+    collect_files(&runtime_src, Some("rs"), &mut files);
     let mut offenders = Vec::new();
     for file in files {
         let rel = file
             .strip_prefix(&runtime_src)
-            .expect("strip runtime_src prefix")
+            .expect("prefix")
             .to_string_lossy()
             .replace('\\', "/");
-        if legacy_allowlist.contains(&rel.as_str()) {
+        if allow.contains(&rel.as_str()) {
             continue;
         }
-        let content = fs::read_to_string(&file).expect("read runtime source");
-        for (idx, line) in non_test_source(&content).lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.contains("rusqlite") || trimmed.contains(".conn()") {
-                offenders.push(format!("{rel}:{}: {trimmed}", idx + 1));
+        let src = fs::read_to_string(&file).expect("read");
+        for (idx, line) in non_test_source(&src).lines().enumerate() {
+            let t = line.trim();
+            if !t.starts_with("//") && (t.contains("rusqlite") || t.contains(".conn()")) {
+                offenders.push(format!("{rel}:{}: {t}", idx + 1));
             }
         }
     }
-
     assert!(
         offenders.is_empty(),
-        "New raw SQLite access found in mempal-runtime; put SQL in mempal-store-sqlite:\n{}",
+        "New raw SQLite access in mempal-runtime:\n{}",
         offenders.join("\n")
     );
 }
@@ -296,7 +219,7 @@ fn test_no_new_raw_sqlite_in_mempal_runtime() {
 #[test]
 fn test_pure_rust_crates_forbid_unsafe_code() {
     let root = workspace_root();
-    let targets = [
+    let paths = [
         "src/main.rs",
         "src/lib.rs",
         "crates/mempal-agent-memory/src/lib.rs",
@@ -304,13 +227,12 @@ fn test_pure_rust_crates_forbid_unsafe_code() {
         "crates/mempal-mcp-protocol/src/lib.rs",
         "crates/mempal-search-core/src/lib.rs",
     ];
-
-    for rel in targets {
-        let content =
-            fs::read_to_string(root.join(rel)).unwrap_or_else(|err| panic!("read {rel}: {err}"));
+    for rel in paths {
         assert!(
-            content.contains("#![forbid(unsafe_code)]"),
-            "{rel} must keep #![forbid(unsafe_code)]"
+            fs::read_to_string(root.join(rel))
+                .expect("read")
+                .contains("#![forbid(unsafe_code)]"),
+            "{rel} must forbid unsafe_code"
         );
     }
 }
@@ -318,47 +240,38 @@ fn test_pure_rust_crates_forbid_unsafe_code() {
 #[test]
 fn test_valid_unix_added_at_sql_excludes_malformed_and_compares_numerically() {
     use mempal_store_sqlite::{VALID_UNIX_ADDED_AT_SQL, parse_unix_timestamp_secs};
-
     assert_eq!(parse_unix_timestamp_secs("1710000000"), Some(1_710_000_000));
     assert_eq!(parse_unix_timestamp_secs("900000000"), Some(900_000_000));
-    assert_eq!(parse_unix_timestamp_secs(""), None);
-    assert_eq!(parse_unix_timestamp_secs("2026-12-12T00:00:00Z"), None);
-    assert_eq!(parse_unix_timestamp_secs("not-a-timestamp"), None);
+    for bad in ["", "2026-12-12T00:00:00Z", "not-a-timestamp"] {
+        assert_eq!(parse_unix_timestamp_secs(bad), None, "{bad}");
+    }
 
-    let tmp = TempDir::new().expect("tempdir");
-    let db = Database::open(&tmp.path().join("palace.db")).expect("open db");
-    for (id, ts) in [
+    let (_tmp, db) = new_db();
+    let rows = [
         ("d_nine_digit", "900000000"),
         ("d_old_ten_digit", "1700000000"),
         ("d_recent", "1800000000"),
         ("d_empty", ""),
         ("d_iso", "2026-12-12T00:00:00Z"),
         ("d_garbage", "invalid"),
-    ] {
-        let drawer = mempal_agent_memory::types::Drawer::new_bootstrap_evidence(
-            mempal_agent_memory::types::BootstrapEvidenceArgs {
-                id: id.to_string(),
-                content: format!("content {id}"),
-                wing: "mempal".to_string(),
-                room: None,
-                source_file: Some("ts.md".to_string()),
-                source_type: mempal_agent_memory::types::SourceType::Project,
-                added_at: ts.to_string(),
-                chunk_index: Some(0),
-                importance: 1,
-            },
-        );
-        db.insert_drawer(&drawer).expect("insert drawer");
+    ];
+    for (id, ts) in rows {
+        let mut d = evidence_drawer(id, &format!("content {id}"), "ts");
+        d.room = None;
+        d.source_file = Some("ts.md".into());
+        d.source_type = SourceType::Project;
+        d.added_at = ts.into();
+        d.importance = 1;
+        db.insert_drawer(&d).expect("insert");
     }
-
     let sql = format!(
         "SELECT id FROM drawers WHERE {VALID_UNIX_ADDED_AT_SQL} AND CAST(added_at AS INTEGER) < ?1 ORDER BY CAST(added_at AS INTEGER) ASC"
     );
-    let mut stmt = db.conn().prepare(&sql).expect("prepare query");
+    let mut stmt = db.conn().prepare(&sql).expect("p");
     let matched: Vec<String> = stmt
-        .query_map([1_750_000_000i64], |row| row.get(0))
-        .expect("query_map")
-        .map(|row| row.expect("row"))
+        .query_map([1_750_000_000i64], |r| r.get(0))
+        .expect("q")
+        .map(|r| r.expect("r"))
         .collect();
     assert_eq!(matched, vec!["d_nine_digit", "d_old_ten_digit"]);
 }
@@ -366,44 +279,36 @@ fn test_valid_unix_added_at_sql_excludes_malformed_and_compares_numerically() {
 #[test]
 fn test_root_agent_docs_are_minimal_identical_and_link_valid() {
     let root = workspace_root();
-    let agents = fs::read_to_string(root.join("AGENTS.md")).expect("read AGENTS.md");
-    let claude = fs::read_to_string(root.join("CLAUDE.md")).expect("read CLAUDE.md");
-
+    let agents = fs::read_to_string(root.join("AGENTS.md")).expect("AGENTS.md");
+    let claude = fs::read_to_string(root.join("CLAUDE.md")).expect("CLAUDE.md");
     assert_eq!(
         agents, claude,
         "AGENTS.md and CLAUDE.md must stay identical"
     );
     assert!(
         agents.len() <= 2048,
-        "Root agent instructions must stay <= 2048 bytes (got {} bytes)",
+        "Root agent docs <= 2048B, got {}",
         agents.len()
     );
     for forbidden in ["/Users/", "/home/", "C:\\"] {
         assert!(
             !agents.contains(forbidden),
-            "AGENTS.md must not contain hardcoded machine path {forbidden}"
+            "hardcoded machine path {forbidden}"
         );
     }
-
-    // Verify any backticked repo-relative path actually exists on disk.
+    let prefixes = [
+        "scripts/", "docs/", "skills/", "crates/", "specs/", ".claude/", "src/", "tests/",
+    ];
     let mut rest = agents.as_str();
-    while let Some(start) = rest.find('`') {
-        rest = &rest[start + 1..];
-        let Some(end) = rest.find('`') else {
-            break;
-        };
-        let token = &rest[..end];
-        rest = &rest[end + 1..];
-        let is_repo_path = !token.contains(' ')
-            && [
-                "scripts/", "docs/", "skills/", "crates/", "specs/", ".claude/", "src/", "tests/",
-            ]
-            .iter()
-            .any(|prefix| token.starts_with(prefix));
-        if is_repo_path {
+    while let Some(s) = rest.find('`') {
+        rest = &rest[s + 1..];
+        let Some(e) = rest.find('`') else { break };
+        let tok = &rest[..e];
+        rest = &rest[e + 1..];
+        if !tok.contains(' ') && prefixes.iter().any(|p| tok.starts_with(p)) {
             assert!(
-                root.join(token).exists(),
-                "AGENTS.md references missing repo path `{token}`"
+                root.join(tok).exists(),
+                "AGENTS.md references missing repo path `{tok}`"
             );
         }
     }

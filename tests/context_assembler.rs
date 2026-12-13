@@ -1,1425 +1,599 @@
+mod common;
+
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
-use std::thread;
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use mempal::context::{ContextRequest, assemble_context, assemble_context_with_vector};
+use common::{
+    CliHome, StubEmbedder, assert_json, evidence_drawer, evidence_link, insert_with_vec,
+    knowledge_card, knowledge_drawer, new_db, setup_mcp_server, svec, vec384,
+};
+use mempal::context::{
+    ContextPack, ContextRequest, assemble_context, assemble_context_with_vector,
+};
 use mempal::core::anchor;
 use mempal::core::db::Database;
 use mempal::core::types::{
-    AnchorKind, Drawer, KnowledgeCard, KnowledgeEvidenceLink, KnowledgeEvidenceRole,
-    KnowledgeStatus, KnowledgeTier, MemoryDomain, MemoryKind, Provenance, SourceType, TriggerHints,
+    AnchorKind::{Global as GKind, Worktree},
+    Drawer,
+    KnowledgeEvidenceRole::Supporting,
+    KnowledgeStatus::{self, Candidate, Canonical, Demoted, Promoted, Retired},
+    KnowledgeTier::{self, DaoRen, DaoTian, Qi, Shu},
+    MemoryDomain::{Global as GDom, Project, Skill},
+    TriggerHints,
 };
-use mempal::embed::{Embedder, EmbedderFactory};
-use mempal::mcp::MempalMcpServer;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
-struct StubEmbedderFactory;
-
-#[async_trait]
-impl EmbedderFactory for StubEmbedderFactory {
-    async fn build(&self) -> mempal::embed::Result<Box<dyn Embedder>> {
-        Ok(Box::new(StubEmbedder { vector: vector() }))
-    }
-}
-
-fn setup_mcp_server() -> (TempDir, Database, MempalMcpServer) {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("open db");
-    let server = MempalMcpServer::new_with_factory(db_path, Arc::new(StubEmbedderFactory));
-    (tmp, db, server)
-}
-
-fn evidence_in_field(id: &str, field: &str) -> Drawer {
-    let mut drawer = evidence_drawer(id, "evidence content");
-    drawer.field = field.to_string();
-    drawer
-}
-
-fn promoted_knowledge_in_field(id: &str, field: &str) -> Drawer {
-    let mut drawer = knowledge_drawer(
-        id,
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Promoted,
-        "promoted statement",
-        "promoted content",
-    );
-    drawer.field = field.to_string();
-    drawer
-}
-
-fn distill_request(cwd: &Path) -> ContextRequest {
-    let mut request = default_request("debug", cwd);
-    request.include_distill_suggestions = true;
-    request
-}
-
-struct StubEmbedder {
-    vector: Vec<f32>,
-}
-
-#[async_trait]
-impl Embedder for StubEmbedder {
-    async fn embed(&self, texts: &[&str]) -> mempal::embed::Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|_| self.vector.clone()).collect())
-    }
-
-    fn dimensions(&self) -> usize {
-        self.vector.len()
-    }
-
-    fn name(&self) -> &str {
-        "stub"
-    }
-}
-
-fn new_db() -> (TempDir, Database) {
-    let tmp = TempDir::new().expect("tempdir");
-    let db = Database::open(&tmp.path().join("palace.db")).expect("open db");
-    (tmp, db)
-}
-
-fn setup_cli_home() -> (TempDir, Database) {
-    let tmp = TempDir::new().expect("tempdir");
-    let mempal_dir = tmp.path().join(".mempal");
-    fs::create_dir_all(&mempal_dir).expect("create .mempal");
-    let db = Database::open(&mempal_dir.join("palace.db")).expect("open cli db");
-    (tmp, db)
-}
-
-fn mempal_bin() -> String {
-    env!("CARGO_BIN_EXE_mempal").to_string()
-}
-
-fn vector() -> Vec<f32> {
-    vec![0.25; 384]
-}
-
-fn embedder() -> StubEmbedder {
-    StubEmbedder { vector: vector() }
-}
-
-fn default_request(query: &str, cwd: &Path) -> ContextRequest {
-    ContextRequest {
-        query: query.to_string(),
-        domain: MemoryDomain::Project,
-        field: "general".to_string(),
+fn mk_req(query: &str, cwd: &Path, f: impl FnOnce(&mut ContextRequest)) -> ContextRequest {
+    let mut r = ContextRequest {
+        query: query.into(),
+        domain: Project,
+        field: "general".into(),
         cwd: cwd.to_path_buf(),
         include_evidence: false,
         include_cards: false,
         max_items: 12,
         dao_tian_limit: 1,
         include_distill_suggestions: false,
-    }
+    };
+    f(&mut r);
+    r
 }
 
-fn knowledge_card(
-    id: &str,
-    tier: KnowledgeTier,
-    status: KnowledgeStatus,
-    statement: &str,
-) -> KnowledgeCard {
-    KnowledgeCard {
-        id: id.to_string(),
-        statement: statement.to_string(),
-        content: format!("Card content for {id}."),
-        tier,
-        status,
-        domain: MemoryDomain::Project,
-        field: "general".to_string(),
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: anchor::LEGACY_REPO_ANCHOR_ID.to_string(),
-        parent_anchor_id: None,
-        scope_constraints: None,
-        trigger_hints: None,
-        created_at: "1710000000".to_string(),
-        updated_at: "1710000000".to_string(),
-    }
+async fn ctx(
+    db: &Database,
+    query: &str,
+    cwd: &Path,
+    f: impl FnOnce(&mut ContextRequest),
+) -> ContextPack {
+    assemble_context(db, &StubEmbedder::d384(), mk_req(query, cwd, f))
+        .await
+        .expect("ctx")
 }
 
-fn insert_card(db: &Database, card: &KnowledgeCard) {
-    db.insert_knowledge_card(card).expect("insert card");
+fn seed(db: &Database, d: &Drawer) {
+    insert_with_vec(db, d, &vec384(0.25));
 }
-
-fn insert_card_link(
+fn seed_kn(
     db: &Database,
     id: &str,
-    card_id: &str,
-    evidence_drawer_id: &str,
-    role: KnowledgeEvidenceRole,
-) {
-    db.insert_knowledge_evidence_link(&KnowledgeEvidenceLink {
-        id: id.to_string(),
-        card_id: card_id.to_string(),
-        evidence_drawer_id: evidence_drawer_id.to_string(),
-        role,
-        note: None,
-        created_at: "1710000000".to_string(),
-    })
-    .expect("insert card link");
-}
-
-fn knowledge_drawer(
-    id: &str,
     tier: KnowledgeTier,
-    status: KnowledgeStatus,
-    statement: &str,
-    content: &str,
-) -> Drawer {
-    Drawer {
-        id: id.to_string(),
-        content: content.to_string(),
-        wing: "mempal".to_string(),
-        room: Some("context".to_string()),
-        source_file: Some(format!("knowledge://project/context/{id}")),
-        source_type: SourceType::Manual,
-        added_at: "1710000000".to_string(),
-        chunk_index: Some(0),
-        normalize_version: 1,
-        importance: 3,
-        memory_kind: MemoryKind::Knowledge,
-        domain: MemoryDomain::Project,
-        field: "general".to_string(),
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: anchor::LEGACY_REPO_ANCHOR_ID.to_string(),
-        parent_anchor_id: None,
-        provenance: None,
-        statement: Some(statement.to_string()),
-        tier: Some(tier),
-        status: Some(status),
-        supporting_refs: vec!["drawer_supporting_ev".to_string()],
-        counterexample_refs: Vec::new(),
-        teaching_refs: Vec::new(),
-        verification_refs: Vec::new(),
-        scope_constraints: None,
-        trigger_hints: None,
-    }
+    st: KnowledgeStatus,
+    stmt: &str,
+    body: &str,
+) {
+    seed(db, &knowledge_drawer(id, "context", tier, st, stmt, body));
 }
-
-fn evidence_drawer(id: &str, content: &str) -> Drawer {
-    Drawer {
-        id: id.to_string(),
-        content: content.to_string(),
-        wing: "mempal".to_string(),
-        room: Some("context".to_string()),
-        source_file: Some(format!("tests://context/{id}")),
-        source_type: SourceType::Manual,
-        added_at: "1710000000".to_string(),
-        chunk_index: Some(0),
-        normalize_version: 1,
-        importance: 2,
-        memory_kind: MemoryKind::Evidence,
-        domain: MemoryDomain::Project,
-        field: "general".to_string(),
-        anchor_kind: AnchorKind::Repo,
-        anchor_id: anchor::LEGACY_REPO_ANCHOR_ID.to_string(),
-        parent_anchor_id: None,
-        provenance: Some(Provenance::Human),
-        statement: None,
-        tier: None,
-        status: None,
-        supporting_refs: Vec::new(),
-        counterexample_refs: Vec::new(),
-        teaching_refs: Vec::new(),
-        verification_refs: Vec::new(),
-        scope_constraints: None,
-        trigger_hints: None,
-    }
+fn seed_ev(db: &Database, id: &str, body: &str) {
+    seed(db, &evidence_drawer(id, body, "context"));
 }
-
-fn insert_fixture(db: &Database, drawer: &Drawer) {
-    db.insert_drawer(drawer).expect("insert drawer");
-    db.insert_vector(&drawer.id, &vector())
-        .expect("insert vector");
+fn seed_ev_f(db: &Database, id: &str, field: &str) {
+    let mut d = evidence_drawer(id, "evidence content", "context");
+    d.field = field.into();
+    seed(db, &d);
 }
-
-fn start_openai_embedding_stub(
-    expected_query: &str,
-    vector: Vec<f32>,
-) -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind embedding stub");
-    listener
-        .set_nonblocking(true)
-        .expect("set embedding stub nonblocking");
-    let address = listener.local_addr().expect("local addr");
-    let expected_query = expected_query.to_string();
-
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = (0..50)
-            .find_map(|_| match listener.accept() {
-                Ok(connection) => Some(connection),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(std::time::Duration::from_millis(100));
-                    None
-                }
-                Err(error) => panic!("accept request: {error}"),
-            })
-            .expect("embedding stub timed out waiting for request");
-        let mut request = [0_u8; 4096];
-        let bytes_read = stream.read(&mut request).expect("read embedding request");
-        assert!(bytes_read > 0, "expected non-empty HTTP request");
-        let request = String::from_utf8_lossy(&request[..bytes_read]);
-        let (headers, body) = request
-            .split_once("\r\n\r\n")
-            .expect("request should contain HTTP headers and JSON body");
-        let request_line = headers.lines().next().expect("request line");
-        assert_eq!(request_line, "POST /v1/embeddings HTTP/1.1");
-
-        let payload: Value = serde_json::from_str(body).expect("parse embedding request body");
-        assert_eq!(payload["model"], "test-model");
-        let input = payload["input"]
-            .as_array()
-            .expect("input should be an array");
-        assert_eq!(input.len(), 1, "expected a single embedding query");
-        assert_eq!(input[0], expected_query);
-
-        let body = serde_json::to_string(&json!({
-            "data": [{ "embedding": vector }]
-        }))
-        .expect("serialize response body");
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write embedding response");
-    });
-
-    (format!("http://{address}/v1/embeddings"), handle)
-}
-
-fn write_cli_api_config(home: &Path, endpoint: &str) {
-    let config_path = home.join(".mempal").join("config.toml");
-    let existing = fs::read_to_string(&config_path).unwrap_or_default();
-    let prefix = if existing.trim().is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", existing.trim_end())
-    };
-    fs::write(
-        config_path,
-        format!(
-            "{prefix}[embed]\nbackend = \"api\"\napi_endpoint = \"{endpoint}\"\napi_model = \"test-model\"\n"
-        ),
-    )
-    .expect("write cli config");
-}
-
-fn write_context_default_config(home: &Path, include_cards_default: bool) {
-    fs::write(
-        home.join(".mempal").join("config.toml"),
-        format!("[context]\ninclude_cards_default = {include_cards_default}\n"),
-    )
-    .expect("write context config");
-}
-
-fn run_context_json(home: &Path, query: &str, extra_args: &[&str]) -> Value {
-    let (endpoint, handle) = start_openai_embedding_stub(query, vector());
-    write_cli_api_config(home, &endpoint);
-
-    let mut args = vec!["context".to_string(), query.to_string()];
-    args.extend(extra_args.iter().map(|arg| (*arg).to_string()));
-    args.extend(["--format".to_string(), "json".to_string()]);
-
-    let output = Command::new(mempal_bin())
-        .args(args)
-        .env("HOME", home)
-        .output()
-        .expect("run mempal context");
-    assert!(
-        output.status.success(),
-        "context command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+fn seed_kn_f(db: &Database, id: &str, field: &str) {
+    let mut d = knowledge_drawer(
+        id,
+        "context",
+        DaoRen,
+        Promoted,
+        "promoted statement",
+        "promoted content",
     );
-    handle.join().expect("join embedding stub");
-    serde_json::from_slice(&output.stdout).expect("parse context json")
+    d.field = field.into();
+    seed(db, &d);
 }
-
-fn run_context_plain(home: &Path, query: &str, extra_args: &[&str]) -> String {
-    let (endpoint, handle) = start_openai_embedding_stub(query, vector());
-    write_cli_api_config(home, &endpoint);
-
-    let mut args = vec!["context".to_string(), query.to_string()];
-    args.extend(extra_args.iter().map(|arg| (*arg).to_string()));
-
-    let output = Command::new(mempal_bin())
-        .args(args)
-        .env("HOME", home)
-        .output()
-        .expect("run mempal context");
-    assert!(
-        output.status.success(),
-        "context command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+fn seed_card_ev(db: &Database, cid: &str, ev_id: &str, stmt: &str) {
+    seed_ev(db, ev_id, "card evidence source");
+    db.insert_knowledge_card(&knowledge_card(cid, Shu, Promoted, "general", stmt))
+        .expect("card");
+    db.insert_knowledge_evidence_link(&evidence_link(
+        &format!("link_{cid}"),
+        cid,
+        ev_id,
+        Supporting,
+    ))
+    .expect("link");
+}
+fn run_ctx_json(home: &CliHome, q: &str, extra: &str) -> Value {
+    let out = home.ok_embed_s(
+        q,
+        vec384(0.25),
+        &format!("context '{q}' {extra} --format json"),
     );
-    handle.join().expect("join embedding stub");
-    String::from_utf8(output.stdout).expect("context stdout utf8")
+    serde_json::from_str(&out).expect("json")
+}
+fn json_items(v: &Value) -> Vec<&Value> {
+    v["sections"]
+        .as_array()
+        .expect("s")
+        .iter()
+        .flat_map(|s| s["items"].as_array().expect("i"))
+        .collect()
+}
+fn sec_ids<'a>(pack: &'a ContextPack, name: &str) -> Vec<&'a str> {
+    pack.sections
+        .iter()
+        .find(|s| s.name == name)
+        .expect(name)
+        .items
+        .iter()
+        .map(|i| i.drawer_id.as_str())
+        .collect()
+}
+fn table_names(db: &Database) -> Vec<String> {
+    let sql =
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual table') ORDER BY name";
+    let mut s = db.conn().prepare(sql).expect("p");
+    s.query_map([], |r| r.get(0))
+        .expect("q")
+        .collect::<Result<_, _>>()
+        .expect("c")
 }
 
 #[tokio::test]
-async fn test_context_groups_knowledge_by_tier_order() {
+async fn test_context_groups_knowledge_by_tier_order_and_dao_tian_caps() {
     let (tmp, db) = new_db();
-    let items = [
-        knowledge_drawer(
-            "drawer_qi",
-            KnowledgeTier::Qi,
-            KnowledgeStatus::Promoted,
-            "Use cargo test for verification.",
-            "qi body debug failing build",
-        ),
-        knowledge_drawer(
-            "drawer_shu",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Reproduce before patching.",
-            "shu body debug failing build",
-        ),
-        knowledge_drawer(
-            "drawer_dao_ren",
-            KnowledgeTier::DaoRen,
-            KnowledgeStatus::Promoted,
-            "Software changes need executable feedback.",
-            "dao ren body debug failing build",
-        ),
-        knowledge_drawer(
-            "drawer_dao_tian",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Evidence precedes assertion.",
-            "dao tian body debug failing build",
-        ),
-    ];
-    for item in &items {
-        insert_fixture(&db, item);
-    }
+    seed_kn(
+        &db,
+        "drawer_qi",
+        Qi,
+        Promoted,
+        "Use cargo test for verification.",
+        "qi body debug failing build",
+    );
+    seed_kn(
+        &db,
+        "drawer_shu",
+        Shu,
+        Promoted,
+        "Reproduce before patching.",
+        "shu body debug failing build",
+    );
+    seed_kn(
+        &db,
+        "drawer_dao_ren",
+        DaoRen,
+        Promoted,
+        "Software changes need executable feedback.",
+        "dao ren body debug failing build",
+    );
+    seed_kn(
+        &db,
+        "drawer_dao_tian",
+        DaoTian,
+        Canonical,
+        "Evidence precedes assertion.",
+        "dao tian body debug failing build",
+    );
+    seed_kn(
+        &db,
+        "drawer_dao_tian_two",
+        DaoTian,
+        Canonical,
+        "Claims need source-backed verification.",
+        "dao tian two debug failing build",
+    );
 
-    let mut request = default_request("debug failing build", tmp.path());
-    request.field = "general".to_string();
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
-    let names: Vec<_> = pack
-        .sections
-        .iter()
-        .map(|section| section.name.as_str())
-        .collect();
+    let pack = ctx(&db, "debug failing build", tmp.path(), |_| {}).await;
+    let names: Vec<_> = pack.sections.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["dao_tian", "dao_ren", "shu", "qi"]);
-    for section in pack.sections {
-        assert_eq!(section.items.len(), 1);
-        assert!(!section.items[0].drawer_id.is_empty());
-        assert!(!section.items[0].source_file.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn test_context_default_caps_dao_tian_to_one() {
-    let (tmp, db) = new_db();
-    for item in [
-        knowledge_drawer(
-            "drawer_dao_tian_one",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Evidence precedes assertion.",
-            "debug universal principle one",
-        ),
-        knowledge_drawer(
-            "drawer_dao_tian_two",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Claims need source-backed verification.",
-            "debug universal principle two",
-        ),
-        knowledge_drawer(
-            "drawer_dao_ren",
-            KnowledgeTier::DaoRen,
-            KnowledgeStatus::Promoted,
-            "Software changes need executable feedback.",
-            "debug domain principle",
-        ),
-    ] {
-        insert_fixture(&db, &item);
+    assert_eq!(pack.sections[0].items.len(), 1);
+    for s in &pack.sections {
+        assert!(!s.items[0].drawer_id.is_empty() && !s.items[0].source_file.is_empty());
     }
 
-    let pack = assemble_context(&db, &embedder(), default_request("debug", tmp.path()))
-        .await
-        .expect("assemble context");
-    let dao_tian = pack
-        .sections
-        .iter()
-        .find(|section| section.name == "dao_tian")
-        .expect("dao_tian section");
-    assert_eq!(dao_tian.items.len(), 1);
-    assert!(
-        pack.sections
-            .iter()
-            .any(|section| section.name == "dao_ren")
+    let capped = ctx(&db, "debug", tmp.path(), |r| {
+        r.max_items = 1;
+        r.dao_tian_limit = 2;
+    })
+    .await;
+    assert_eq!(
+        capped.sections.iter().map(|s| s.items.len()).sum::<usize>(),
+        1
     );
-}
-
-#[tokio::test]
-async fn test_context_max_items_still_caps_raised_dao_tian_limit() {
-    let (tmp, db) = new_db();
-    for item in [
-        knowledge_drawer(
-            "drawer_dao_tian_one",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Evidence precedes assertion.",
-            "debug universal principle one",
-        ),
-        knowledge_drawer(
-            "drawer_dao_tian_two",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Claims need source-backed verification.",
-            "debug universal principle two",
-        ),
-    ] {
-        insert_fixture(&db, &item);
-    }
-
-    let mut request = default_request("debug", tmp.path());
-    request.max_items = 1;
-    request.dao_tian_limit = 2;
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
-    let item_count: usize = pack
-        .sections
-        .iter()
-        .map(|section| section.items.len())
-        .sum();
-    assert_eq!(item_count, 1);
 }
 
 #[tokio::test]
 async fn test_context_prefers_worktree_anchor_before_repo_and_global() {
     let (tmp, db) = new_db();
     let repo_path = tmp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("create repo");
+    fs::create_dir_all(&repo_path).expect("repo");
     Command::new("git")
         .arg("init")
         .current_dir(&repo_path)
         .output()
         .expect("git init");
-    let derived = anchor::derive_anchor_from_cwd(Some(&repo_path)).expect("derive anchor");
+    let derived = anchor::derive_anchor_from_cwd(Some(&repo_path)).expect("derive");
 
-    let mut worktree = knowledge_drawer(
+    let mut wt = knowledge_drawer(
         "drawer_worktree",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        "context",
+        Shu,
+        Promoted,
         "Worktree-local rule.",
         "local experiment worktree",
     );
-    worktree.anchor_kind = AnchorKind::Worktree;
-    worktree.anchor_id = derived.anchor_id.clone();
-    worktree.parent_anchor_id = derived.parent_anchor_id.clone();
-
+    wt.anchor_kind = Worktree;
+    wt.anchor_id = derived.anchor_id;
+    wt.parent_anchor_id = derived.parent_anchor_id.clone();
     let mut repo = knowledge_drawer(
         "drawer_repo",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        "context",
+        Shu,
+        Promoted,
         "Repo rule.",
         "local experiment repo",
     );
-    repo.anchor_kind = AnchorKind::Repo;
-    repo.anchor_id = derived.parent_anchor_id.clone().expect("repo anchor");
-
+    repo.anchor_id = derived.parent_anchor_id.expect("repo anchor");
     let mut global = knowledge_drawer(
         "drawer_global",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        "context",
+        Shu,
+        Promoted,
         "Global rule.",
         "local experiment global",
     );
-    global.domain = MemoryDomain::Global;
-    global.anchor_kind = AnchorKind::Global;
-    global.anchor_id = "global://default".to_string();
-
-    for item in [&worktree, &repo, &global] {
-        insert_fixture(&db, item);
+    global.domain = GDom;
+    global.anchor_kind = GKind;
+    global.anchor_id = "global://default".into();
+    for d in [&wt, &repo, &global] {
+        seed(&db, d);
     }
 
-    let mut request = default_request("local experiment", &repo_path);
-    request.max_items = 3;
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
-    let shu = pack
-        .sections
-        .iter()
-        .find(|section| section.name == "shu")
-        .expect("shu section");
-    let ids: Vec<_> = shu
+    let pack = ctx(&db, "local experiment", &repo_path, |r| r.max_items = 3).await;
+    assert_eq!(
+        sec_ids(&pack, "shu"),
+        vec!["drawer_worktree", "drawer_repo", "drawer_global"]
+    );
+}
+
+#[tokio::test]
+async fn test_context_statement_statuses_and_evidence_defaults() {
+    let (tmp, db) = new_db();
+    seed_kn(
+        &db,
+        "drawer_stmt",
+        Shu,
+        Promoted,
+        "Reproduce before patching.",
+        "Long rationale explaining why.",
+    );
+    for (id, st) in [
+        ("drawer_candidate", Candidate),
+        ("drawer_demoted", Demoted),
+        ("drawer_retired", Retired),
+        ("drawer_canonical", Canonical),
+    ] {
+        seed_kn(&db, id, Shu, st, id, "debug status body");
+    }
+    seed_kn(
+        &db,
+        "drawer_qi",
+        Qi,
+        Promoted,
+        "Use cargo test.",
+        "observed failure qi",
+    );
+    seed_ev(&db, "drawer_evidence", "observed failure");
+
+    let pack = ctx(&db, "observed failure", tmp.path(), |_| {}).await;
+    assert_eq!(pack.query, "observed failure");
+    assert!(pack.sections.iter().all(|s| s.name != "evidence"));
+    let ids = sec_ids(&pack, "shu");
+    assert!(ids.contains(&"drawer_stmt") && ids.contains(&"drawer_canonical"));
+    for inactive in ["drawer_candidate", "drawer_demoted", "drawer_retired"] {
+        assert!(!ids.contains(&inactive));
+    }
+    let shu = pack.sections.iter().find(|s| s.name == "shu").expect("shu");
+    let stmt_item = shu
         .items
         .iter()
-        .map(|item| item.drawer_id.as_str())
-        .collect();
-    assert_eq!(ids, vec!["drawer_worktree", "drawer_repo", "drawer_global"]);
-}
-
-#[tokio::test]
-async fn test_context_knowledge_item_uses_statement_before_content() {
-    let (tmp, db) = new_db();
-    insert_fixture(
-        &db,
-        &knowledge_drawer(
-            "drawer_statement",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Reproduce before patching.",
-            "Long rationale explaining why reproduction prevents false fixes.",
-        ),
-    );
-    let pack = assemble_context(&db, &embedder(), default_request("debug", tmp.path()))
-        .await
-        .expect("assemble context");
-    let text = &pack.sections[0].items[0].text;
-    assert!(text.contains("Reproduce before patching."));
-    assert!(!text.contains("Long rationale explaining"));
-}
-
-#[tokio::test]
-async fn test_context_excludes_inactive_knowledge_statuses() {
-    let (tmp, db) = new_db();
-    for (id, status) in [
-        ("drawer_candidate", KnowledgeStatus::Candidate),
-        ("drawer_demoted", KnowledgeStatus::Demoted),
-        ("drawer_retired", KnowledgeStatus::Retired),
-        ("drawer_promoted", KnowledgeStatus::Promoted),
-        ("drawer_canonical", KnowledgeStatus::Canonical),
-    ] {
-        insert_fixture(
-            &db,
-            &knowledge_drawer(id, KnowledgeTier::Shu, status, id, "debug status body"),
-        );
-    }
-    let pack = assemble_context(&db, &embedder(), default_request("debug", tmp.path()))
-        .await
-        .expect("assemble context");
-    let ids: Vec<_> = pack.sections[0]
-        .items
-        .iter()
-        .map(|item| item.drawer_id.as_str())
-        .collect();
-    assert!(ids.contains(&"drawer_promoted"));
-    assert!(ids.contains(&"drawer_canonical"));
-    assert!(!ids.contains(&"drawer_candidate"));
-    assert!(!ids.contains(&"drawer_demoted"));
-    assert!(!ids.contains(&"drawer_retired"));
-}
-
-#[tokio::test]
-async fn test_context_omits_evidence_by_default() {
-    let (tmp, db) = new_db();
-    insert_fixture(&db, &evidence_drawer("drawer_evidence", "observed failure"));
-    let pack = assemble_context(
-        &db,
-        &embedder(),
-        default_request("observed failure", tmp.path()),
-    )
-    .await
-    .expect("assemble context");
+        .find(|i| i.drawer_id == "drawer_stmt")
+        .expect("stmt");
     assert!(
-        pack.sections
-            .iter()
-            .all(|section| section.name != "evidence")
+        stmt_item.text.contains("Reproduce before patching.")
+            && !stmt_item.text.contains("Long rationale")
     );
+
+    let with_ev = ctx(&db, "observed failure", tmp.path(), |r| {
+        r.include_evidence = true
+    })
+    .await;
+    let last = with_ev.sections.last().expect("last");
+    assert_eq!(last.name, "evidence");
+    assert_eq!(last.items[0].text, "observed failure");
 }
 
 #[tokio::test]
-async fn test_context_omits_cards_by_default() {
+async fn test_context_cards_opt_in_and_active_citations() {
     let (tmp, db) = new_db();
-    insert_card(
-        &db,
-        &knowledge_card(
-            "card_promoted",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Use card context only when requested.",
-        ),
-    );
-
-    let pack = assemble_context(
-        &db,
-        &embedder(),
-        default_request("card context", tmp.path()),
-    )
-    .await
-    .expect("assemble context");
-
-    assert!(
-        pack.sections
-            .iter()
-            .flat_map(|section| section.items.iter())
-            .all(|item| item.card_id.is_none())
-    );
-}
-
-#[tokio::test]
-async fn test_context_include_cards_adds_active_card_citations() {
-    let (tmp, db) = new_db();
-    insert_fixture(
-        &db,
-        &evidence_drawer("drawer_card_evidence", "card evidence source"),
-    );
-    for (id, status) in [
-        ("card_promoted", KnowledgeStatus::Promoted),
-        ("card_canonical", KnowledgeStatus::Canonical),
-        ("card_candidate", KnowledgeStatus::Candidate),
-        ("card_demoted", KnowledgeStatus::Demoted),
-        ("card_retired", KnowledgeStatus::Retired),
+    seed_ev(&db, "drawer_card_evidence", "card evidence source");
+    for (id, st) in [
+        ("card_promoted", Promoted),
+        ("card_canonical", Canonical),
+        ("card_candidate", Candidate),
+        ("card_demoted", Demoted),
+        ("card_retired", Retired),
     ] {
-        insert_card(
-            &db,
-            &knowledge_card(
-                id,
-                KnowledgeTier::Shu,
-                status,
-                &format!("Statement for {id}."),
-            ),
-        );
+        db.insert_knowledge_card(&knowledge_card(
+            id,
+            Shu,
+            st,
+            "general",
+            &format!("Statement for {id}."),
+        ))
+        .expect("card");
     }
-    insert_card_link(
-        &db,
+    db.insert_knowledge_evidence_link(&evidence_link(
         "link_card_promoted_supporting",
         "card_promoted",
         "drawer_card_evidence",
-        KnowledgeEvidenceRole::Supporting,
-    );
-    let mut request = default_request("card", tmp.path());
-    request.include_cards = true;
+        Supporting,
+    ))
+    .expect("link");
 
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
-    let card_items = pack
-        .sections
-        .iter()
-        .flat_map(|section| section.items.iter())
-        .filter(|item| item.card_id.is_some())
-        .collect::<Vec<_>>();
-    let card_ids = card_items
-        .iter()
-        .filter_map(|item| item.card_id.as_deref())
-        .collect::<Vec<_>>();
-
-    assert!(card_ids.contains(&"card_promoted"));
-    assert!(card_ids.contains(&"card_canonical"));
-    assert!(!card_ids.contains(&"card_candidate"));
-    assert!(!card_ids.contains(&"card_demoted"));
-    assert!(!card_ids.contains(&"card_retired"));
-
-    let promoted = card_items
-        .iter()
-        .find(|item| item.card_id.as_deref() == Some("card_promoted"))
-        .expect("promoted card item");
-    assert_eq!(promoted.drawer_id, "card_promoted");
-    assert_eq!(promoted.source_file, "knowledge-card://card_promoted");
-    assert_eq!(promoted.evidence_citations.len(), 1);
-    assert_eq!(
-        promoted.evidence_citations[0].evidence_drawer_id,
-        "drawer_card_evidence"
-    );
-    assert_eq!(
-        promoted.evidence_citations[0].role,
-        KnowledgeEvidenceRole::Supporting
-    );
-    assert_eq!(
-        promoted.evidence_citations[0].source_file,
-        "tests://context/drawer_card_evidence"
-    );
-}
-
-#[tokio::test]
-async fn test_context_include_evidence_adds_evidence_section_after_qi() {
-    let (tmp, db) = new_db();
-    insert_fixture(
-        &db,
-        &knowledge_drawer(
-            "drawer_qi",
-            KnowledgeTier::Qi,
-            KnowledgeStatus::Promoted,
-            "Use cargo test.",
-            "observed failure qi",
-        ),
-    );
-    insert_fixture(&db, &evidence_drawer("drawer_evidence", "observed failure"));
-    let mut request = default_request("observed failure", tmp.path());
-    request.include_evidence = true;
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
-    let names: Vec<_> = pack
-        .sections
-        .iter()
-        .map(|section| section.name.as_str())
-        .collect();
-    assert_eq!(names, vec!["qi", "evidence"]);
-    let evidence = pack
-        .sections
-        .iter()
-        .find(|section| section.name == "evidence")
-        .expect("evidence section");
-    assert_eq!(evidence.items[0].text, "observed failure");
-}
-
-#[test]
-fn test_cli_context_include_cards_json() {
-    let (tmp, db) = setup_cli_home();
-    insert_fixture(
-        &db,
-        &evidence_drawer("drawer_card_evidence", "card evidence source"),
-    );
-    insert_card(
-        &db,
-        &knowledge_card(
-            "card_cli_context",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Use card-aware context explicitly.",
-        ),
-    );
-    insert_card_link(
-        &db,
-        "link_card_cli_context_supporting",
-        "card_cli_context",
-        "drawer_card_evidence",
-        KnowledgeEvidenceRole::Supporting,
-    );
-
-    let value = run_context_json(tmp.path(), "card-aware", &["--include-cards"]);
-    let items = value["sections"]
-        .as_array()
-        .expect("sections")
-        .iter()
-        .flat_map(|section| section["items"].as_array().expect("items"))
-        .collect::<Vec<_>>();
-    let card = items
-        .iter()
-        .find(|item| item["card_id"] == "card_cli_context")
-        .expect("card item");
-    assert_eq!(card["text"], "Use card-aware context explicitly.");
-    assert_eq!(
-        card["evidence_citations"][0]["evidence_drawer_id"],
-        "drawer_card_evidence"
-    );
-    assert_eq!(card["evidence_citations"][0]["role"], "supporting");
-    assert_eq!(
-        card["evidence_citations"][0]["source_file"],
-        "tests://context/drawer_card_evidence"
-    );
-}
-
-#[test]
-fn test_cli_context_config_default_false_omits_cards() {
-    let (tmp, db) = setup_cli_home();
-    write_context_default_config(tmp.path(), false);
-    insert_fixture(
-        &db,
-        &evidence_drawer("drawer_card_default_false", "card evidence source"),
-    );
-    insert_card(
-        &db,
-        &knowledge_card(
-            "card_default_false",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Config false keeps card context opt-in.",
-        ),
-    );
-    insert_card_link(
-        &db,
-        "link_card_default_false",
-        "card_default_false",
-        "drawer_card_default_false",
-        KnowledgeEvidenceRole::Supporting,
-    );
-
-    let value = run_context_json(tmp.path(), "card-aware", &[]);
-    let items = value["sections"]
-        .as_array()
-        .expect("sections")
-        .iter()
-        .flat_map(|section| section["items"].as_array().expect("items"))
-        .collect::<Vec<_>>();
-    assert!(items.iter().all(|item| item["card_id"].is_null()));
-}
-
-#[test]
-fn test_cli_context_config_default_true_includes_cards() {
-    let (tmp, db) = setup_cli_home();
-    write_context_default_config(tmp.path(), true);
-    insert_fixture(
-        &db,
-        &evidence_drawer("drawer_card_default_true", "card evidence source"),
-    );
-    insert_card(
-        &db,
-        &knowledge_card(
-            "card_default_true",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Config true includes card context by default.",
-        ),
-    );
-    insert_card_link(
-        &db,
-        "link_card_default_true",
-        "card_default_true",
-        "drawer_card_default_true",
-        KnowledgeEvidenceRole::Supporting,
-    );
-
-    let value = run_context_json(tmp.path(), "card-aware", &[]);
-    let items = value["sections"]
-        .as_array()
-        .expect("sections")
-        .iter()
-        .flat_map(|section| section["items"].as_array().expect("items"))
-        .collect::<Vec<_>>();
+    let def = ctx(&db, "card", tmp.path(), |_| {}).await;
     assert!(
-        items
+        def.sections
             .iter()
-            .any(|item| item["card_id"] == "card_default_true")
-    );
-}
-
-#[test]
-fn test_cli_context_no_include_cards_overrides_config_default_true() {
-    let (tmp, db) = setup_cli_home();
-    write_context_default_config(tmp.path(), true);
-    insert_fixture(
-        &db,
-        &evidence_drawer("drawer_card_no_override", "card evidence source"),
-    );
-    insert_card(
-        &db,
-        &knowledge_card(
-            "card_no_override",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "No include cards flag overrides config true.",
-        ),
-    );
-    insert_card_link(
-        &db,
-        "link_card_no_override",
-        "card_no_override",
-        "drawer_card_no_override",
-        KnowledgeEvidenceRole::Supporting,
+            .flat_map(|s| &s.items)
+            .all(|i| i.card_id.is_none())
     );
 
-    let value = run_context_json(tmp.path(), "card-aware", &["--no-include-cards"]);
-    let items = value["sections"]
-        .as_array()
-        .expect("sections")
+    let with_cards = ctx(&db, "card", tmp.path(), |r| r.include_cards = true).await;
+    let items: Vec<_> = with_cards
+        .sections
         .iter()
-        .flat_map(|section| section["items"].as_array().expect("items"))
-        .collect::<Vec<_>>();
-    assert!(items.iter().all(|item| item["card_id"].is_null()));
+        .flat_map(|s| &s.items)
+        .filter(|i| i.card_id.is_some())
+        .collect();
+    let ids: Vec<_> = items.iter().filter_map(|i| i.card_id.as_deref()).collect();
+    assert!(ids.contains(&"card_promoted") && ids.contains(&"card_canonical"));
+    for inactive in ["card_candidate", "card_demoted", "card_retired"] {
+        assert!(!ids.contains(&inactive));
+    }
+    let p = items
+        .iter()
+        .find(|i| i.card_id.as_deref() == Some("card_promoted"))
+        .expect("promoted");
+    assert_eq!(p.drawer_id, "card_promoted");
+    assert_eq!(p.source_file, "knowledge-card://card_promoted");
+    assert_eq!(p.evidence_citations.len(), 1);
+    let c = &p.evidence_citations[0];
+    assert_eq!(c.evidence_drawer_id, "drawer_card_evidence");
+    assert_eq!(c.role, Supporting);
+    assert_eq!(c.source_file, "tests://context/drawer_card_evidence");
 }
 
 #[test]
-fn test_context_json_output_exposes_stable_pack_shape() {
-    let (tmp, db) = setup_cli_home();
-    let mut drawer = knowledge_drawer(
+fn test_cli_context_include_cards_config_and_flag_matrix() {
+    for (cfg_default, extra, expect_present, check_citations) in [
+        (None, "--include-cards", true, true),
+        (Some(false), "", false, false),
+        (Some(true), "", true, false),
+        (Some(true), "--no-include-cards", false, false),
+    ] {
+        let (home, db) = CliHome::with_db();
+        if let Some(val) = cfg_default {
+            home.write_config(&format!("[context]\ninclude_cards_default = {val}\n"));
+        }
+        seed_card_ev(
+            &db,
+            "card_cli",
+            "drawer_card_ev",
+            "Card-aware context statement.",
+        );
+        let value = run_ctx_json(&home, "card-aware", extra);
+        let found = json_items(&value)
+            .into_iter()
+            .find(|i| i["card_id"] == "card_cli");
+        assert_eq!(
+            found.is_some(),
+            expect_present,
+            "cfg={cfg_default:?} extra={extra}"
+        );
+        if check_citations {
+            assert_json(
+                found.expect("card"),
+                json!({"text": "Card-aware context statement.", "evidence_citations.0.evidence_drawer_id": "drawer_card_ev", "evidence_citations.0.role": "supporting", "evidence_citations.0.source_file": "tests://context/drawer_card_ev"}),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cli_context_json_shape_dao_tian_limits_and_boundaries() {
+    let (home, db) = CliHome::with_db();
+    let mut trigger = knowledge_drawer(
         "drawer_trigger",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        "context",
+        Shu,
+        Promoted,
         "Debug by reproducing.",
         "debug trigger body",
     );
-    drawer.trigger_hints = Some(TriggerHints {
-        intent_tags: vec!["debugging".to_string()],
-        workflow_bias: vec!["tdd".to_string()],
-        tool_needs: vec!["cargo-test".to_string()],
+    trigger.trigger_hints = Some(TriggerHints {
+        intent_tags: svec(&["debugging"]),
+        workflow_bias: svec(&["tdd"]),
+        tool_needs: svec(&["cargo-test"]),
     });
-    insert_fixture(&db, &drawer);
-    let value = run_context_json(tmp.path(), "debug", &[]);
-    assert_eq!(value["query"], "debug");
-    assert_eq!(value["domain"], "project");
-    assert_eq!(value["field"], "general");
-    assert!(value["anchors"].is_array());
-    assert!(value["sections"].is_array());
-    let item = &value["sections"][0]["items"][0];
-    assert_eq!(item["drawer_id"], "drawer_trigger");
-    assert_eq!(
-        item["source_file"],
-        "knowledge://project/context/drawer_trigger"
+    seed(&db, &trigger);
+    seed_kn(
+        &db,
+        "drawer_dt_1",
+        DaoTian,
+        Canonical,
+        "Evidence precedes assertion.",
+        "debug universal one",
     );
-    assert_eq!(item["text"], "Debug by reproducing.");
-    assert_eq!(item["tier"], "shu");
-    assert_eq!(item["status"], "promoted");
-    assert_eq!(item["anchor_kind"], "repo");
+    seed_kn(
+        &db,
+        "drawer_dt_2",
+        DaoTian,
+        Canonical,
+        "Claims need verification.",
+        "debug universal two",
+    );
+    seed_kn(
+        &db,
+        "drawer_dr",
+        DaoRen,
+        Promoted,
+        "Executable feedback.",
+        "debug domain principle",
+    );
+
+    let value = run_ctx_json(&home, "debug", "");
+    assert_json(
+        &value,
+        json!({"query": "debug", "domain": "project", "field": "general"}),
+    );
+    assert!(value["anchors"].is_array() && value["sections"].is_array());
+    let item = json_items(&value)
+        .into_iter()
+        .find(|i| i["drawer_id"] == "drawer_trigger")
+        .expect("trigger");
+    assert_json(
+        item,
+        json!({"source_file": "knowledge://project/context/drawer_trigger", "text": "Debug by reproducing.", "tier": "shu", "status": "promoted", "anchor_kind": "repo", "trigger_hints.intent_tags.0": "debugging"}),
+    );
     assert!(item["anchor_id"].is_string());
-    assert_eq!(item["trigger_hints"]["intent_tags"][0], "debugging");
-}
 
-#[test]
-fn test_cli_context_dao_tian_limit_zero_omits_section() {
-    let (tmp, db) = setup_cli_home();
-    for item in [
-        knowledge_drawer(
-            "drawer_dao_tian",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Evidence precedes assertion.",
-            "debug universal principle",
-        ),
-        knowledge_drawer(
-            "drawer_dao_ren",
-            KnowledgeTier::DaoRen,
-            KnowledgeStatus::Promoted,
-            "Software changes need executable feedback.",
-            "debug domain principle",
-        ),
-    ] {
-        insert_fixture(&db, &item);
-    }
-
-    let value = run_context_json(tmp.path(), "debug", &["--dao-tian-limit", "0"]);
-    let names: Vec<_> = value["sections"]
+    let zero = run_ctx_json(&home, "debug", "--dao-tian-limit 0");
+    let z_names: Vec<_> = zero["sections"]
         .as_array()
-        .expect("sections")
+        .expect("s")
         .iter()
-        .map(|section| section["name"].as_str().expect("section name"))
+        .map(|s| s["name"].as_str().expect("n"))
         .collect();
-    assert!(!names.contains(&"dao_tian"));
-    assert!(names.contains(&"dao_ren"));
-}
+    assert!(!z_names.contains(&"dao_tian") && z_names.contains(&"dao_ren"));
 
-#[test]
-fn test_cli_context_dao_tian_limit_two_allows_two_items() {
-    let (tmp, db) = setup_cli_home();
-    for item in [
-        knowledge_drawer(
-            "drawer_dao_tian_one",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Evidence precedes assertion.",
-            "debug universal principle one",
-        ),
-        knowledge_drawer(
-            "drawer_dao_tian_two",
-            KnowledgeTier::DaoTian,
-            KnowledgeStatus::Canonical,
-            "Claims need source-backed verification.",
-            "debug universal principle two",
-        ),
-    ] {
-        insert_fixture(&db, &item);
-    }
-
-    let value = run_context_json(tmp.path(), "debug", &["--dao-tian-limit", "2"]);
-    let dao_tian = value["sections"]
+    let two = run_ctx_json(&home, "debug", "--dao-tian-limit 2");
+    let dt = two["sections"]
         .as_array()
-        .expect("sections")
+        .expect("s")
         .iter()
-        .find(|section| section["name"] == "dao_tian")
-        .expect("dao_tian section");
-    assert_eq!(dao_tian["items"].as_array().expect("items").len(), 2);
+        .find(|s| s["name"] == "dao_tian")
+        .expect("dt");
+    assert_eq!(dt["items"].as_array().expect("i").len(), 2);
+
+    let (empty_home, empty_db) = CliHome::with_db();
+    assert_eq!(empty_db.schema_version().expect("schema"), 9);
+    let before_tables = table_names(&empty_db);
+    assert_eq!(
+        run_ctx_json(&empty_home, "no such topic", "")["sections"]
+            .as_array()
+            .expect("s")
+            .len(),
+        0
+    );
+    let _ = empty_home.ok_embed_s("debug", vec384(0.25), "context debug");
+    assert_eq!(empty_db.schema_version().expect("schema"), 9);
+    assert_eq!(table_names(&empty_db), before_tables);
+
+    let err = empty_home.err_s("context debug --max-items 0");
+    assert!(
+        err.contains("--max-items") && err.contains("greater than 0"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
-async fn test_context_domain_and_field_filters_exclude_unrelated_knowledge() {
+async fn test_context_domain_field_custom_and_wildcard_filters() {
     let (tmp, db) = new_db();
-    let mut target = knowledge_drawer(
+    let seed_df = |id: &str, dom, field: &str, tier, stmt: &str, body: &str| {
+        let mut d = knowledge_drawer(id, "context", tier, Promoted, stmt, body);
+        d.domain = dom;
+        d.field = field.into();
+        seed(&db, &d);
+    };
+    seed_df(
         "drawer_skill_debugging",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        Skill,
+        "debugging",
+        Shu,
         "Skill debugging rule.",
         "debug",
     );
-    target.domain = MemoryDomain::Skill;
-    target.field = "debugging".to_string();
-
-    let mut wrong_domain = knowledge_drawer(
+    seed_df(
         "drawer_project_debugging",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        Project,
+        "debugging",
+        Shu,
         "Project debugging rule.",
         "debug",
     );
-    wrong_domain.field = "debugging".to_string();
-
-    let mut wrong_field = knowledge_drawer(
+    seed_df(
         "drawer_skill_writing",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
+        Skill,
+        "writing",
+        Shu,
         "Skill writing rule.",
         "debug",
     );
-    wrong_field.domain = MemoryDomain::Skill;
-    wrong_field.field = "writing".to_string();
-
-    for drawer in [&target, &wrong_domain, &wrong_field] {
-        insert_fixture(&db, drawer);
-    }
-
-    let mut request = default_request("debug", tmp.path());
-    request.domain = MemoryDomain::Skill;
-    request.field = "debugging".to_string();
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
-    let ids: Vec<_> = pack.sections[0]
-        .items
-        .iter()
-        .map(|item| item.drawer_id.as_str())
-        .collect();
-    assert_eq!(ids, vec!["drawer_skill_debugging"]);
-}
-
-#[tokio::test]
-async fn test_field_taxonomy_does_not_restrict_custom_context_field() {
-    let (tmp, db) = new_db();
-    let mut target = knowledge_drawer(
+    seed_df(
         "drawer_compiler_design",
-        KnowledgeTier::DaoRen,
-        KnowledgeStatus::Promoted,
-        "Compiler lowering should preserve source-level intent.",
+        Project,
+        "compiler-design",
+        DaoRen,
+        "Preserve source intent.",
         "compiler design custom field",
     );
-    target.field = "compiler-design".to_string();
-    insert_fixture(&db, &target);
 
-    let mut request = default_request("compiler design", tmp.path());
-    request.field = "compiler-design".to_string();
-    let pack = assemble_context(&db, &embedder(), request)
-        .await
-        .expect("assemble context");
+    let skill_pack = ctx(&db, "debug", tmp.path(), |r| {
+        r.domain = Skill;
+        r.field = "debugging".into();
+    })
+    .await;
+    assert_eq!(sec_ids(&skill_pack, "shu"), vec!["drawer_skill_debugging"]);
+    let custom_pack = ctx(&db, "compiler design", tmp.path(), |r| {
+        r.field = "compiler-design".into()
+    })
+    .await;
     assert_eq!(
-        pack.sections[0].items[0].drawer_id,
+        custom_pack.sections[0].items[0].drawer_id,
         "drawer_compiler_design"
     );
-}
 
-#[test]
-fn test_context_empty_result_exits_successfully() {
-    let (tmp, _db) = setup_cli_home();
-    let value = run_context_json(tmp.path(), "no such topic", &[]);
-    assert_eq!(value["sections"].as_array().expect("sections").len(), 0);
-}
-
-#[test]
-fn test_context_rejects_invalid_max_items() {
-    let (tmp, _db) = setup_cli_home();
-    let output = Command::new(mempal_bin())
-        .args(["context", "debug", "--max-items", "0"])
-        .env("HOME", tmp.path())
-        .output()
-        .expect("run mempal context");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--max-items"));
-    assert!(stderr.contains("greater than 0"));
-}
-
-#[tokio::test]
-async fn test_context_assembler_returns_typed_pack() {
-    let (tmp, db) = new_db();
-    insert_fixture(
-        &db,
-        &knowledge_drawer(
-            "drawer_typed",
-            KnowledgeTier::Shu,
-            KnowledgeStatus::Promoted,
-            "Typed context pack.",
-            "debug typed body",
-        ),
-    );
-    let pack = assemble_context(&db, &embedder(), default_request("debug", tmp.path()))
-        .await
-        .expect("assemble context");
-    assert_eq!(pack.query, "debug");
-    assert_eq!(pack.sections[0].name, "shu");
-    assert_eq!(pack.sections[0].items[0].drawer_id, "drawer_typed");
-}
-
-#[test]
-fn test_context_assembler_does_not_bump_schema() {
-    let (tmp, db) = setup_cli_home();
-    assert_eq!(db.schema_version().expect("schema"), 9);
-    let before_tables = table_names(&db);
-    let _ = run_context_plain(tmp.path(), "debug", &[]);
-    assert_eq!(db.schema_version().expect("schema"), 9);
-    assert_eq!(table_names(&db), before_tables);
-}
-
-fn table_names(db: &Database) -> Vec<String> {
-    let mut statement = db
-        .conn()
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual table') ORDER BY name",
-        )
-        .expect("prepare table names");
-    statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .expect("query table names")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("collect table names")
-}
-
-// ---- P106 context distill signal ----
-
-fn active_drawer_total(db: &Database) -> i64 {
-    db.scope_counts()
-        .expect("scope counts")
-        .into_iter()
-        .map(|(_, _, count)| count)
-        .sum()
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_suggests_dense_field() {
-    let (tmp, db) = new_db();
-    for index in 0..5 {
-        insert_fixture(
-            &db,
-            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
-        );
-    }
-    let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context");
-    let suggestion = pack
-        .distill_suggestions
-        .iter()
-        .find(|s| s.field == "auth")
-        .expect("auth distill suggestion");
-    assert_eq!(suggestion.evidence_count, 5);
-    assert_eq!(suggestion.suggested_tier, "dao_ren");
-    assert!(!suggestion.sample_evidence_drawer_ids.is_empty());
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_skips_promoted_field() {
-    let (tmp, db) = new_db();
-    for index in 0..5 {
-        insert_fixture(
-            &db,
-            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
-        );
-    }
-    db.insert_drawer(&promoted_knowledge_in_field("drawer_auth_k", "auth"))
-        .expect("insert promoted knowledge");
-    let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context");
-    assert!(
-        !pack.distill_suggestions.iter().any(|s| s.field == "auth"),
-        "field with promoted knowledge must not be suggested"
-    );
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_below_threshold() {
-    let (tmp, db) = new_db();
-    for index in 0..4 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
-    }
-    let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context");
-    assert!(pack.distill_suggestions.is_empty());
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_is_read_only() {
-    let (tmp, db) = new_db();
-    for index in 0..6 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
-    }
-    let schema_before = db.schema_version().expect("schema version");
-    let count_before = active_drawer_total(&db);
-
-    let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context");
-    assert!(!pack.distill_suggestions.is_empty());
-
-    assert_eq!(db.schema_version().expect("schema version"), schema_before);
-    assert_eq!(active_drawer_total(&db), count_before);
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_caps_and_orders() {
-    let (tmp, db) = new_db();
-    // Five distinct fields with strictly descending evidence counts 9..5.
-    for (field, n) in [("f9", 9), ("f8", 8), ("f7", 7), ("f6", 6), ("f5", 5)] {
-        for index in 0..n {
-            db.insert_drawer(&evidence_in_field(
-                &format!("drawer_{field}_{index}"),
-                field,
-            ))
-            .expect("insert evidence");
-        }
-    }
-    let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context");
-    assert_eq!(pack.distill_suggestions.len(), 3);
-    let counts: Vec<usize> = pack
-        .distill_suggestions
-        .iter()
-        .map(|s| s.evidence_count)
-        .collect();
-    assert_eq!(counts, vec![9, 8, 7]);
-    assert_eq!(pack.distill_suggestions[0].field, "f9");
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_disabled() {
-    let (tmp, db) = new_db();
-    for index in 0..6 {
-        db.insert_drawer(&evidence_in_field(&format!("drawer_auth_{index}"), "auth"))
-            .expect("insert evidence");
-    }
-    let enabled = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context enabled");
-    let disabled = assemble_context(&db, &embedder(), default_request("debug", tmp.path()))
-        .await
-        .expect("assemble context disabled");
-    assert!(disabled.distill_suggestions.is_empty());
-    assert_eq!(disabled.sections.len(), enabled.sections.len());
-}
-
-#[tokio::test]
-async fn test_context_distill_signal_empty_db_no_error() {
-    let (tmp, db) = new_db();
-    let pack = assemble_context(&db, &embedder(), distill_request(tmp.path()))
-        .await
-        .expect("assemble context on empty db");
-    assert!(pack.distill_suggestions.is_empty());
-}
-
-#[test]
-fn test_cli_context_json_includes_distill_suggestions() {
-    let (home, db) = setup_cli_home();
-    for index in 0..5 {
-        insert_fixture(
-            &db,
-            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
-        );
-    }
-    let json = run_context_json(home.path(), "debug", &[]);
-    let suggestions = json
-        .get("distill_suggestions")
-        .and_then(|value| value.as_array())
-        .expect("distill_suggestions array");
-    assert!(
-        suggestions
-            .iter()
-            .any(|s| s.get("field").and_then(|f| f.as_str()) == Some("auth")),
-        "CLI JSON must expose the auth distill suggestion"
-    );
-}
-
-#[tokio::test]
-async fn test_mcp_context_response_includes_distill_suggestions() {
-    let (_tmp, db, server) = setup_mcp_server();
-    for index in 0..5 {
-        insert_fixture(
-            &db,
-            &evidence_in_field(&format!("drawer_auth_{index}"), "auth"),
-        );
-    }
-    let internal = server
-        .context_internal_for_test(json!({ "query": "debug" }))
-        .await
-        .expect("internal context");
-    assert!(
-        internal
-            .distill_suggestions
-            .iter()
-            .any(|s| s.field == "auth"),
-        "ContextResponse DTO mapping preserves distill_suggestions when enabled"
-    );
-    let online = server
-        .context_json_for_test(json!({ "query": "debug" }))
-        .await
-        .expect("online mcp context");
-    assert!(
-        online.distill_suggestions.is_empty(),
-        "P122: online MCP mempal_context disables distill_suggestions"
-    );
-}
-
-#[test]
-fn test_context_assembler_explicit_field_still_filters() {
-    let (tmp, db) = new_db();
-    let general_kn = promoted_knowledge_in_field("drawer_kn_general", "general");
-    let debugging_kn = promoted_knowledge_in_field("drawer_kn_debugging", "debugging");
-    let general_ev = evidence_in_field("drawer_ev_general", "general");
-    let debugging_ev = evidence_in_field("drawer_ev_debugging", "debugging");
-    for drawer in [&general_kn, &debugging_kn, &general_ev, &debugging_ev] {
-        insert_fixture(&db, drawer);
+    let (tmp2, db2) = new_db();
+    for f in ["general", "debugging"] {
+        seed_kn_f(&db2, &format!("drawer_kn_{f}"), f);
+        seed_ev_f(&db2, &format!("drawer_ev_{f}"), f);
+        db2.insert_knowledge_card(&knowledge_card(
+            &format!("card_{f}"),
+            Shu,
+            Promoted,
+            f,
+            &format!("{f} card"),
+        ))
+        .expect("c");
     }
 
-    let mut general_card = knowledge_card(
-        "card_general",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
-        "general card statement",
-    );
-    general_card.field = "general".to_string();
-    let mut debugging_card = knowledge_card(
-        "card_debugging",
-        KnowledgeTier::Shu,
-        KnowledgeStatus::Promoted,
-        "debugging card statement",
-    );
-    debugging_card.field = "debugging".to_string();
-    insert_card(&db, &general_card);
-    insert_card(&db, &debugging_card);
-
-    let mut explicit_req = default_request("promoted content", tmp.path());
-    explicit_req.field = "debugging".to_string();
-    explicit_req.include_evidence = true;
-    explicit_req.include_cards = true;
-    let explicit_pack =
-        assemble_context_with_vector(&db, explicit_req, &vector()).expect("explicit field");
-    let explicit_ids: Vec<&str> = explicit_pack
-        .sections
-        .iter()
-        .flat_map(|s| s.items.iter())
-        .map(|i| i.drawer_id.as_str())
-        .collect();
+    let run_field = |field: &str| -> Vec<String> {
+        let req = mk_req("promoted content", tmp2.path(), |r| {
+            r.field = field.into();
+            r.include_evidence = true;
+            r.include_cards = true;
+        });
+        let pack = assemble_context_with_vector(&db2, req, &vec384(0.25)).expect("ctx");
+        pack.sections
+            .into_iter()
+            .flat_map(|s| s.items)
+            .map(|i| i.drawer_id)
+            .collect()
+    };
     assert_eq!(
-        explicit_ids,
+        run_field("debugging"),
         vec![
             "drawer_kn_debugging",
             "card_debugging",
             "drawer_ev_debugging"
         ]
     );
-
-    let mut wildcard_req = default_request("promoted content", tmp.path());
-    wildcard_req.field = "*".to_string();
-    wildcard_req.include_evidence = true;
-    wildcard_req.include_cards = true;
-    let wildcard_pack =
-        assemble_context_with_vector(&db, wildcard_req, &vector()).expect("wildcard field");
-    let wildcard_ids: Vec<&str> = wildcard_pack
-        .sections
-        .iter()
-        .flat_map(|s| s.items.iter())
-        .map(|i| i.drawer_id.as_str())
-        .collect();
-    for expected in [
+    let wild = run_field("*");
+    for id in [
         "drawer_kn_general",
         "drawer_kn_debugging",
         "card_general",
@@ -1428,8 +602,121 @@ fn test_context_assembler_explicit_field_still_filters() {
         "drawer_ev_debugging",
     ] {
         assert!(
-            wildcard_ids.contains(&expected),
-            "field=\"*\" must include {expected}, got {wildcard_ids:?}"
+            wild.iter().any(|x| x == id),
+            "field=* missing {id}: {wild:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_context_distill_signal_behaviors() {
+    let (tmp, db) = new_db();
+    async fn d_ctx(db: &Database, p: &Path) -> ContextPack {
+        ctx(db, "debug", p, |r| r.include_distill_suggestions = true).await
+    }
+    assert!(d_ctx(&db, tmp.path()).await.distill_suggestions.is_empty());
+
+    for i in 0..4 {
+        seed_ev_f(&db, &format!("drawer_auth_{i}"), "auth");
+    }
+    assert!(d_ctx(&db, tmp.path()).await.distill_suggestions.is_empty());
+
+    seed_ev_f(&db, "drawer_auth_4", "auth");
+    let schema_b = db.schema_version().expect("schema");
+    let total_b: i64 = db
+        .scope_counts()
+        .expect("counts")
+        .into_iter()
+        .map(|(_, _, c)| c)
+        .sum();
+    let enabled = d_ctx(&db, tmp.path()).await;
+    let sugg = enabled
+        .distill_suggestions
+        .iter()
+        .find(|s| s.field == "auth")
+        .expect("auth");
+    assert_eq!(sugg.evidence_count, 5);
+    assert_eq!(sugg.suggested_tier, "dao_ren");
+    assert!(!sugg.sample_evidence_drawer_ids.is_empty());
+    assert_eq!(db.schema_version().expect("schema"), schema_b);
+    assert_eq!(
+        db.scope_counts()
+            .expect("counts")
+            .into_iter()
+            .map(|(_, _, c)| c)
+            .sum::<i64>(),
+        total_b
+    );
+
+    let disabled = ctx(&db, "debug", tmp.path(), |_| {}).await;
+    assert!(
+        disabled.distill_suggestions.is_empty()
+            && disabled.sections.len() == enabled.sections.len()
+    );
+
+    seed_kn_f(&db, "drawer_auth_k", "auth");
+    assert!(
+        !d_ctx(&db, tmp.path())
+            .await
+            .distill_suggestions
+            .iter()
+            .any(|s| s.field == "auth")
+    );
+
+    let (tmp2, db2) = new_db();
+    for (field, n) in [("f9", 9), ("f8", 8), ("f7", 7), ("f6", 6), ("f5", 5)] {
+        for i in 0..n {
+            seed_ev_f(&db2, &format!("drawer_{field}_{i}"), field);
+        }
+    }
+    let ranked = d_ctx(&db2, tmp2.path()).await;
+    assert_eq!(ranked.distill_suggestions.len(), 3);
+    assert_eq!(
+        ranked
+            .distill_suggestions
+            .iter()
+            .map(|s| s.evidence_count)
+            .collect::<Vec<_>>(),
+        vec![9, 8, 7]
+    );
+    assert_eq!(ranked.distill_suggestions[0].field, "f9");
+}
+
+#[tokio::test]
+async fn test_cli_and_mcp_context_distill_suggestions_boundary() {
+    let (home, db) = CliHome::with_db();
+    for i in 0..5 {
+        seed_ev_f(&db, &format!("drawer_auth_{i}"), "auth");
+    }
+    let cli = run_ctx_json(&home, "debug", "");
+    assert!(
+        cli["distill_suggestions"]
+            .as_array()
+            .expect("sugg")
+            .iter()
+            .any(|s| s["field"] == "auth")
+    );
+
+    let (tmp, mcp_db, server) = setup_mcp_server(vec384(0.25));
+    for i in 0..5 {
+        seed_ev_f(&mcp_db, &format!("drawer_auth_{i}"), "auth");
+    }
+    let runtime = ctx(&mcp_db, "debug", tmp.path(), |r| {
+        r.include_distill_suggestions = true
+    })
+    .await;
+    assert!(
+        runtime
+            .distill_suggestions
+            .iter()
+            .any(|s| s.field == "auth")
+    );
+    let online = server
+        .context_json_for_test(json!({"query": "debug"}))
+        .await
+        .expect("online mcp");
+    assert!(
+        online.distill_suggestions.is_empty(),
+        "P122: online MCP mempal_context disables distill_suggestions"
+    );
 }

@@ -1,607 +1,301 @@
-//! Integration tests for P9-B per-source ingest lock.
-//!
-//! Validates TOCTOU protection for concurrent Claude↔Codex ingest of
-//! the same source file, plus timeout / dry-run / panic-release
-//! semantics.
+//! Integration tests for P9-B per-source ingest lock & project path filters.
 
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::mpsc;
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::{StubEmbedder, VEC3, new_db};
 use mempal::core::db::Database;
 use mempal::embed::{Embedder, Result as EmbedResult};
-use mempal::ingest::{IngestOptions, ingest_dir_with_options, ingest_file_with_options};
+use mempal::ingest::lock::{acquire_source_lock, source_key};
+use mempal::ingest::{
+    IngestOptions, IngestStats, ingest_dir_with_options, ingest_file_with_options,
+};
 use mempal::path_filter::ProjectPathFilterOptions;
 use tempfile::TempDir;
 
-/// Stub embedder: returns a fixed vector regardless of input. 3 dims so
-/// `sqlite-vec` can store it without bloating the test DB.
-struct StubEmbedder;
-
-#[async_trait]
-impl Embedder for StubEmbedder {
-    async fn embed(&self, texts: &[&str]) -> EmbedResult<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|_| vec![0.1, 0.2, 0.3]).collect())
-    }
-    fn dimensions(&self) -> usize {
-        3
-    }
-    fn name(&self) -> &str {
-        "stub"
-    }
-}
-
 struct HoldEmbedder {
     delay: Duration,
-    entered: Option<mpsc::Sender<()>>,
+    entered: mpsc::Sender<()>,
 }
 
 #[async_trait]
 impl Embedder for HoldEmbedder {
     async fn embed(&self, texts: &[&str]) -> EmbedResult<Vec<Vec<f32>>> {
-        if let Some(tx) = &self.entered {
-            let _ = tx.send(());
-        }
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
-        }
-        Ok(texts.iter().map(|_| vec![0.1, 0.2, 0.3]).collect())
+        let _ = self.entered.send(());
+        tokio::time::sleep(self.delay).await;
+        Ok(texts.iter().map(|_| VEC3.to_vec()).collect())
     }
-
     fn dimensions(&self) -> usize {
         3
     }
-
     fn name(&self) -> &str {
         "hold"
     }
 }
 
-fn write_file(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, content).expect("write fixture");
-    path
+fn write_f(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+    let p = dir.join(name);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(&p, bytes).expect("write");
+    p
 }
 
-fn write_bytes(dir: &Path, name: &str, content: &[u8]) -> std::path::PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, content).expect("write fixture");
-    path
-}
-
-fn active_source_files(db: &Database) -> Vec<String> {
-    let mut stmt = db
-        .conn()
+fn active_sources(db: &Database) -> Vec<String> {
+    db.conn()
         .prepare("SELECT source_file FROM drawers WHERE deleted_at IS NULL ORDER BY source_file")
-        .expect("prepare source_file query");
-    stmt.query_map([], |row| row.get::<_, Option<String>>(0))
-        .expect("query source files")
-        .map(|row| row.expect("source file row").unwrap_or_default())
+        .expect("prep")
+        .query_map([], |r| r.get::<_, Option<String>>(0))
+        .expect("q")
+        .map(|r| r.expect("row").unwrap_or_default())
         .collect()
 }
 
-/// Run an ingest on a fresh tokio runtime — matches the cross-process
-/// topology that the lock actually protects. `Database` is !Sync so we
-/// cannot share `&Database` across tokio tasks within one runtime; each
-/// thread must own its own Database + Runtime, exactly mirroring the
-/// Claude Code / Codex process pair.
-fn ingest_in_thread(
-    db_path: std::path::PathBuf,
-    file: std::path::PathBuf,
-) -> mempal::ingest::IngestStats {
-    ingest_in_thread_with_embedder(db_path, file, StubEmbedder, IngestOptions::default())
+fn ingest_in_thread<E: Embedder + 'static>(
+    db_path: PathBuf,
+    file: PathBuf,
+    embedder: E,
+) -> IngestStats {
+    tokio::runtime::Runtime::new()
+        .expect("rt")
+        .block_on(async move {
+            let db = Database::open(&db_path).expect("db");
+            ingest_file_with_options(&db, &embedder, &file, "test", IngestOptions::default())
+                .await
+                .expect("ingest")
+        })
 }
 
-fn ingest_in_thread_with_embedder<E: Embedder + 'static>(
-    db_path: std::path::PathBuf,
-    file: std::path::PathBuf,
-    embedder: E,
-    options: IngestOptions<'static>,
-) -> mempal::ingest::IngestStats {
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    rt.block_on(async move {
-        let db = Database::open(&db_path).expect("open db");
-        ingest_file_with_options(&db, &embedder, &file, "test", options)
-            .await
-            .expect("ingest")
-    })
+async fn ingest_dir(db: &Database, dir: &Path, filter: ProjectPathFilterOptions) -> IngestStats {
+    let opts = IngestOptions {
+        room: Some("docs"),
+        source_root: Some(dir),
+        project_filter: filter,
+        ..Default::default()
+    };
+    ingest_dir_with_options(db, &StubEmbedder::d3(), dir, "test", opts)
+        .await
+        .expect("ingest dir")
 }
 
 #[test]
-fn test_concurrent_ingest_same_source_single_drawer() {
-    use std::thread;
-
-    let tmp = TempDir::new().expect("tempdir");
+fn test_concurrent_same_source_locks_dedups_and_different_sources_do_not_block() {
+    let tmp = TempDir::new().expect("tmp");
     let db_path = tmp.path().join("palace.db");
     Database::open(&db_path).expect("init db");
-
-    let file = write_file(tmp.path(), "doc.md", "hello P9-B test content");
-
-    let db_path_a = db_path.clone();
-    let db_path_b = db_path.clone();
-    let file_a = file.clone();
-    let file_b = file.clone();
-    let (entered_tx, entered_rx) = mpsc::channel();
-
-    let handle_a = thread::spawn(move || {
-        ingest_in_thread_with_embedder(
-            db_path_a,
-            file_a,
+    let file = write_f(tmp.path(), "doc.md", "hello P9-B test content");
+    let (tx, rx) = mpsc::channel();
+    let (p1, p2, f1, f2) = (db_path.clone(), db_path.clone(), file.clone(), file);
+    let h1 = thread::spawn(move || {
+        ingest_in_thread(
+            p1,
+            f1,
             HoldEmbedder {
                 delay: Duration::from_millis(250),
-                entered: Some(entered_tx),
+                entered: tx,
             },
-            IngestOptions::default(),
         )
     });
-    entered_rx
-        .recv()
-        .expect("first ingest entered critical section");
-    let handle_b = thread::spawn(move || ingest_in_thread(db_path_b, file_b));
+    rx.recv().expect("first entered critical section");
+    let h2 = thread::spawn(move || ingest_in_thread(p2, f2, StubEmbedder::d3()));
+    let (s1, s2) = (h1.join().expect("t1"), h2.join().expect("t2"));
 
-    let stats_a = handle_a.join().expect("thread a");
-    let stats_b = handle_b.join().expect("thread b");
+    let db_cnt = Database::open(&db_path)
+        .expect("db")
+        .drawer_count()
+        .expect("c");
+    assert_eq!(db_cnt, 1);
+    assert!(s1.lock_wait_ms.is_some() && s2.lock_wait_ms.is_some());
+    let waits = [s1.lock_wait_ms.unwrap_or(0), s2.lock_wait_ms.unwrap_or(0)];
+    assert_eq!(waits.into_iter().filter(|ms| *ms > 0).count(), 1);
+    assert_eq!((s1.chunks, s2.chunks), (1, 0));
+    assert!(s2.skipped >= 1 && s2.lock_wait_ms.unwrap_or(0) > 0);
 
-    let db = Database::open(&db_path).expect("reopen");
-    let drawer_count = db.drawer_count().expect("drawer_count");
-
-    // Content-addressed drawer_id means both threads target the same id;
-    // only one inserts, the other sees `drawer_exists == true`.
-    assert_eq!(
-        drawer_count, 1,
-        "expected exactly 1 drawer; a={stats_a:?} b={stats_b:?}"
+    let tmp2 = TempDir::new().expect("tmp");
+    let dp = tmp2.path().join("palace.db");
+    Database::open(&dp).expect("init");
+    let (fa, fb) = (
+        write_f(tmp2.path(), "a.md", "content A"),
+        write_f(tmp2.path(), "b.md", "content B"),
     );
-
-    // Both threads must have recorded lock_wait_ms (non-dry-run path).
-    assert!(stats_a.lock_wait_ms.is_some());
-    assert!(stats_b.lock_wait_ms.is_some());
-
-    let waits = [
-        stats_a.lock_wait_ms.unwrap_or(0),
-        stats_b.lock_wait_ms.unwrap_or(0),
-    ];
-    let waited = waits.into_iter().filter(|ms| *ms > 0).count();
+    let (pa, pb) = (dp.clone(), dp.clone());
+    let ha = thread::spawn(move || ingest_in_thread(pa, fa, StubEmbedder::d3()));
+    let hb = thread::spawn(move || ingest_in_thread(pb, fb, StubEmbedder::d3()));
+    let (sa, sb) = (ha.join().expect("a"), hb.join().expect("b"));
+    assert!(sa.lock_wait_ms.unwrap_or(0) < 100 && sb.lock_wait_ms.unwrap_or(0) < 100);
     assert_eq!(
-        waited, 1,
-        "expected exactly one waiter; a={stats_a:?} b={stats_b:?}"
+        Database::open(&dp).expect("db").drawer_count().expect("c"),
+        2
     );
 }
 
-#[test]
-fn test_concurrent_ingest_different_source_no_blocking() {
-    use std::thread;
-
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    Database::open(&db_path).expect("init db");
-
-    let file_a = write_file(tmp.path(), "a.md", "content A unique");
-    let file_b = write_file(tmp.path(), "b.md", "content B unique");
-
-    let db_path_a = db_path.clone();
-    let db_path_b = db_path.clone();
-
-    let handle_a = thread::spawn(move || ingest_in_thread(db_path_a, file_a));
-    let handle_b = thread::spawn(move || ingest_in_thread(db_path_b, file_b));
-
-    let stats_a = handle_a.join().expect("thread a");
-    let stats_b = handle_b.join().expect("thread b");
-
-    let wait_a = stats_a.lock_wait_ms.unwrap_or(0);
-    let wait_b = stats_b.lock_wait_ms.unwrap_or(0);
-    assert!(
-        wait_a < 100 && wait_b < 100,
-        "different sources should not block: a={wait_a}ms b={wait_b}ms"
+#[tokio::test]
+async fn test_ingest_identity_filters_dry_run_and_lock_wait_ms() {
+    let (t1, db1) = new_db();
+    let (fa, fb) = (
+        write_f(t1.path(), "a.md", "identical boilerplate"),
+        write_f(t1.path(), "b.md", "identical boilerplate"),
     );
-
-    let db = Database::open(&db_path).unwrap();
-    assert_eq!(db.drawer_count().unwrap(), 2);
-}
-
-#[test]
-fn test_ingest_same_content_different_sources_get_distinct_drawers() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("init db");
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-
-    let file_a = write_file(tmp.path(), "a.md", "identical boilerplate content");
-    let file_b = write_file(tmp.path(), "b.md", "identical boilerplate content");
-
-    let stats_a = rt
-        .block_on(ingest_file_with_options(
-            &db,
-            &StubEmbedder,
-            &file_a,
-            "test",
-            IngestOptions {
-                room: Some("docs"),
-                source_root: Some(tmp.path()),
-                ..IngestOptions::default()
-            },
-        ))
-        .expect("ingest first source");
-    let stats_b = rt
-        .block_on(ingest_file_with_options(
-            &db,
-            &StubEmbedder,
-            &file_b,
-            "test",
-            IngestOptions {
-                room: Some("docs"),
-                source_root: Some(tmp.path()),
-                ..IngestOptions::default()
-            },
-        ))
-        .expect("ingest second source");
-
-    assert_eq!(stats_a.chunks, 1);
-    assert_eq!(stats_b.chunks, 1);
-    let drawers = db.all_active_drawers().expect("drawers");
-    assert_eq!(drawers.len(), 2, "different source files must not collide");
+    let opts = IngestOptions {
+        room: Some("docs"),
+        source_root: Some(t1.path()),
+        ..Default::default()
+    };
+    let sa = ingest_file_with_options(&db1, &StubEmbedder::d3(), &fa, "test", opts.clone())
+        .await
+        .expect("a");
+    let sb = ingest_file_with_options(&db1, &StubEmbedder::d3(), &fb, "test", opts)
+        .await
+        .expect("b");
+    assert_eq!((sa.chunks, sb.chunks), (1, 1));
+    assert!(sa.lock_wait_ms.is_some_and(|ms| ms < 100));
+    let drawers = db1.all_active_drawers().expect("drawers");
+    assert_eq!(drawers.len(), 2);
     assert_ne!(drawers[0].0, drawers[1].0);
-}
 
-#[test]
-fn test_ingest_dir_skips_platform_and_binary_files() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("init db");
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let source_dir = tmp.path().join("source");
-    std::fs::create_dir(&source_dir).expect("create source dir");
-
-    write_file(&source_dir, "note.md", "only this text should be ingested");
-    write_bytes(&source_dir, ".DS_Store", b"ignored metadata");
-    write_bytes(&source_dir, "._note.md", b"ignored appledouble");
-    write_bytes(&source_dir, "image.png", b"\x89PNG\r\n\x1a\n");
-
-    let stats = rt
-        .block_on(ingest_dir_with_options(
-            &db,
-            &StubEmbedder,
-            &source_dir,
-            "test",
-            IngestOptions {
-                room: Some("docs"),
-                source_root: Some(&source_dir),
-                ..IngestOptions::default()
-            },
-        ))
-        .expect("ingest dir");
-
-    assert_eq!(stats.files, 1, "only the markdown file is read");
-    assert_eq!(stats.chunks, 1);
-    assert_eq!(stats.skipped, 3, "three platform/binary files are skipped");
-    assert_eq!(db.drawer_count().expect("drawer count"), 1);
-}
-
-#[test]
-fn test_ingest_dir_respects_gitignore_and_mempalignore() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("init db");
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let source_dir = tmp.path().join("source");
-    std::fs::create_dir(&source_dir).expect("source dir");
-
-    write_file(&source_dir, "keep.md", "keep this document");
-    std::fs::create_dir_all(source_dir.join("dist")).expect("dist");
-    std::fs::create_dir_all(source_dir.join("generated")).expect("generated");
-    std::fs::create_dir_all(source_dir.join("target")).expect("target");
-    write_file(&source_dir.join("dist"), "ignored.md", "git ignored");
-    write_file(
-        &source_dir.join("generated"),
-        "ignored.md",
-        "mempal ignored",
-    );
-    write_file(&source_dir.join("target"), "ignored.md", "hard ignored");
-    std::fs::write(source_dir.join(".gitignore"), "dist/\n").expect("gitignore");
-    std::fs::write(source_dir.join(".mempalignore"), "generated/\n").expect("mempalignore");
-
-    let stats = rt
-        .block_on(ingest_dir_with_options(
-            &db,
-            &StubEmbedder,
-            &source_dir,
-            "test",
-            IngestOptions {
-                room: Some("docs"),
-                source_root: Some(&source_dir),
-                ..IngestOptions::default()
-            },
-        ))
-        .expect("ingest dir");
-
-    assert_eq!(stats.files, 1);
-    assert_eq!(stats.chunks, 1);
-    assert_eq!(active_source_files(&db), vec!["keep.md"]);
-}
-
-#[test]
-fn test_ingest_no_mempalignore_keeps_gitignore() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("init db");
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let source_dir = tmp.path().join("source");
-    std::fs::create_dir_all(source_dir.join("dist")).expect("dist");
-    std::fs::create_dir_all(source_dir.join("generated")).expect("generated");
-    write_file(&source_dir.join("dist"), "ignored.md", "git ignored");
-    write_file(
-        &source_dir.join("generated"),
-        "remember.md",
-        "mempal ignore disabled",
-    );
-    std::fs::write(source_dir.join(".gitignore"), "dist/\n").expect("gitignore");
-    std::fs::write(source_dir.join(".mempalignore"), "generated/\n").expect("mempalignore");
-
-    let stats = rt
-        .block_on(ingest_dir_with_options(
-            &db,
-            &StubEmbedder,
-            &source_dir,
-            "test",
-            IngestOptions {
-                room: Some("docs"),
-                source_root: Some(&source_dir),
-                project_filter: ProjectPathFilterOptions {
-                    respect_mempalignore: false,
-                    ..ProjectPathFilterOptions::default()
-                },
-                ..IngestOptions::default()
-            },
-        ))
-        .expect("ingest dir");
-
-    assert_eq!(stats.files, 1);
-    assert_eq!(active_source_files(&db), vec!["generated/remember.md"]);
-}
-
-#[test]
-fn test_ingest_custom_ignore_file_excludes_sources() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("init db");
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let source_dir = tmp.path().join("source");
-    std::fs::create_dir_all(source_dir.join("notes")).expect("notes");
-    let custom = source_dir.join("custom.ignore");
-    write_file(&source_dir, "keep.md", "keep this");
-    write_file(&source_dir.join("notes"), "ignored.md", "ignore this");
-    std::fs::write(&custom, "notes/\n").expect("custom ignore");
-
-    let stats = rt
-        .block_on(ingest_dir_with_options(
-            &db,
-            &StubEmbedder,
-            &source_dir,
-            "test",
-            IngestOptions {
-                room: Some("docs"),
-                source_root: Some(&source_dir),
-                project_filter: ProjectPathFilterOptions {
-                    custom_ignore_files: vec![custom],
-                    ..ProjectPathFilterOptions::default()
-                },
-                ..IngestOptions::default()
-            },
-        ))
-        .expect("ingest dir");
-
-    assert_eq!(stats.files, 1);
-    assert_eq!(active_source_files(&db), vec!["keep.md"]);
-}
-
-#[tokio::test]
-async fn test_ingest_explicit_file_bypasses_project_ignore() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("init db");
-    let dist = tmp.path().join("dist");
-    std::fs::create_dir(&dist).expect("dist");
-    std::fs::write(tmp.path().join(".gitignore"), "dist/\n").expect("gitignore");
-    let file = write_file(&dist, "manual.md", "explicit file still ingests");
-
-    let stats = ingest_file_with_options(
-        &db,
-        &StubEmbedder,
-        &file,
-        "test",
-        IngestOptions {
-            room: Some("docs"),
-            source_root: Some(tmp.path()),
-            ..IngestOptions::default()
-        },
-    )
-    .await
-    .expect("explicit ingest");
-
-    assert_eq!(stats.files, 1);
-    assert_eq!(stats.chunks, 1);
-    assert_eq!(db.drawer_count().expect("drawer count"), 1);
-    assert_eq!(active_source_files(&db), vec!["dist/manual.md"]);
-}
-
-#[tokio::test]
-async fn test_dry_run_does_not_acquire_lock() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    Database::open(&db_path).expect("init db");
-
-    let file = write_file(tmp.path(), "doc.md", "dry run content");
-    let db = Database::open(&db_path).expect("open");
-
-    let stats = ingest_file_with_options(
-        &db,
-        &StubEmbedder,
-        &file,
+    let (t2, db2) = new_db();
+    let f = write_f(t2.path(), "doc.md", "dry run content");
+    let dry = ingest_file_with_options(
+        &db2,
+        &StubEmbedder::d3(),
+        &f,
         "test",
         IngestOptions {
             dry_run: true,
-            ..IngestOptions::default()
+            ..Default::default()
         },
     )
     .await
-    .expect("dry_run");
+    .expect("dry");
+    assert!(dry.lock_wait_ms.is_none() && db2.drawer_count().expect("c") == 0);
 
-    assert!(
-        stats.lock_wait_ms.is_none(),
-        "dry-run must not acquire lock"
-    );
-    // No writes.
-    assert_eq!(db.drawer_count().unwrap(), 0);
-}
+    let (t3, db3) = new_db();
+    let src3 = t3.path().join("source");
+    write_f(&src3, "note.md", "only this text");
+    write_f(&src3, ".DS_Store", b"meta");
+    write_f(&src3, "._note.md", b"appledouble");
+    write_f(&src3, "image.png", b"\x89PNG\r\n\x1a\n");
+    let s3 = ingest_dir(&db3, &src3, Default::default()).await;
+    assert_eq!(s3.files, 1);
+    assert_eq!(s3.chunks, 1);
+    assert_eq!(s3.skipped, 3);
+    assert_eq!(db3.drawer_count().expect("c"), 1);
 
-#[test]
-fn test_double_check_after_lock_skips_duplicate() {
-    use std::thread;
+    let (t4, db4) = new_db();
+    let src4 = t4.path().join("source");
+    for (name, body) in [
+        ("keep.md", "keep this"),
+        ("dist/ignored.md", "git ignored"),
+        ("generated/remember.md", "mempal ignored"),
+        ("target/ignored.md", "hard ignored"),
+        (".gitignore", "dist/\n"),
+        (".mempalignore", "generated/\n"),
+    ] {
+        write_f(&src4, name, body);
+    }
+    let s4 = ingest_dir(&db4, &src4, Default::default()).await;
+    assert_eq!((s4.files, s4.chunks), (1, 1));
+    assert_eq!(active_sources(&db4), vec!["keep.md"]);
 
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    Database::open(&db_path).expect("init db");
-
-    let file = write_file(tmp.path(), "doc.md", "second ingest should dedup");
-
-    let db_path_a = db_path.clone();
-    let db_path_b = db_path.clone();
-    let file_a = file.clone();
-    let file_b = file.clone();
-    let (entered_tx, entered_rx) = mpsc::channel();
-
-    let handle_a = thread::spawn(move || {
-        ingest_in_thread_with_embedder(
-            db_path_a,
-            file_a,
-            HoldEmbedder {
-                delay: Duration::from_millis(250),
-                entered: Some(entered_tx),
-            },
-            IngestOptions::default(),
-        )
-    });
-    entered_rx
-        .recv()
-        .expect("first ingest entered critical section");
-    let handle_b = thread::spawn(move || ingest_in_thread(db_path_b, file_b));
-
-    let stats_1 = handle_a.join().expect("thread a");
-    let stats_2 = handle_b.join().expect("thread b");
-
-    assert_eq!(stats_1.chunks, 1);
-    assert_eq!(stats_2.chunks, 0, "second ingest writes no new chunks");
-    assert!(stats_2.skipped >= 1, "second ingest should report skipped");
-    assert!(
-        stats_2.lock_wait_ms.unwrap_or(0) > 0,
-        "second ingest must wait for the lock"
+    let (_t5, db5) = new_db();
+    let f5 = ProjectPathFilterOptions {
+        respect_mempalignore: false,
+        ..Default::default()
+    };
+    let s5 = ingest_dir(&db5, &src4, f5).await;
+    assert_eq!(s5.files, 2);
+    assert_eq!(
+        active_sources(&db5),
+        vec!["generated/remember.md", "keep.md"]
     );
 
-    let db = Database::open(&db_path).expect("reopen");
-    assert_eq!(db.drawer_count().unwrap(), 1);
+    let (t6, db6) = new_db();
+    let src6 = t6.path().join("source");
+    write_f(&src6, "keep.md", "keep");
+    write_f(&src6, "notes/ignored.md", "ignore");
+    let custom = write_f(&src6, "custom.ignore", "notes/\n");
+    let f6 = ProjectPathFilterOptions {
+        custom_ignore_files: vec![custom],
+        ..Default::default()
+    };
+    let s6 = ingest_dir(&db6, &src6, f6).await;
+    assert_eq!(s6.files, 1);
+    assert_eq!(active_sources(&db6), vec!["keep.md"]);
+
+    let (t7, db7) = new_db();
+    write_f(t7.path(), ".gitignore", "dist/\n");
+    let manual = write_f(t7.path(), "dist/manual.md", "explicit file still ingests");
+    let o7 = IngestOptions {
+        room: Some("docs"),
+        source_root: Some(t7.path()),
+        ..Default::default()
+    };
+    let s7 = ingest_file_with_options(&db7, &StubEmbedder::d3(), &manual, "test", o7)
+        .await
+        .expect("explicit");
+    assert_eq!(s7.files, 1);
+    assert_eq!(s7.chunks, 1);
+    assert_eq!(db7.drawer_count().expect("c"), 1);
+    assert_eq!(active_sources(&db7), vec!["dist/manual.md"]);
 }
 
 #[test]
 fn test_lock_released_on_guard_drop() {
-    use mempal::ingest::lock::{acquire_source_lock, source_key};
-
-    let tmp = TempDir::new().unwrap();
+    let tmp = TempDir::new().expect("tmp");
     let key = source_key(Path::new("/tmp/test-drop-release"));
-
-    let guard1 =
-        acquire_source_lock(tmp.path(), &key, Duration::from_secs(1)).expect("first acquire");
+    let guard1 = acquire_source_lock(tmp.path(), &key, Duration::from_secs(1)).expect("g1");
     drop(guard1);
-
-    // Second acquire must succeed quickly.
-    let guard2 = acquire_source_lock(tmp.path(), &key, Duration::from_millis(200))
-        .expect("second acquire after drop");
+    let guard2 = acquire_source_lock(tmp.path(), &key, Duration::from_millis(200)).expect("g2");
     assert!(guard2.wait_duration() < Duration::from_millis(200));
 }
 
 #[cfg(unix)]
 #[test]
-fn test_lock_timeout_returns_error() {
-    use mempal::ingest::lock::{LockError, acquire_source_lock, source_key};
+fn test_lock_timeout_and_panic_release() {
+    use mempal::ingest::lock::LockError;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
 
-    let tmp = Arc::new(TempDir::new().unwrap());
+    let tmp = Arc::new(TempDir::new().expect("tmp"));
     let key = source_key(Path::new("/tmp/test-timeout"));
     let done = Arc::new(AtomicBool::new(false));
-
-    let tmp_a = Arc::clone(&tmp);
-    let key_a = key.clone();
-    let done_a = Arc::clone(&done);
+    let (ta, ka, da) = (Arc::clone(&tmp), key.clone(), Arc::clone(&done));
     let holder = thread::spawn(move || {
-        let _guard = acquire_source_lock(tmp_a.path(), &key_a, Duration::from_secs(1))
-            .expect("holder acquire");
-        while !done_a.load(Ordering::SeqCst) {
+        let _g = acquire_source_lock(ta.path(), &ka, Duration::from_secs(1)).expect("hold");
+        while !da.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(20));
         }
     });
-
-    // Give holder time to grab the lock.
     thread::sleep(Duration::from_millis(100));
-
-    let result = acquire_source_lock(tmp.path(), &key, Duration::from_millis(300));
-    assert!(
-        matches!(result, Err(LockError::Timeout { .. })),
-        "expected Timeout; got {result:?}"
-    );
-
+    assert!(matches!(
+        acquire_source_lock(tmp.path(), &key, Duration::from_millis(300)),
+        Err(LockError::Timeout { .. })
+    ));
     done.store(true, Ordering::SeqCst);
-    holder.join().unwrap();
-}
+    holder.join().expect("holder");
 
-#[tokio::test]
-async fn test_ingest_records_lock_wait_ms_field() {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    Database::open(&db_path).expect("init db");
-
-    let file = write_file(tmp.path(), "doc.md", "lock wait ms visibility test");
-    let db = Database::open(&db_path).expect("open");
-
-    let stats =
-        ingest_file_with_options(&db, &StubEmbedder, &file, "test", IngestOptions::default())
-            .await
-            .expect("ingest");
-
+    let key2 = source_key(Path::new("/tmp/test-panic-release"));
+    let (tp, kp) = (Arc::clone(&tmp), key2.clone());
     assert!(
-        stats.lock_wait_ms.is_some(),
-        "non-dry-run ingest must record lock_wait_ms"
+        std::panic::catch_unwind(move || {
+            let _g = acquire_source_lock(tp.path(), &kp, Duration::from_secs(1)).expect("acq");
+            panic!("simulated panic");
+        })
+        .is_err()
     );
-    // Uncontested acquire → wait should be near zero.
-    assert!(stats.lock_wait_ms.unwrap() < 100);
-}
-
-#[cfg(unix)]
-#[test]
-fn test_panic_in_critical_section_releases_lock() {
-    use mempal::ingest::lock::{acquire_source_lock, source_key};
-
-    let tmp = Arc::new(TempDir::new().unwrap());
-    let key = source_key(Path::new("/tmp/test-panic-release"));
-
-    let tmp_panic = Arc::clone(&tmp);
-    let key_panic = key.clone();
-    let result = std::panic::catch_unwind(move || {
-        let _guard = acquire_source_lock(tmp_panic.path(), &key_panic, Duration::from_secs(1))
-            .expect("acquire in panic thread");
-        panic!("simulated panic inside critical section");
-    });
-    assert!(result.is_err(), "panic should have been caught");
-
-    // Second acquire from main thread must succeed — OS released flock on
-    // file close when the guard was dropped during unwind.
-    let guard = acquire_source_lock(tmp.path(), &key, Duration::from_millis(500))
-        .expect("acquire after panic");
-    assert!(guard.wait_duration() < Duration::from_millis(500));
-
-    let lock_path = tmp.path().join("locks").join(format!("{key}.lock"));
+    let g =
+        acquire_source_lock(tmp.path(), &key2, Duration::from_millis(500)).expect("after panic");
+    assert!(g.wait_duration() < Duration::from_millis(500));
     assert!(
-        lock_path.exists(),
-        "lock file should remain on disk for reuse"
+        tmp.path()
+            .join("locks")
+            .join(format!("{key2}.lock"))
+            .exists()
     );
 }

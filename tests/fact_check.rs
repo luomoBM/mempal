@@ -1,421 +1,203 @@
-//! Integration tests for P9-A fact checker (mempal_graph action=fact_check MCP tool + CLI).
+//! Integration tests for P9-A fact checker and `kg invalidate`.
 
-use std::process::{Command, Stdio};
+mod common;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::{CliHome, assert_has, assert_ok, new_db, stdout_str};
 use mempal::core::db::Database;
 use mempal::core::types::Triple;
-use mempal::factcheck::{FactIssue, check};
-use tempfile::TempDir;
+use mempal::core::utils::build_triple_id;
+use mempal::factcheck::{FactCheckError, FactCheckReport, FactIssue, check, validate_scope};
 
-/// Unix seconds "now" baseline for tests — fixed so valid_to comparisons
-/// are deterministic.
-const NOW_SECS: u64 = 1_800_000_000; // ~2027-01-15
+const NOW_SECS: u64 = 1_800_000_000;
 const NOW_RFC3339: &str = "2027-01-15T08:00:00Z";
 
-fn mempal_bin() -> String {
-    env!("CARGO_BIN_EXE_mempal").to_string()
-}
-
-fn new_test_db() -> (TempDir, Database) {
-    let tmp = TempDir::new().expect("tempdir");
-    let db_path = tmp.path().join("palace.db");
-    let db = Database::open(&db_path).expect("open db");
-    (tmp, db)
-}
-
-fn insert_triple_active(db: &Database, subject: &str, predicate: &str, object: &str) {
-    let id = mempal::core::utils::build_triple_id(subject, predicate, object);
-    let triple = Triple {
-        id,
-        subject: subject.to_string(),
-        predicate: predicate.to_string(),
-        object: object.to_string(),
-        valid_from: Some(NOW_SECS.saturating_sub(86_400).to_string()),
-        valid_to: None,
+fn seed_triple(db: &Database, s: &str, p: &str, o: &str, from: u64, to: Option<u64>) -> String {
+    let id = build_triple_id(s, p, o);
+    let t = Triple {
+        id: id.clone(),
+        subject: s.into(),
+        predicate: p.into(),
+        object: o.into(),
+        valid_from: Some(from.to_string()),
+        valid_to: to.map(|v| v.to_string()),
         confidence: 1.0,
         source_drawer: None,
     };
-    db.insert_triple(&triple).expect("insert triple");
+    db.insert_triple(&t).expect("insert triple");
+    id
 }
 
-fn insert_triple_expired(db: &Database, subject: &str, predicate: &str, object: &str) {
-    let id = mempal::core::utils::build_triple_id(subject, predicate, object);
-    let triple = Triple {
-        id,
-        subject: subject.to_string(),
-        predicate: predicate.to_string(),
-        object: object.to_string(),
-        valid_from: Some((NOW_SECS.saturating_sub(86_400 * 30)).to_string()),
-        valid_to: Some((NOW_SECS.saturating_sub(86_400)).to_string()),
-        confidence: 1.0,
-        source_drawer: None,
+#[test]
+fn test_fact_check_detects_conflicts_contradictions_staleness_and_boundaries() {
+    let (_t1, db) = new_db();
+    seed_triple(&db, "Bob", "husband_of", "Alice", NOW_SECS - 86_400, None);
+    let snap = |d: &Database| {
+        (
+            d.schema_version().expect("s"),
+            d.drawer_count().expect("d"),
+            d.triple_count().expect("t"),
+        )
     };
-    db.insert_triple(&triple).expect("insert triple");
-}
+    let before = snap(&db);
 
-fn setup_cli_db() -> (TempDir, Database) {
-    let tmp = TempDir::new().expect("tempdir");
-    let mempal_home = tmp.path().join(".mempal");
-    std::fs::create_dir_all(&mempal_home).expect("create mempal home");
-    let db = Database::open(&mempal_home.join("palace.db")).expect("open db");
-    (tmp, db)
-}
+    let name_rep = check("Bobby is Alice's husband", &db, NOW_SECS, None).expect("check");
+    assert!(name_rep.issues.iter().any(|i| matches!(i, FactIssue::SimilarNameConflict { mentioned, known_entity, .. } if mentioned == "Bobby" && known_entity == "Bob")));
 
-#[test]
-fn test_similar_name_conflict_detected() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Bob", "husband_of", "Alice");
+    let rel_rep = check("Bob is Alice's brother", &db, NOW_SECS, None).expect("check");
+    assert!(rel_rep.issues.iter().any(|i| matches!(i, FactIssue::RelationContradiction { subject, text_claim, kg_fact, .. } if subject == "Bob" && text_claim == "brother_of" && kg_fact == "husband_of")));
 
-    let text = "Bobby is Alice's husband";
-    let report = check(text, &db, NOW_SECS, None).expect("check");
-
-    let has_conflict = report.issues.iter().any(|i| {
-        matches!(
-            i,
-            FactIssue::SimilarNameConflict {
-                mentioned, known_entity, ..
-            } if mentioned == "Bobby" && known_entity == "Bob"
-        )
-    });
+    let raw = serde_json::to_string(&rel_rep).expect("ser");
+    let val: serde_json::Value = serde_json::from_str(&raw).expect("val");
     assert!(
-        has_conflict,
-        "expected SimilarNameConflict, got issues: {:?}",
-        report.issues
+        val.get("issues").is_some()
+            && val.get("checked_entities").is_some()
+            && val.get("kg_triples_scanned").is_some()
     );
-}
-
-#[test]
-fn test_relation_contradiction_detected() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Bob", "husband_of", "Alice");
-
-    let text = "Bob is Alice's brother";
-    let report = check(text, &db, NOW_SECS, None).expect("check");
-
-    let has_rel = report.issues.iter().any(|i| {
-        matches!(
-            i,
-            FactIssue::RelationContradiction {
-                subject,
-                text_claim,
-                kg_fact,
-                ..
-            } if subject == "Bob" && text_claim == "brother_of" && kg_fact == "husband_of"
-        )
-    });
-    assert!(
-        has_rel,
-        "expected RelationContradiction, got: {:?}",
-        report.issues
+    assert_eq!(
+        serde_json::from_str::<FactCheckReport>(&raw)
+            .expect("de")
+            .issues
+            .len(),
+        rel_rep.issues.len()
     );
-}
 
-#[test]
-fn test_stale_fact_detected() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_expired(&db, "Alice", "works_at", "Acme");
-
-    let text = "Alice works at Acme";
-    let report = check(text, &db, NOW_SECS, None).expect("check");
-
-    let has_stale = report.issues.iter().any(|i| {
-        matches!(
-            i,
-            FactIssue::StaleFact {
-                subject,
-                predicate,
-                object,
-                ..
-            } if subject == "Alice" && predicate == "works_at" && object == "Acme"
-        )
-    });
-    assert!(has_stale, "expected StaleFact, got: {:?}", report.issues);
-}
-
-#[test]
-fn test_consistent_text_no_issues() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Bob", "husband_of", "Alice");
-
-    // Narrative text that doesn't match any extractable triple pattern
-    // and doesn't contain a typo relative to known entities.
-    let text = "Bob and Alice went hiking together today.";
-    let report = check(text, &db, NOW_SECS, None).expect("check");
-
-    assert!(
-        report.issues.is_empty(),
-        "expected no issues, got: {:?}",
-        report.issues
-    );
-    // Known entities "Bob" and "Alice" appear exactly as stored → no conflict
-    assert!(report.checked_entities.iter().any(|e| e == "Bob"));
-    assert!(report.checked_entities.iter().any(|e| e == "Alice"));
-}
-
-#[test]
-fn test_fact_check_has_no_db_side_effects() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Bob", "husband_of", "Alice");
-
-    let schema_before = db.schema_version().unwrap();
-    let drawer_before = db.drawer_count().unwrap();
-    let triple_before = db.triple_count().unwrap();
-
-    // Run several fact checks with different texts.
-    let _ = check("Bob is Alice's brother", &db, NOW_SECS, None);
-    let _ = check("Bobby is Alice's husband", &db, NOW_SECS, None);
-    let _ = check("Alice works at Acme", &db, NOW_SECS, None);
-    let _ = check(
-        "Random narrative with no pattern match.",
+    let ok_rep = check(
+        "Bob and Alice went hiking together today.",
         &db,
         NOW_SECS,
         None,
-    );
-
-    assert_eq!(db.schema_version().unwrap(), schema_before);
-    assert_eq!(db.drawer_count().unwrap(), drawer_before);
-    assert_eq!(db.triple_count().unwrap(), triple_before);
-}
-
-#[test]
-fn test_unknown_entity_no_false_positive() {
-    let (_tmp, db) = new_test_db();
-    // Empty KG — no triples, no drawers.
-
-    let text = "Alice and Bob went to the store.";
-    let report = check(text, &db, NOW_SECS, None).expect("check");
-
+    )
+    .expect("check");
+    assert!(ok_rep.issues.is_empty());
     assert!(
-        report.issues.is_empty(),
-        "empty KG should not produce conflicts; got: {:?}",
-        report.issues
+        ok_rep.checked_entities.iter().any(|e| e == "Bob")
+            && ok_rep.checked_entities.iter().any(|e| e == "Alice")
     );
-}
 
-#[test]
-fn test_empty_text_no_issues() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Alice", "works_at", "Acme");
+    let empty = check("", &db, NOW_SECS, None).expect("empty");
+    assert!(empty.issues.is_empty() && empty.checked_entities.is_empty());
+    assert_eq!(snap(&db), before);
 
-    let report = check("", &db, NOW_SECS, None).expect("check");
-    assert!(report.issues.is_empty());
-    assert!(report.checked_entities.is_empty());
-}
+    let (_t2, db2) = new_db();
+    seed_triple(
+        &db2,
+        "Alice",
+        "works_at",
+        "Acme",
+        NOW_SECS - 1000,
+        Some(NOW_SECS),
+    );
+    assert!(
+        !check("Alice works at Acme", &db2, NOW_SECS, None)
+            .expect("eq")
+            .issues
+            .iter()
+            .any(|i| matches!(i, FactIssue::StaleFact { .. }))
+    );
+    let stale = check("Alice works at Acme", &db2, NOW_SECS + 1, None).expect("after");
+    assert!(stale.issues.iter().any(|i| matches!(i, FactIssue::StaleFact { subject, predicate, object, .. } if subject == "Alice" && predicate == "works_at" && object == "Acme")));
 
-#[test]
-fn test_scope_filters_known_entities() {
-    let (_tmp, db) = new_test_db();
-    // KG triple whose subject "Kevyn" is close in edit distance to "Kevin".
-    // With no drawer seeding, the only source is the KG.
-    insert_triple_active(&db, "Kevyn", "works_at", "Acme");
+    let (_t3, db3) = new_db();
+    assert!(
+        check("Alice and Bob went to the store.", &db3, NOW_SECS, None)
+            .expect("empty kg")
+            .issues
+            .is_empty()
+    );
+    seed_triple(&db3, "Alice", "works_at", "Acme", NOW_SECS - 86_400, None);
+    let wall_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+    assert!(
+        !check("Alice works at Acme", &db3, wall_now, None)
+            .expect("wall")
+            .issues
+            .iter()
+            .any(|i| matches!(i, FactIssue::StaleFact { .. }))
+    );
 
-    let text = "Kevin is on the team.";
-    let report = check(text, &db, NOW_SECS, Some(("mempal", None))).expect("check");
-
-    // Kevyn (KG) vs Kevin (text) → distance 1. Scope filter applies to
-    // drawer-derived entities but KG path is unscoped in the current impl
-    // (known entities merge KG ∪ scoped drawers). This test pins that
-    // behavior so future refactors are intentional.
-    let has_conflict = report
-        .issues
-        .iter()
-        .any(|i| matches!(i, FactIssue::SimilarNameConflict { .. }));
-    assert!(has_conflict);
-}
-
-#[test]
-fn test_validate_scope_rejects_room_without_wing() {
-    let err = mempal::factcheck::validate_scope(None, Some("design")).expect_err("invalid scope");
+    let (_t4, db4) = new_db();
+    seed_triple(&db4, "Kevyn", "works_at", "Acme", NOW_SECS - 86_400, None);
+    let scoped = check(
+        "Kevin is on the team.",
+        &db4,
+        NOW_SECS,
+        Some(("mempal", None)),
+    )
+    .expect("scoped");
+    assert!(
+        scoped
+            .issues
+            .iter()
+            .any(|i| matches!(i, FactIssue::SimilarNameConflict { .. }))
+    );
     assert!(matches!(
-        err,
-        mempal::factcheck::FactCheckError::InvalidScope(_)
+        validate_scope(None, Some("design")),
+        Err(FactCheckError::InvalidScope(_))
     ));
 }
 
 #[test]
-fn test_custom_now_overrides_current_time() {
-    let (_tmp, db) = new_test_db();
-
-    // Triple valid_to at NOW_SECS (right at the cutoff). When now ==
-    // valid_to, it's NOT expired (strict < comparison). When now > valid_to,
-    // it IS expired.
-    let id = mempal::core::utils::build_triple_id("Alice", "works_at", "Acme");
-    let triple = Triple {
-        id,
-        subject: "Alice".to_string(),
-        predicate: "works_at".to_string(),
-        object: "Acme".to_string(),
-        valid_from: Some((NOW_SECS - 1000).to_string()),
-        valid_to: Some(NOW_SECS.to_string()),
-        confidence: 1.0,
-        source_drawer: None,
-    };
-    db.insert_triple(&triple).expect("insert");
-
-    // now == valid_to → not stale
-    let report_equal = check("Alice works at Acme", &db, NOW_SECS, None).expect("check");
-    assert!(
-        !report_equal
-            .issues
-            .iter()
-            .any(|i| matches!(i, FactIssue::StaleFact { .. })),
-        "triple with valid_to == now should not be stale"
+fn test_cli_fact_check_stdin_and_kg_invalidate() {
+    let (home, db) = CliHome::with_db();
+    seed_triple(&db, "Bob", "husband_of", "Alice", NOW_SECS - 86_400, None);
+    let out = home.run_stdin(
+        &["fact-check", "-", "--now", NOW_RFC3339],
+        "Bob is Alice's brother",
+    );
+    assert_ok(&out);
+    assert_has(
+        &stdout_str(&out),
+        &["\"relation_contradiction\"", "\"husband_of\""],
     );
 
-    // now > valid_to → stale
-    let report_after = check("Alice works at Acme", &db, NOW_SECS + 1, None).expect("check");
-    assert!(
-        report_after
-            .issues
-            .iter()
-            .any(|i| matches!(i, FactIssue::StaleFact { .. })),
-        "triple with valid_to < now must be stale"
+    let (h2, db2) = CliHome::with_db();
+    let alice_id = seed_triple(
+        &db2,
+        "Alice",
+        "owns",
+        "AuthService",
+        NOW_SECS - 86_400,
+        None,
     );
-}
-
-#[test]
-fn test_report_serializes_to_json_round_trip() {
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Bob", "husband_of", "Alice");
-
-    let text = "Bob is Alice's brother";
-    let report = check(text, &db, NOW_SECS, None).expect("check");
-    assert!(!report.issues.is_empty());
-
-    let json = serde_json::to_string(&report).expect("serialize");
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
-    assert!(parsed.get("issues").is_some());
-    assert!(parsed.get("checked_entities").is_some());
-    assert!(parsed.get("kg_triples_scanned").is_some());
-
-    // Round trip through FactCheckReport.
-    let back: mempal::factcheck::FactCheckReport =
-        serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(back.issues.len(), report.issues.len());
-}
-
-#[test]
-fn test_current_time_default_path_works() {
-    // Smoke test that using SystemTime::now() in the default path doesn't
-    // panic or misclassify an active triple.
-    let (_tmp, db) = new_test_db();
-    insert_triple_active(&db, "Alice", "works_at", "Acme");
-
-    let wall_now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    let report = check("Alice works at Acme", &db, wall_now, None).expect("check");
-    let stale_count = report
-        .issues
-        .iter()
-        .filter(|i| matches!(i, FactIssue::StaleFact { .. }))
-        .count();
-    assert_eq!(stale_count, 0, "active triple should not be stale");
-}
-
-#[test]
-fn test_cli_fact_check_from_stdin() {
-    let (tmp, db) = setup_cli_db();
-    insert_triple_active(&db, "Bob", "husband_of", "Alice");
-
-    let mut child = Command::new(mempal_bin())
-        .arg("fact-check")
-        .arg("-")
-        .arg("--now")
-        .arg(NOW_RFC3339)
-        .env("HOME", tmp.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn mempal fact-check");
-
-    use std::io::Write;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(b"Bob is Alice's brother")
-        .expect("write stdin");
-
-    let output = child.wait_with_output().expect("wait output");
-    assert!(output.status.success(), "stdout={output:?}");
-
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert!(stdout.contains("\"relation_contradiction\""), "{stdout}");
-    assert!(stdout.contains("\"husband_of\""), "{stdout}");
-}
-
-#[test]
-fn test_cli_kg_invalidate_marks_triple_expired() {
-    let (tmp, db) = setup_cli_db();
-    insert_triple_active(&db, "Alice", "owns", "AuthService");
-    insert_triple_active(&db, "Bob", "owns", "BillingService");
-    let alice_id = mempal::core::utils::build_triple_id("Alice", "owns", "AuthService");
-    let bob_id = mempal::core::utils::build_triple_id("Bob", "owns", "BillingService");
-    drop(db);
-
-    let first = Command::new(mempal_bin())
-        .args(["kg", "invalidate", &alice_id])
-        .env("HOME", tmp.path())
-        .output()
-        .expect("run mempal kg invalidate");
-    assert!(
-        first.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&first.stderr)
+    let bob_id = seed_triple(
+        &db2,
+        "Bob",
+        "owns",
+        "BillingService",
+        NOW_SECS - 86_400,
+        None,
     );
-    let first_out = String::from_utf8_lossy(&first.stdout);
+    drop(db2);
     assert!(
-        first_out.contains(&format!("triple {alice_id} invalidated")),
-        "{first_out}"
+        h2.ok(&["kg", "invalidate", &alice_id])
+            .contains(&format!("triple {alice_id} invalidated"))
+    );
+    assert!(
+        h2.ok(&["kg", "invalidate", &alice_id])
+            .contains("not found or already invalidated")
+    );
+    h2.ok(&["kg", "invalidate", &bob_id, "--valid-to", "1700000000"]);
+    let reopened = h2.db();
+    assert!(
+        reopened
+            .query_triples(None, None, None, true)
+            .expect("active")
+            .is_empty()
+    );
+    assert_eq!(
+        reopened.timeline_for_entity("Bob").expect("tl")[0]
+            .valid_to
+            .as_deref(),
+        Some("1700000000")
     );
 
-    let second = Command::new(mempal_bin())
-        .args(["kg", "invalidate", &alice_id])
-        .env("HOME", tmp.path())
-        .output()
-        .expect("re-run mempal kg invalidate");
-    assert!(second.status.success());
-    let second_out = String::from_utf8_lossy(&second.stdout);
-    assert!(
-        second_out.contains("not found or already invalidated"),
-        "{second_out}"
-    );
-
-    let custom = Command::new(mempal_bin())
-        .args(["kg", "invalidate", &bob_id, "--valid-to", "1700000000"])
-        .env("HOME", tmp.path())
-        .output()
-        .expect("run mempal kg invalidate --valid-to");
-    assert!(
-        custom.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&custom.stderr)
-    );
-
-    let reopened = Database::open(&tmp.path().join(".mempal/palace.db")).expect("reopen db");
-    let active = reopened
-        .query_triples(None, None, None, true)
-        .expect("active triples");
-    assert!(
-        active.is_empty(),
-        "both triples must be inactive: {active:?}"
-    );
-    let bob_timeline = reopened.timeline_for_entity("Bob").expect("bob timeline");
-    assert_eq!(bob_timeline.len(), 1);
-    assert_eq!(bob_timeline[0].valid_to.as_deref(), Some("1700000000"));
-}
-
-#[test]
-fn test_cli_kg_invalidate_rejects_non_unix_valid_to() {
-    let (tmp, db) = setup_cli_db();
-    insert_triple_active(&db, "Alice", "works_at", "Acme");
-    let alice_id = mempal::core::utils::build_triple_id("Alice", "works_at", "Acme");
-    drop(db);
-
+    let (h3, db3) = CliHome::with_db();
+    let id = seed_triple(&db3, "Alice", "works_at", "Acme", NOW_SECS - 86_400, None);
+    drop(db3);
     for bad in [
         "2026-01-01",
         "2026-01-01T00:00:00Z",
@@ -423,111 +205,36 @@ fn test_cli_kg_invalidate_rejects_non_unix_valid_to() {
         "-100",
         "not-a-timestamp",
     ] {
-        let output = Command::new(mempal_bin())
-            .args(["kg", "invalidate", &alice_id, &format!("--valid-to={bad}")])
-            .env("HOME", tmp.path())
-            .output()
-            .expect("run mempal kg invalidate with bad valid-to");
+        let err = h3.err(&["kg", "invalidate", &id, &format!("--valid-to={bad}")]);
         assert!(
-            !output.status.success(),
-            "expected non-zero exit for --valid-to={bad:?}, stdout={}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.to_ascii_lowercase().contains("unix epoch seconds"),
-            "expected clear Unix epoch seconds format error for --valid-to={bad:?}, got stderr: {stderr}"
+            err.to_ascii_lowercase().contains("unix epoch seconds"),
+            "bad={bad} err={err}"
         );
     }
-
-    let reopened = Database::open(&tmp.path().join(".mempal/palace.db")).expect("reopen db");
-    let active = reopened
+    let active = h3
+        .db()
         .query_triples(None, None, None, true)
-        .expect("query active triples");
+        .expect("active");
     assert_eq!(
-        active.len(),
-        1,
-        "triple must remain active after rejected updates"
+        (active.len(), active[0].id.as_str(), &active[0].valid_to),
+        (1, id.as_str(), &None)
     );
-    assert_eq!(active[0].id, alice_id);
-    assert_eq!(active[0].valid_to, None);
-}
 
-#[test]
-fn test_cli_kg_invalidate_past_unix_secs_triggers_stale_fact() {
-    let (tmp, db) = setup_cli_db();
-    insert_triple_active(&db, "Alice", "works_at", "Acme");
-    let alice_id = mempal::core::utils::build_triple_id("Alice", "works_at", "Acme");
-    drop(db);
-
-    let inv = Command::new(mempal_bin())
-        .args(["kg", "invalidate", &alice_id, "--valid-to", "1000000000"])
-        .env("HOME", tmp.path())
-        .output()
-        .expect("run mempal kg invalidate --valid-to 1000000000");
+    h3.ok(&["kg", "invalidate", &id, "--valid-to", "1000000000"]);
+    let db3 = h3.db();
     assert!(
-        inv.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&inv.stderr)
+        db3.query_triples(None, None, None, true)
+            .expect("active")
+            .is_empty()
     );
+    let rep = check("Alice works at Acme", &db3, NOW_SECS, None).expect("check");
+    assert!(rep.issues.iter().any(|i| matches!(i, FactIssue::StaleFact { triple_id, subject, predicate, object, valid_to } if triple_id == &id && subject == "Alice" && predicate == "works_at" && object == "Acme" && valid_to == "1000000000")));
+    drop(db3);
 
-    let reopened = Database::open(&tmp.path().join(".mempal/palace.db")).expect("reopen db");
-    let active = reopened
-        .query_triples(None, None, None, true)
-        .expect("query active triples");
-    assert!(
-        active.is_empty(),
-        "invalidated triple must be inactive in query_triples(..., true): {active:?}"
+    let fc = h3.run_stdin(
+        &["fact-check", "-", "--now", NOW_RFC3339],
+        "Alice works at Acme",
     );
-
-    let report = check("Alice works at Acme", &reopened, NOW_SECS, None).expect("fact check");
-    let has_stale = report.issues.iter().any(|issue| {
-        matches!(
-            issue,
-            FactIssue::StaleFact {
-                triple_id,
-                subject,
-                predicate,
-                object,
-                valid_to,
-            } if triple_id == &alice_id
-                && subject == "Alice"
-                && predicate == "works_at"
-                && object == "Acme"
-                && valid_to == "1000000000"
-        )
-    });
-    assert!(
-        has_stale,
-        "expected StaleFact after past Unix-seconds invalidation, got: {:?}",
-        report.issues
-    );
-    drop(reopened);
-
-    let mut child = Command::new(mempal_bin())
-        .args(["fact-check", "-", "--now", NOW_RFC3339])
-        .env("HOME", tmp.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mempal fact-check");
-
-    use std::io::Write;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(b"Alice works at Acme")
-        .expect("write stdin");
-
-    let output = child.wait_with_output().expect("wait output");
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert!(stdout.contains("\"stale_fact\""), "{stdout}");
-    assert!(stdout.contains("\"1000000000\""), "{stdout}");
+    assert_ok(&fc);
+    assert_has(&stdout_str(&fc), &["\"stale_fact\"", "\"1000000000\""]);
 }

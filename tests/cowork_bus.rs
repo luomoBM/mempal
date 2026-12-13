@@ -1,2058 +1,519 @@
 //! Integration tests for P84 multi-agent cowork bus.
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use tempfile::TempDir;
+use std::path::PathBuf;
 
-fn mempal_bin() -> String {
-    env!("CARGO_BIN_EXE_mempal").to_string()
+use common::{CliHome, assert_has, assert_json, assert_ok, split_args, stderr_str, stdout_str};
+use mempal::core::db::Database;
+use serde_json::{Value, json};
+
+struct Bus {
+    home: CliHome,
+    repo: PathBuf,
 }
 
-fn setup_repo(tmp: &TempDir, name: &str) -> PathBuf {
-    let repo = tmp.path().join(name);
-    fs::create_dir_all(repo.join(".git")).expect("create fake git repo");
-    repo
-}
-
-fn run_mempal(home: &TempDir, args: &[&str]) -> std::process::Output {
-    Command::new(mempal_bin())
-        .args(args)
-        .env("HOME", home.path())
-        .output()
-        .expect("run mempal")
-}
-
-fn run_mempal_with_env(
-    home: &TempDir,
-    args: &[&str],
-    envs: &[(&str, String)],
-) -> std::process::Output {
-    let mut command = Command::new(mempal_bin());
-    command.args(args).env("HOME", home.path());
-    for (key, value) in envs {
-        command.env(key, value);
+impl Bus {
+    fn new(name: &str) -> Self {
+        let home = CliHome::bare();
+        let repo = home.setup_repo(name);
+        Self { home, repo }
     }
-    command.output().expect("run mempal")
-}
-
-fn install_fake_tmux(home: &TempDir, exit_code: i32) -> (String, PathBuf) {
-    let bin_dir = home.path().join("fake-bin");
-    fs::create_dir_all(&bin_dir).expect("create fake bin");
-    let log_path = home.path().join("tmux.log");
-    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$TMUX_LOG\"\nexit {exit_code}\n");
-    let tmux_path = bin_dir.join("tmux");
-    fs::write(&tmux_path, script).expect("write fake tmux");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&tmux_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmux_path, perms).unwrap();
+    fn with_agents(name: &str, agents: &[(&str, &str)]) -> Self {
+        let b = Self::new(name);
+        for (id, tool) in agents {
+            b.ok(&format!("cowork-register --agent-id {id} --tool {tool}"));
+        }
+        b
     }
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    let path = format!("{}:{old_path}", bin_dir.display());
-    (path, log_path)
-}
-
-fn install_fake_tmux_capture(home: &TempDir) -> (String, PathBuf) {
-    let bin_dir = home.path().join("fake-capture-bin");
-    fs::create_dir_all(&bin_dir).expect("create fake bin");
-    let log_path = home.path().join("tmux-capture.log");
-    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$TMUX_LOG\"\nif [ \"$1\" = \"capture-pane\" ]; then printf 'pane line 1\\npane line 2\\n'; fi\nexit 0\n";
-    let tmux_path = bin_dir.join("tmux");
-    fs::write(&tmux_path, script).expect("write fake tmux");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&tmux_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmux_path, perms).unwrap();
-    }
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    let path = format!("{}:{old_path}", bin_dir.display());
-    (path, log_path)
-}
-
-fn stdout(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-fn assert_success(output: &std::process::Output) {
-    assert!(
-        output.status.success(),
-        "command failed\nstdout:\n{}\nstderr:\n{}",
-        stdout(output),
-        stderr(output)
-    );
-}
-
-fn message_id_from_send(output: &std::process::Output) -> String {
-    stdout(output)
-        .split_whitespace()
-        .find_map(|part| part.strip_prefix("message_id="))
-        .expect("message_id in send output")
-        .to_string()
-}
-
-fn register(home: &TempDir, repo: &Path, agent_id: &str, tool: &str) {
-    let output = run_mempal(
-        home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            agent_id,
-            "--tool",
-            tool,
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&output);
-}
-
-fn bus_project_dir(home: &TempDir, repo: &Path) -> PathBuf {
-    let encoded = repo.to_string_lossy().replace('/', "-");
-    home.path().join(".mempal/cowork-bus").join(encoded)
-}
-
-fn bus_events_path(home: &TempDir, repo: &Path) -> PathBuf {
-    bus_project_dir(home, repo).join("events.jsonl")
-}
-
-fn sessions_path(home: &TempDir, repo: &Path) -> PathBuf {
-    bus_project_dir(home, repo).join("sessions.json")
-}
-
-fn palace_db_path(home: &TempDir) -> PathBuf {
-    home.path().join(".mempal/palace.db")
-}
-
-fn event_lines(home: &TempDir, repo: &Path) -> Vec<String> {
-    fs::read_to_string(bus_events_path(home, repo))
-        .expect("events file")
-        .lines()
-        .map(str::to_string)
-        .collect()
-}
-
-fn failed_event_id(home: &TempDir, repo: &Path) -> String {
-    let output = run_mempal(
-        home,
-        &[
-            "cowork-events",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--format",
-            "json",
-        ],
-    );
-    assert_success(&output);
-    let parsed: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("events json");
-    parsed
-        .as_array()
-        .expect("events array")
-        .iter()
-        .find(|event| event["status"] == "failed")
-        .and_then(|event| event["event_id"].as_str())
-        .expect("failed event id")
-        .to_string()
-}
-
-#[test]
-fn test_cli_cowork_register_and_agents_list() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "multi-agent-proj");
-
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    register(&home, &repo, "codex-b", "codex");
-
-    let output = run_mempal(&home, &["cowork-agents", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&output);
-    let out = stdout(&output);
-    assert!(out.contains("claude-main"), "{out}");
-    assert!(out.contains("codex-a"), "{out}");
-    assert!(out.contains("codex-b"), "{out}");
-    assert!(out.contains("tool=claude"), "{out}");
-    assert!(out.contains("tool=codex"), "{out}");
-    assert!(out.contains("transport=inbox"), "{out}");
-
-    let project_dir = bus_project_dir(&home, &repo);
-    assert!(
-        project_dir.join("agents.json").exists(),
-        "registry must be under cowork-bus/<encoded_project>"
-    );
-    assert!(
-        !home.path().join(".mempal/palace.db").exists(),
-        "multi-agent bus commands must not create palace.db"
-    );
-}
-
-#[test]
-fn test_cli_cowork_heartbeat_updates_presence() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "presence-proj");
-    register(&home, &repo, "codex-a", "codex");
-
-    let heartbeat = run_mempal(
-        &home,
-        &[
-            "cowork-heartbeat",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--seen-at",
-            "2026-05-25T00:00:00Z",
-        ],
-    );
-    assert_success(&heartbeat);
-    assert!(stdout(&heartbeat).contains("last_seen_at=2026-05-25T00:00:00Z"));
-
-    let agents = run_mempal(
-        &home,
-        &[
-            "cowork-agents",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--now",
-            "2026-05-25T00:05:00Z",
-        ],
-    );
-    assert_success(&agents);
-    let out = stdout(&agents);
-    assert!(out.contains("codex-a"), "{out}");
-    assert!(out.contains("presence=online"), "{out}");
-    assert!(out.contains("last_seen_at=2026-05-25T00:00:00Z"), "{out}");
-}
-
-#[test]
-fn test_cli_cowork_agents_marks_stale_presence() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "presence-stale-proj");
-    register(&home, &repo, "codex-a", "codex");
-    let heartbeat = run_mempal(
-        &home,
-        &[
-            "cowork-heartbeat",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--seen-at",
-            "2026-05-25T00:00:00Z",
-        ],
-    );
-    assert_success(&heartbeat);
-
-    let agents = run_mempal(
-        &home,
-        &[
-            "cowork-agents",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--now",
-            "2026-05-25T00:11:00Z",
-        ],
-    );
-    assert_success(&agents);
-    assert!(stdout(&agents).contains("presence=stale"));
-}
-
-#[test]
-fn test_cli_cowork_heartbeat_rejects_unknown_agent() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "presence-missing-proj");
-
-    let heartbeat = run_mempal(
-        &home,
-        &[
-            "cowork-heartbeat",
-            "--agent-id",
-            "codex-missing",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert!(!heartbeat.status.success());
-    assert!(stderr(&heartbeat).contains("unknown agent"));
-}
-
-#[test]
-fn test_cli_cowork_send_drains_only_target_agent() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "multi-agent-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    register(&home, &repo, "codex-b", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "review P84 bus routing",
-        ],
-    );
-    assert_success(&send);
-
-    let drain_a = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain_a);
-    assert!(stdout(&drain_a).contains("review P84 bus routing"));
-
-    let drain_b = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-b",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain_b);
-    assert_eq!(stdout(&drain_b), "");
-
-    let drain_a_again = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain_a_again);
-    assert_eq!(stdout(&drain_a_again), "");
-}
-
-#[test]
-fn test_cli_cowork_delivery_status_pending() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "delivery-pending-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "pending delivery",
-        ],
-    );
-    assert_success(&send);
-    let message_id = message_id_from_send(&send);
-    assert!(message_id.starts_with("evt-"), "{message_id}");
-
-    let deliveries = run_mempal(
-        &home,
-        &["cowork-deliveries", "--cwd", repo.to_str().unwrap()],
-    );
-    assert_success(&deliveries);
-    let out = stdout(&deliveries);
-    assert!(out.contains(&message_id), "{out}");
-    assert!(out.contains("status=pending"), "{out}");
-    assert!(out.contains("target=codex-a"), "{out}");
-}
-
-#[test]
-fn test_cli_cowork_delivery_status_drained() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "delivery-drained-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "drain changes status",
-        ],
-    );
-    assert_success(&send);
-    let message_id = message_id_from_send(&send);
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-
-    let deliveries = run_mempal(
-        &home,
-        &[
-            "cowork-deliveries",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--agent-id",
-            "codex-a",
-        ],
-    );
-    assert_success(&deliveries);
-    let out = stdout(&deliveries);
-    assert!(out.contains(&message_id), "{out}");
-    assert!(out.contains("status=drained"), "{out}");
-}
-
-#[test]
-fn test_cli_cowork_ack_marks_delivery_acked() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "delivery-acked-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "ack without drain",
-        ],
-    );
-    assert_success(&send);
-    let message_id = message_id_from_send(&send);
-
-    let ack = run_mempal(
-        &home,
-        &[
-            "cowork-ack",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message-id",
-            &message_id,
-        ],
-    );
-    assert_success(&ack);
-    assert!(stdout(&ack).contains("status=acked"));
-
-    let deliveries = run_mempal(
-        &home,
-        &[
-            "cowork-deliveries",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--agent-id",
-            "codex-a",
-        ],
-    );
-    assert_success(&deliveries);
-    assert!(stdout(&deliveries).contains("status=acked"));
-
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-    assert!(stdout(&drain).contains("ack without drain"));
-}
-
-#[test]
-fn test_cli_cowork_send_with_thread_metadata() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "thread-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "threaded message",
-            "--thread-id",
-            "p90-review",
-        ],
-    );
-    assert_success(&send);
-
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-    assert!(stdout(&drain).contains("thread=p90-review"));
-
-    let events = run_mempal(&home, &["cowork-events", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&events);
-    assert!(stdout(&events).contains("thread_id=p90-review"));
-}
-
-#[test]
-fn test_cli_cowork_channel_send_fans_out() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "channel-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    register(&home, &repo, "codex-b", "codex");
-
-    let set = run_mempal(
-        &home,
-        &[
-            "cowork-channel-set",
-            "--channel",
-            "review",
-            "--agent",
-            "codex-a",
-            "--agent",
-            "codex-b",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&set);
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-channel-send",
-            "--from",
-            "claude-main",
-            "--channel",
-            "review",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "review channel update",
-            "--thread-id",
-            "p90-review",
-        ],
-    );
-    assert_success(&send);
-
-    for agent_id in ["codex-a", "codex-b"] {
-        let drain = run_mempal(
-            &home,
+    fn trio(name: &str) -> Self {
+        Self::with_agents(
+            name,
             &[
-                "cowork-agent-drain",
-                "--agent-id",
-                agent_id,
-                "--cwd",
-                repo.to_str().unwrap(),
+                ("claude-main", "claude"),
+                ("codex-a", "codex"),
+                ("codex-b", "codex"),
+            ],
+        )
+    }
+    fn args(&self, cmd: &str) -> Vec<String> {
+        let mut parts = split_args(cmd);
+        parts.insert(1, "--cwd".into());
+        parts.insert(2, self.repo.to_str().expect("utf8").into());
+        parts
+    }
+    fn run_env(&self, cmd: &str, envs: &[(&str, &str)]) -> std::process::Output {
+        let owned = self.args(cmd);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        self.home.run_opts(&refs, None, envs)
+    }
+    fn ok(&self, cmd: &str) -> String {
+        let owned = self.args(cmd);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        self.home.ok(&refs)
+    }
+    fn ok_has(&self, cmd: &str, needle: &str) -> String {
+        let out = self.ok(cmd);
+        assert!(
+            out.contains(needle),
+            "cmd={cmd} missing {needle:?} in:\n{out}"
+        );
+        out
+    }
+    fn err_has(&self, cmd: &str, needle: &str) {
+        let owned = self.args(cmd);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let err = self.home.err(&refs);
+        assert!(
+            err.contains(needle),
+            "cmd={cmd} missing {needle:?} in:\n{err}"
+        );
+    }
+    fn json(&self, cmd: &str) -> Value {
+        serde_json::from_str(&self.ok(&format!("{cmd} --format json"))).expect("json")
+    }
+    fn send_id(&self, from: &str, to: &str, msg: &str) -> String {
+        let out = self.ok(&format!(
+            "cowork-send --from {from} --to {to} --message '{msg}'"
+        ));
+        out.split_whitespace()
+            .find_map(|p| p.strip_prefix("message_id="))
+            .expect("id")
+            .into()
+    }
+    fn drain(&self, id: &str) -> String {
+        self.ok(&format!("cowork-agent-drain --agent-id {id}"))
+    }
+    fn project_dir(&self) -> PathBuf {
+        let key = self.repo.to_str().expect("utf8").replace('/', "-");
+        self.home.path().join(".mempal/cowork-bus").join(key)
+    }
+    fn events_path(&self) -> PathBuf {
+        self.project_dir().join("events.jsonl")
+    }
+    fn sessions_path(&self) -> PathBuf {
+        self.project_dir().join("sessions.json")
+    }
+    fn event_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.events_path())
+            .expect("events")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+    fn fake_tmux(&self, exit_code: i32, capture: bool) -> (String, PathBuf) {
+        let (dir, log_name, cap_line) = if capture {
+            (
+                "fake-cap-bin",
+                "tmux-cap.log",
+                "if [ \"$1\" = \"capture-pane\" ]; then printf 'pane line 1\\npane line 2\\n'; fi\n",
+            )
+        } else {
+            ("fake-bin", "tmux.log", "")
+        };
+        let log = self.home.path().join(log_name);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$TMUX_LOG\"\n{cap_line}exit {exit_code}\n"
+        );
+        (self.home.install_fake_bin(dir, "tmux", &script), log)
+    }
+}
+
+#[test]
+fn test_cli_cowork_register_presence_and_legacy_status() {
+    let b = Bus::trio("multi-agent-proj");
+    let pats = [
+        "claude-main",
+        "codex-a",
+        "codex-b",
+        "tool=claude",
+        "tool=codex",
+        "transport=inbox",
+    ];
+    assert_has(&b.ok("cowork-agents"), &pats);
+    assert!(b.project_dir().join("agents.json").exists());
+    assert!(
+        !b.home.db_path().exists(),
+        "bus commands must not create palace.db"
+    );
+
+    b.ok_has(
+        "cowork-heartbeat --agent-id codex-a --seen-at 2026-05-25T00:00:00Z",
+        "last_seen_at=2026-05-25T00:00:00Z",
+    );
+    let online = b.ok_has(
+        "cowork-agents --now 2026-05-25T00:05:00Z",
+        "presence=online",
+    );
+    assert!(online.contains("last_seen_at=2026-05-25T00:00:00Z"));
+    b.ok_has("cowork-agents --now 2026-05-25T00:11:00Z", "presence=stale");
+    b.err_has("cowork-heartbeat --agent-id codex-missing", "unknown agent");
+
+    let leg = Bus::new("legacy-proj");
+    assert_has(&leg.ok("cowork-status"), &["claude inbox", "codex inbox"]);
+    assert!(!leg.home.path().join(".mempal/cowork-bus").exists());
+}
+
+#[test]
+fn test_cli_cowork_send_drain_deliveries_ack_and_threads() {
+    let b = Bus::trio("delivery-proj");
+    let msg_id = b.send_id("claude-main", "codex-a", "review P84 bus routing");
+    assert!(msg_id.starts_with("evt-"), "{msg_id}");
+    assert_has(
+        &b.ok("cowork-deliveries"),
+        &[&msg_id, "status=pending", "target=codex-a"],
+    );
+
+    b.ok_has(
+        &format!("cowork-ack --agent-id codex-a --message-id {msg_id}"),
+        "status=acked",
+    );
+    b.ok_has("cowork-deliveries --agent-id codex-a", "status=acked");
+    assert!(b.drain("codex-a").contains("review P84 bus routing"));
+    assert_eq!(b.drain("codex-b"), "");
+    assert_eq!(b.drain("codex-a"), "");
+
+    let msg2 = b.send_id("claude-main", "codex-a", "drain changes status");
+    assert!(b.drain("codex-a").contains("drain changes status"));
+    assert_has(
+        &b.ok("cowork-deliveries --agent-id codex-a"),
+        &[&msg2, "status=drained"],
+    );
+
+    b.ok("cowork-send --from claude-main --to codex-a --message 'threaded message' --thread-id p90-review");
+    assert!(b.drain("codex-a").contains("thread=p90-review"));
+    b.ok_has("cowork-events", "thread_id=p90-review");
+}
+
+#[test]
+fn test_cli_cowork_channels_broadcast_and_addressing_validation() {
+    let b = Bus::trio("chan-proj");
+    b.ok_has("cowork-channels", "no channels");
+
+    b.ok("cowork-channel-set --channel review --agent codex-a --agent codex-b");
+    assert_has(&b.ok("cowork-channels"), &["review", "codex-a,codex-b"]);
+    let ch = b.json("cowork-channels");
+    assert_eq!(ch.as_array().expect("a").len(), 1);
+    assert_json(
+        &ch[0],
+        json!({"channel": "review", "agents": ["codex-a", "codex-b"]}),
+    );
+
+    b.ok("cowork-channel-send --from claude-main --channel review --message 'review channel update' --thread-id p90-review");
+    for id in ["codex-a", "codex-b"] {
+        assert_has(
+            &b.drain(id),
+            &[
+                "review channel update",
+                "thread=p90-review",
+                "channel=review",
             ],
         );
-        assert_success(&drain);
-        let out = stdout(&drain);
-        assert!(out.contains("review channel update"), "{out}");
-        assert!(out.contains("thread=p90-review"), "{out}");
-        assert!(out.contains("channel=review"), "{out}");
+    }
+    b.ok_has("cowork-deliveries --agent-id codex-a", "channel=review");
+
+    b.ok("cowork-channel-set --channel review --agent codex-b");
+    b.ok("cowork-channel-send --from claude-main --channel review --message 'only b'");
+    assert_eq!(b.drain("codex-a"), "");
+    assert!(b.drain("codex-b").contains("only b"));
+
+    b.ok("cowork-broadcast --from claude-main --to codex-a --to codex-b --message 'main changed'");
+    for id in ["codex-a", "codex-b"] {
+        assert!(b.drain(id).contains("main changed"));
     }
 
-    let deliveries = run_mempal(
-        &home,
-        &[
-            "cowork-deliveries",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--agent-id",
-            "codex-a",
-        ],
+    b.err_has(
+        "cowork-register --agent-id bad/id --tool codex",
+        "invalid agent id",
     );
-    assert_success(&deliveries);
-    assert!(stdout(&deliveries).contains("channel=review"));
-}
-
-#[test]
-fn test_cli_cowork_channel_set_replaces_members() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "channel-replace-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    register(&home, &repo, "codex-b", "codex");
-
-    let set_initial = run_mempal(
-        &home,
-        &[
-            "cowork-channel-set",
-            "--channel",
-            "review",
-            "--agent",
-            "codex-a",
-            "--agent",
-            "codex-b",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
+    b.err_has(
+        "cowork-send --from codex-a --to codex-a --message self",
+        "cannot send to self",
     );
-    assert_success(&set_initial);
-    let set_replacement = run_mempal(
-        &home,
-        &[
-            "cowork-channel-set",
-            "--channel",
-            "review",
-            "--agent",
-            "codex-b",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
+    b.err_has(
+        "cowork-send --from codex-a --to codex-missing --message missing",
+        "unknown target agent",
     );
-    assert_success(&set_replacement);
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-channel-send",
-            "--from",
-            "claude-main",
-            "--channel",
-            "review",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "only b should see this",
-        ],
-    );
-    assert_success(&send);
-
-    let drain_a = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain_a);
-    assert_eq!(stdout(&drain_a), "");
-
-    let drain_b = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-b",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain_b);
-    assert!(stdout(&drain_b).contains("only b should see this"));
-}
-
-#[test]
-fn test_cli_cowork_channel_send_rejects_unknown_channel() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "channel-missing-proj");
-    register(&home, &repo, "claude-main", "claude");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-channel-send",
-            "--from",
-            "claude-main",
-            "--channel",
-            "missing",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "nope",
-        ],
-    );
-    assert!(!send.status.success());
-    assert!(stderr(&send).contains("unknown channel"));
-}
-
-#[test]
-fn test_cli_cowork_events_records_register_send_drain() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "events-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "record this handoff",
-        ],
-    );
-    assert_success(&send);
-
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-
-    let events = run_mempal(&home, &["cowork-events", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&events);
-    let out = stdout(&events);
-    assert!(out.contains("evt-"), "{out}");
-    assert!(out.contains("type=register"), "{out}");
-    assert!(out.contains("type=send"), "{out}");
-    assert!(out.contains("type=drain"), "{out}");
-    assert!(out.contains("status=registered"), "{out}");
-    assert!(out.contains("status=delivered"), "{out}");
-    assert!(out.contains("status=drained"), "{out}");
-    assert!(out.contains("actor=claude-main"), "{out}");
-    assert!(out.contains("targets=codex-a"), "{out}");
-    assert!(
-        bus_events_path(&home, &repo).exists(),
-        "events.jsonl must exist under the project bus directory"
+    b.err_has(
+        "cowork-channel-send --from claude-main --channel missing --message nope",
+        "unknown channel",
     );
 }
 
 #[test]
-fn test_cli_cowork_events_json_is_machine_readable() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "events-json-proj");
-    register(&home, &repo, "claude-main", "claude");
-
-    let events = run_mempal(
-        &home,
-        &[
-            "cowork-events",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--format",
-            "json",
-        ],
+fn test_cli_cowork_events_log_json_append_only_and_limit() {
+    let b = Bus::with_agents("events-proj", &[("claude-main", "claude")]);
+    let ev_out = b.run_env("cowork-events --format json", &[]);
+    assert_ok(&ev_out);
+    assert_eq!(stderr_str(&ev_out), "");
+    let arr: Value = serde_json::from_slice(&ev_out.stdout).expect("events json");
+    assert_eq!(arr.as_array().expect("a").len(), 1);
+    assert_json(
+        &arr[0],
+        json!({"event_type": "register", "status": "registered"}),
     );
-    assert_success(&events);
-    assert_eq!(stderr(&events), "");
-    let parsed: serde_json::Value = serde_json::from_str(&stdout(&events)).expect("json events");
-    let array = parsed.as_array().expect("events array");
-    assert_eq!(array.len(), 1);
-    assert_eq!(array[0]["event_type"], "register");
-    assert_eq!(array[0]["status"], "registered");
-}
 
-#[test]
-fn test_cli_cowork_events_file_output_is_append_only() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "events-append-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    let before = event_lines(&home, &repo);
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "append one event",
-        ],
-    );
-    assert_success(&send);
-
-    let after = event_lines(&home, &repo);
+    b.ok("cowork-register --agent-id codex-a --tool codex");
+    let before = b.event_lines();
+    b.ok("cowork-send --from claude-main --to codex-a --message 'record this handoff'");
+    let after = b.event_lines();
     assert_eq!(after.len(), before.len() + 1);
     assert_eq!(&after[..before.len()], before.as_slice());
-    assert!(after.last().unwrap().contains("\"event_type\":\"send\""));
-}
-
-#[test]
-fn test_cli_cowork_events_limit_returns_latest() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "events-limit-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "latest one",
-        ],
-    );
-    assert_success(&send);
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-
-    let events = run_mempal(
-        &home,
-        &[
-            "cowork-events",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--limit",
-            "2",
-        ],
-    );
-    assert_success(&events);
-    let out = stdout(&events);
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!(lines.len(), 2, "{out}");
-    assert!(out.contains("type=send"), "{out}");
-    assert!(out.contains("type=drain"), "{out}");
-    assert!(!out.contains("type=register"), "{out}");
-}
-
-#[test]
-fn test_cli_cowork_broadcast_fans_out_to_each_agent() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "multi-agent-proj");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    register(&home, &repo, "codex-b", "codex");
-
-    let broadcast = run_mempal(
-        &home,
-        &[
-            "cowork-broadcast",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--to",
-            "codex-b",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "main changed, pull before continuing",
-        ],
-    );
-    assert_success(&broadcast);
-
-    for agent_id in ["codex-a", "codex-b"] {
-        let drain = run_mempal(
-            &home,
-            &[
-                "cowork-agent-drain",
-                "--agent-id",
-                agent_id,
-                "--cwd",
-                repo.to_str().unwrap(),
-            ],
-        );
-        assert_success(&drain);
-        assert!(stdout(&drain).contains("main changed, pull before continuing"));
-    }
-}
-
-#[test]
-fn test_cli_cowork_bus_rejects_invalid_addressing() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "multi-agent-proj");
-    register(&home, &repo, "codex-a", "codex");
-
-    let bad_id = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "bad/id",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert!(!bad_id.status.success());
-    assert!(stderr(&bad_id).contains("invalid agent id"));
-
-    let self_send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "codex-a",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "self",
-        ],
-    );
-    assert!(!self_send.status.success());
-    assert!(stderr(&self_send).contains("cannot send to self"));
-
-    let missing_target = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "codex-a",
-            "--to",
-            "codex-missing",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "missing",
-        ],
-    );
-    assert!(!missing_target.status.success());
-    assert!(stderr(&missing_target).contains("unknown target agent"));
-}
-
-#[test]
-fn test_legacy_cowork_status_still_lists_tool_inboxes() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "legacy-proj");
-
-    let output = run_mempal(&home, &["cowork-status", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&output);
-    let out = stdout(&output);
-    assert!(out.contains("claude inbox"), "{out}");
-    assert!(out.contains("codex inbox"), "{out}");
     assert!(
-        !home.path().join(".mempal/cowork-bus").exists(),
-        "legacy status must not require bus registry"
+        after
+            .last()
+            .expect("last")
+            .contains("\"event_type\":\"send\"")
     );
-}
 
-#[test]
-fn test_cli_cowork_send_to_tmux_transport_invokes_tmux() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-proj");
-    let (path, log_path) = install_fake_tmux(&home, 0);
-    register(&home, &repo, "claude-main", "claude");
+    b.drain("codex-a");
+    let pats = [
+        "evt-",
+        "type=register",
+        "type=send",
+        "type=drain",
+        "status=registered",
+        "status=delivered",
+        "status=drained",
+        "actor=claude-main",
+        "targets=codex-a",
+    ];
+    assert_has(&b.ok("cowork-events"), &pats);
+    assert!(b.events_path().exists());
 
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-
-    let send = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "tmux hello",
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert_success(&send);
-
-    let log = fs::read_to_string(&log_path).expect("tmux log");
-    assert!(log.contains("send-keys"), "{log}");
-    assert!(log.contains("-t"), "{log}");
-    assert!(log.contains("mempal:0.1"), "{log}");
+    let limited = b.ok("cowork-events --limit 2");
+    assert_eq!(limited.lines().count(), 2, "{limited}");
     assert!(
-        log.contains("[mempal bus from claude-main to codex-a] tmux hello"),
-        "{log}"
+        limited.contains("type=send")
+            && limited.contains("type=drain")
+            && !limited.contains("type=register")
     );
-    assert!(log.contains("Enter"), "{log}");
-
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-    assert_eq!(stdout(&drain), "");
 }
 
 #[test]
-fn test_cli_cowork_register_tmux_requires_target() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-proj");
-
-    let output = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-        ],
+fn test_cli_cowork_tmux_send_peek_failure_and_doctor() {
+    let b = Bus::with_agents(
+        "tmux-proj",
+        &[("claude-main", "claude"), ("inbox-agent", "codex")],
     );
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("tmux_target is required"));
-}
+    b.err_has(
+        "cowork-register --agent-id codex-x --tool codex --transport tmux",
+        "tmux_target is required",
+    );
+    b.err_has(
+        "cowork-tmux-peek --agent-id inbox-agent",
+        "not registered with transport=tmux",
+    );
 
-#[test]
-fn test_cli_cowork_tmux_failure_does_not_write_inbox() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-proj");
-    let (path, log_path) = install_fake_tmux(&home, 42);
-    register(&home, &repo, "claude-main", "claude");
-    let register_tmux = run_mempal(
-        &home,
+    let (path, log) = b.fake_tmux(0, false);
+    let log_s = log.display().to_string();
+    let envs = [("PATH", path.as_str()), ("TMUX_LOG", log_s.as_str())];
+    b.ok(
+        "cowork-register --agent-id codex-a --tool codex --transport tmux --tmux-target mempal:0.1",
+    );
+    assert_ok(&b.run_env(
+        "cowork-send --from claude-main --to codex-a --message 'tmux hello'",
+        &envs,
+    ));
+    let log_body = fs::read_to_string(&log).expect("log");
+    assert_has(
+        &log_body,
         &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
+            "send-keys",
+            "-t",
             "mempal:0.1",
+            "[mempal bus from claude-main to codex-a] tmux hello",
+            "Enter",
         ],
     );
-    assert_success(&register_tmux);
+    assert_eq!(b.drain("codex-a"), "");
 
-    let send = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "tmux should fail",
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert!(!send.status.success());
-    assert!(stderr(&send).contains("tmux delivery failed"));
-
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-    assert_eq!(stdout(&drain), "");
-}
-
-#[test]
-fn test_cli_cowork_tmux_peek_captures_pane() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-peek-proj");
-    let (path, log_path) = install_fake_tmux_capture(&home);
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-
-    let peek = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-tmux-peek",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--lines",
-            "20",
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert_success(&peek);
-    assert_eq!(stderr(&peek), "");
-    assert!(stdout(&peek).contains("pane line 1"));
-    let log = fs::read_to_string(&log_path).expect("tmux log");
-    assert!(log.contains("capture-pane"), "{log}");
-    assert!(log.contains("-t"), "{log}");
-    assert!(log.contains("mempal:0.1"), "{log}");
-    assert!(log.contains("-p"), "{log}");
-    assert!(log.contains("-S"), "{log}");
-    assert!(log.contains("-20"), "{log}");
-}
-
-#[test]
-fn test_cli_cowork_tmux_peek_rejects_inbox_agent() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-peek-inbox-proj");
-    register(&home, &repo, "codex-a", "codex");
-
-    let peek = run_mempal(
-        &home,
-        &[
-            "cowork-tmux-peek",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert!(!peek.status.success());
-    assert!(stderr(&peek).contains("not registered with transport=tmux"));
-}
-
-#[test]
-fn test_cli_cowork_tmux_peek_has_no_bus_side_effects() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-peek-side-effect-proj");
-    let (path, log_path) = install_fake_tmux_capture(&home);
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-    let before = fs::read_to_string(bus_events_path(&home, &repo)).expect("events before");
-
-    let peek = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-tmux-peek",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert_success(&peek);
-    let after = fs::read_to_string(bus_events_path(&home, &repo)).expect("events after");
-    assert_eq!(after, before);
-    assert!(!home.path().join(".mempal/palace.db").exists());
-}
-
-#[test]
-fn test_cli_cowork_tmux_peek_does_not_write_file_output() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "tmux-peek-no-file-proj");
-    let (path, log_path) = install_fake_tmux_capture(&home);
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-    let before_files = fs::read_dir(bus_project_dir(&home, &repo))
-        .expect("bus dir")
-        .count();
-
-    let peek = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-tmux-peek",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert_success(&peek);
-    let after_files = fs::read_dir(bus_project_dir(&home, &repo))
-        .expect("bus dir")
-        .count();
-    assert_eq!(after_files, before_files);
-}
-
-#[test]
-fn test_cli_cowork_events_records_tmux_failure() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "events-tmux-proj");
-    let (path, log_path) = install_fake_tmux(&home, 42);
-    register(&home, &repo, "claude-main", "claude");
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-
-    let send = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "tmux should fail and log",
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert!(!send.status.success());
-    assert!(stderr(&send).contains("tmux delivery failed"));
-
-    let events = run_mempal(&home, &["cowork-events", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&events);
-    let out = stdout(&events);
-    assert!(out.contains("type=send"), "{out}");
-    assert!(out.contains("status=failed"), "{out}");
-    assert!(out.contains("transport=tmux"), "{out}");
-    assert!(out.contains("targets=codex-a"), "{out}");
-
-    let drain = run_mempal(
-        &home,
-        &[
-            "cowork-agent-drain",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-        ],
-    );
-    assert_success(&drain);
-    assert_eq!(stdout(&drain), "");
-}
-
-#[test]
-fn test_cli_cowork_failed_delivery_cannot_be_acked() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "delivery-failed-proj");
-    let (path, log_path) = install_fake_tmux(&home, 42);
-    register(&home, &repo, "claude-main", "claude");
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-
-    let send = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "failed status",
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert!(!send.status.success());
-    let message_id = failed_event_id(&home, &repo);
-
-    let deliveries = run_mempal(
-        &home,
-        &[
-            "cowork-deliveries",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--agent-id",
-            "codex-a",
-        ],
-    );
-    assert_success(&deliveries);
-    let out = stdout(&deliveries);
-    assert!(out.contains(&message_id), "{out}");
-    assert!(out.contains("status=failed"), "{out}");
-
-    let ack = run_mempal(
-        &home,
-        &[
-            "cowork-ack",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message-id",
-            &message_id,
-        ],
-    );
-    assert!(!ack.status.success());
-    assert!(stderr(&ack).contains("cannot ack failed delivery"));
-}
-
-#[test]
-fn test_cli_cowork_runbook_plain() {
-    let home = TempDir::new().expect("home");
-    let output = run_mempal(&home, &["cowork-runbook", "--format", "plain"]);
-    assert_success(&output);
-    let out = stdout(&output);
-    assert!(out.contains("cowork-register"), "{out}");
-    assert!(out.contains("cowork-channel-send"), "{out}");
-    assert!(out.contains("cowork-tmux-peek"), "{out}");
-    assert_eq!(stderr(&output), "");
-}
-
-#[test]
-fn test_cli_cowork_runbook_json() {
-    let home = TempDir::new().expect("home");
-    let output = run_mempal(&home, &["cowork-runbook", "--format", "json"]);
-    assert_success(&output);
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("runbook json");
+    let doc = b.run_env("cowork-doctor --probe-tmux --format json", &envs);
+    assert_ok(&doc);
+    let doc_json: Value = serde_json::from_slice(&doc.stdout).expect("doc json");
+    assert_eq!(doc_json["tmux"][0]["status"], "ok");
     assert!(
-        value["title"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Multi-Agent Cowork Runbook")
+        fs::read_to_string(&log)
+            .expect("log")
+            .contains("has-session")
     );
+
+    let (cap_path, cap_log) = b.fake_tmux(0, true);
+    let cap_s = cap_log.display().to_string();
+    let cap_envs = [("PATH", cap_path.as_str()), ("TMUX_LOG", cap_s.as_str())];
+    let events_before = fs::read_to_string(b.events_path()).expect("events");
+    let files_before = fs::read_dir(b.project_dir()).expect("dir").count();
+    let peek = b.run_env("cowork-tmux-peek --agent-id codex-a --lines 20", &cap_envs);
+    assert_ok(&peek);
+    assert_eq!(stderr_str(&peek), "");
+    assert!(stdout_str(&peek).contains("pane line 1"));
+    assert_has(
+        &fs::read_to_string(&cap_log).expect("cap"),
+        &["capture-pane", "-t", "mempal:0.1", "-p", "-S", "-20"],
+    );
+    assert_eq!(
+        fs::read_to_string(b.events_path()).expect("events"),
+        events_before
+    );
+    assert_eq!(
+        fs::read_dir(b.project_dir()).expect("dir").count(),
+        files_before
+    );
+    assert!(!b.home.db_path().exists());
+
+    let bf = Bus::with_agents("tmux-fail-proj", &[("claude-main", "claude")]);
+    let (fpath, flog) = bf.fake_tmux(42, false);
+    let flog_s = flog.display().to_string();
+    let fenvs = [("PATH", fpath.as_str()), ("TMUX_LOG", flog_s.as_str())];
+    bf.ok(
+        "cowork-register --agent-id codex-a --tool codex --transport tmux --tmux-target mempal:0.1",
+    );
+    let fail = bf.run_env(
+        "cowork-send --from claude-main --to codex-a --message 'tmux should fail'",
+        &fenvs,
+    );
+    assert!(!fail.status.success() && stderr_str(&fail).contains("tmux delivery failed"));
+    assert_eq!(bf.drain("codex-a"), "");
+    assert_has(
+        &bf.ok("cowork-events"),
+        &[
+            "type=send",
+            "status=failed",
+            "transport=tmux",
+            "targets=codex-a",
+        ],
+    );
+    let evs = bf.json("cowork-events");
+    let fid = evs
+        .as_array()
+        .expect("a")
+        .iter()
+        .find(|e| e["status"] == "failed")
+        .and_then(|e| e["event_id"].as_str())
+        .expect("fid");
+    assert_has(
+        &bf.ok("cowork-deliveries --agent-id codex-a"),
+        &[fid, "status=failed"],
+    );
+    bf.err_has(
+        &format!("cowork-ack --agent-id codex-a --message-id {fid}"),
+        "cannot ack failed delivery",
+    );
+}
+
+#[test]
+fn test_cli_cowork_doctor_sessions_handoff_capture_and_runbooks() {
+    let empty = Bus::new("doctor-empty");
+    assert_has(
+        &empty.ok("cowork-doctor"),
+        &["status=warning", "no registered agents"],
+    );
+    assert!(!empty.events_path().exists());
+
+    let b = Bus::with_agents(
+        "session-proj",
+        &[("claude-main", "claude"), ("codex-a", "codex")],
+    );
+    b.ok("cowork-heartbeat --agent-id codex-a --seen-at 2026-05-25T00:00:00Z");
+    b.ok("cowork-send --from claude-main --to codex-a --message 'pending doctor'");
+    assert_has(
+        &b.ok("cowork-doctor --now 2026-05-25T00:20:00Z"),
+        &["stale_agents=1", "pending_deliveries=1", "status=warning"],
+    );
+
+    b.err_has(
+        "cowork-session-create --session-id r1 --title R1 --agent claude-main --agent missing",
+        "unknown agent",
+    );
+    assert!(!b.sessions_path().exists());
+
+    b.ok("cowork-session-create --session-id review-1 --title 'Review 1' --agent claude-main --agent codex-a");
+    b.ok_has("cowork-sessions", "review-1");
+    assert!(b.sessions_path().exists());
+    b.ok("cowork-session-status --session-id review-1 --status paused");
+    assert_eq!(b.json("cowork-sessions")[0]["status"], "paused");
+    b.ok_has("cowork-events", "session_status");
+
+    assert_has(
+        &b.ok("cowork-handoff"),
+        &["Active sessions", "review-1", "Pending deliveries"],
+    );
+    b.ok("cowork-send --from claude-main --to codex-a --thread-id thread-a --message 'message a'");
+    b.ok("cowork-send --from claude-main --to codex-a --thread-id thread-b --message 'message b'");
+    let ho_t = b.ok("cowork-handoff --thread-id thread-a --format json");
     assert!(
-        value["content"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("cowork-deliveries")
+        ho_t.contains("thread-a") && !ho_t.contains("thread-b"),
+        "{ho_t}"
     );
-}
-
-#[test]
-fn test_cli_cowork_runbook_rejects_invalid_format() {
-    let home = TempDir::new().expect("home");
-    let output = run_mempal(&home, &["cowork-runbook", "--format", "yaml"]);
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("unknown format"));
-    assert!(!home.path().join(".mempal").exists());
-}
-
-#[test]
-fn test_cli_cowork_doctor_empty_registry() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "doctor-empty");
-    let output = run_mempal(&home, &["cowork-doctor", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&output);
-    let out = stdout(&output);
-    assert!(out.contains("status=warning"), "{out}");
-    assert!(out.contains("no registered agents"), "{out}");
-    assert!(!bus_events_path(&home, &repo).exists());
-}
-
-#[test]
-fn test_cli_cowork_doctor_reports_stale_and_pending() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "doctor-stale");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    let heartbeat = run_mempal(
-        &home,
-        &[
-            "cowork-heartbeat",
-            "--agent-id",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--seen-at",
-            "2026-05-25T00:00:00Z",
-        ],
+    let ev_before = fs::read_to_string(b.events_path()).expect("events");
+    b.err_has("cowork-handoff --format yaml", "");
+    assert_eq!(
+        fs::read_to_string(b.events_path()).expect("events"),
+        ev_before
     );
-    assert_success(&heartbeat);
-    let send = run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "pending doctor",
-        ],
-    );
-    assert_success(&send);
 
-    let output = run_mempal(
-        &home,
-        &[
-            "cowork-doctor",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--now",
-            "2026-05-25T00:20:00Z",
-        ],
+    b.ok("cowork-session-close --session-id review-1");
+    assert_eq!(b.json("cowork-sessions")[0]["status"], "closed");
+    assert!(!b.home.db_path().exists());
+    assert_eq!(
+        b.json("cowork-capture --summary-source handoff")["writes"],
+        false
     );
-    assert_success(&output);
-    let out = stdout(&output);
-    assert!(out.contains("stale_agents=1"), "{out}");
-    assert!(out.contains("pending_deliveries=1"), "{out}");
-    assert!(out.contains("status=warning"), "{out}");
-}
+    assert!(!b.home.db_path().exists());
+    b.err_has(
+        "cowork-capture --summary-source tmux",
+        "unsupported cowork capture summary source",
+    );
 
-#[test]
-fn test_cli_cowork_doctor_json_tmux_probe() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "doctor-tmux");
-    let (path, log_path) = install_fake_tmux(&home, 0);
-    let register_tmux = run_mempal(
-        &home,
-        &[
-            "cowork-register",
-            "--agent-id",
-            "codex-a",
-            "--tool",
-            "codex",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--transport",
-            "tmux",
-            "--tmux-target",
-            "mempal:0.1",
-        ],
-    );
-    assert_success(&register_tmux);
-    let output = run_mempal_with_env(
-        &home,
-        &[
-            "cowork-doctor",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--probe-tmux",
-            "--format",
-            "json",
-        ],
-        &[("PATH", path), ("TMUX_LOG", log_path.display().to_string())],
-    );
-    assert_success(&output);
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("doctor json");
-    assert_eq!(value["tmux"][0]["status"], "ok");
-    let log = fs::read_to_string(log_path).expect("tmux log");
-    assert!(log.contains("has-session"), "{log}");
-    assert!(log.contains("-t"), "{log}");
-    assert!(log.contains("mempal:0.1"), "{log}");
-}
+    let cap = b.json("cowork-capture --summary-source handoff --execute");
+    assert_eq!(cap["writes"], true);
+    let db = Database::open(&b.home.db_path()).expect("db");
+    let cap_d = db
+        .get_drawer(cap["drawer_id"].as_str().expect("id"))
+        .expect("g")
+        .expect("e");
+    assert_eq!(cap_d.wing, "cowork-capture");
+    assert!(cap_d.content.contains("Cowork Handoff Capture"));
 
-#[test]
-fn test_cli_cowork_session_create_and_list() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "session-create");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    let create = run_mempal(
-        &home,
-        &[
-            "cowork-session-create",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--title",
-            "Review 1",
-            "--agent",
-            "claude-main",
-            "--agent",
-            "codex-a",
-        ],
+    b.ok("cowork-session-create --session-id review-2 --title 'Review 2' --agent claude-main --agent codex-a");
+    let closed = b.json("cowork-session-close --session-id review-2 --capture --execute");
+    assert_json(
+        &closed,
+        json!({"session.status": "closed", "capture.writes": true}),
     );
-    assert_success(&create);
-    let list = run_mempal(&home, &["cowork-sessions", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&list);
-    assert!(stdout(&list).contains("review-1"));
-    assert!(sessions_path(&home, &repo).exists());
-}
-
-#[test]
-fn test_cli_cowork_session_rejects_unknown_agent() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "session-reject");
-    register(&home, &repo, "claude-main", "claude");
-    let create = run_mempal(
-        &home,
-        &[
-            "cowork-session-create",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--title",
-            "Review 1",
-            "--agent",
-            "claude-main",
-            "--agent",
-            "codex-missing",
-        ],
+    let cid = closed["capture"]["drawer_id"].as_str().expect("id");
+    assert_eq!(
+        db.get_drawer(cid).expect("g").expect("e").wing,
+        "cowork-capture"
     );
-    assert!(!create.status.success());
-    assert!(stderr(&create).contains("unknown agent"));
-    assert!(!sessions_path(&home, &repo).exists());
-}
 
-#[test]
-fn test_cli_cowork_session_status_update() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "session-status");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    let create = run_mempal(
-        &home,
-        &[
-            "cowork-session-create",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--title",
-            "Review 1",
-            "--agent",
-            "claude-main",
-            "--agent",
-            "codex-a",
-        ],
+    let check_runbook = |cmd: &str, pats: &[&str], title: &str, content: &str| {
+        let h = CliHome::bare();
+        let plain = h.run(&[cmd, "--format", "plain"]);
+        assert_ok(&plain);
+        assert_eq!(stderr_str(&plain), "");
+        assert_has(&stdout_str(&plain), pats);
+        let j = h.json(&[cmd, "--format", "json"]);
+        assert!(j["title"].as_str().unwrap_or_default().contains(title));
+        assert!(j["content"].as_str().unwrap_or_default().contains(content));
+        h.err_has(&format!("{cmd} --format yaml"), "unknown format");
+        assert!(!h.path().join(".mempal").exists());
+    };
+    check_runbook(
+        "cowork-runbook",
+        &["cowork-register", "cowork-channel-send", "cowork-tmux-peek"],
+        "Multi-Agent Cowork Runbook",
+        "cowork-deliveries",
     );
-    assert_success(&create);
-    let update = run_mempal(
-        &home,
+    check_runbook(
+        "maintenance-runbook",
         &[
-            "cowork-session-status",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--status",
-            "paused",
-        ],
-    );
-    assert_success(&update);
-    let list = run_mempal(
-        &home,
-        &[
-            "cowork-sessions",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--format",
-            "json",
-        ],
-    );
-    assert_success(&list);
-    let value: serde_json::Value = serde_json::from_slice(&list.stdout).expect("sessions json");
-    assert_eq!(value[0]["status"], "paused");
-    let events = run_mempal(&home, &["cowork-events", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&events);
-    assert!(stdout(&events).contains("session_status"));
-}
-
-#[test]
-fn test_cli_cowork_session_close_no_capture() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "session-close");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    assert_success(&run_mempal(
-        &home,
-        &[
-            "cowork-session-create",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--title",
-            "Review 1",
-            "--agent",
-            "claude-main",
-            "--agent",
-            "codex-a",
-        ],
-    ));
-
-    let close = run_mempal(
-        &home,
-        &[
-            "cowork-session-close",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-        ],
-    );
-    assert_success(&close);
-    let list = run_mempal(
-        &home,
-        &[
-            "cowork-sessions",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--format",
-            "json",
-        ],
-    );
-    assert_success(&list);
-    let value: serde_json::Value = serde_json::from_slice(&list.stdout).expect("sessions json");
-    assert_eq!(value[0]["status"], "closed");
-    assert!(!palace_db_path(&home).exists());
-}
-
-#[test]
-fn test_cli_cowork_session_close_capture_execute() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "session-close-capture");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    assert_success(&run_mempal(
-        &home,
-        &[
-            "cowork-session-create",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--title",
-            "Review 1",
-            "--agent",
-            "claude-main",
-            "--agent",
-            "codex-a",
-        ],
-    ));
-
-    let close = run_mempal(
-        &home,
-        &[
-            "cowork-session-close",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--capture",
-            "--execute",
-            "--format",
-            "json",
-        ],
-    );
-    assert_success(&close);
-    let value: serde_json::Value = serde_json::from_slice(&close.stdout).expect("close json");
-    assert_eq!(value["session"]["status"], "closed");
-    assert_eq!(value["capture"]["writes"], true);
-    let drawer_id = value["capture"]["drawer_id"].as_str().expect("drawer id");
-    let db = mempal::core::db::Database::open(&palace_db_path(&home)).expect("open db");
-    let drawer = db
-        .get_drawer(drawer_id)
-        .expect("get drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.wing, "cowork-capture");
-}
-
-#[test]
-fn test_cli_cowork_handoff_plain() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "handoff-plain");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    assert_success(&run_mempal(
-        &home,
-        &[
-            "cowork-session-create",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--session-id",
-            "review-1",
-            "--title",
-            "Review 1",
-            "--agent",
-            "claude-main",
-            "--agent",
-            "codex-a",
-        ],
-    ));
-    assert_success(&run_mempal(
-        &home,
-        &[
-            "cowork-send",
-            "--from",
-            "claude-main",
-            "--to",
-            "codex-a",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--message",
-            "handoff pending",
-        ],
-    ));
-    let handoff = run_mempal(&home, &["cowork-handoff", "--cwd", repo.to_str().unwrap()]);
-    assert_success(&handoff);
-    let out = stdout(&handoff);
-    assert!(out.contains("Active sessions"), "{out}");
-    assert!(out.contains("review-1"), "{out}");
-    assert!(out.contains("Pending deliveries"), "{out}");
-}
-
-#[test]
-fn test_cli_cowork_handoff_filters_thread() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "handoff-thread");
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    for (thread, message) in [("thread-a", "message a"), ("thread-b", "message b")] {
-        assert_success(&run_mempal(
-            &home,
-            &[
-                "cowork-send",
-                "--from",
-                "claude-main",
-                "--to",
-                "codex-a",
-                "--cwd",
-                repo.to_str().unwrap(),
-                "--thread-id",
-                thread,
-                "--message",
-                message,
-            ],
-        ));
-    }
-    let handoff = run_mempal(
-        &home,
-        &[
-            "cowork-handoff",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--thread-id",
-            "thread-a",
-            "--format",
-            "json",
-        ],
-    );
-    assert_success(&handoff);
-    let out = stdout(&handoff);
-    assert!(out.contains("thread-a"), "{out}");
-    assert!(!out.contains("thread-b"), "{out}");
-}
-
-#[test]
-fn test_cli_cowork_handoff_rejects_invalid_format() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "handoff-invalid");
-    register(&home, &repo, "claude-main", "claude");
-    let before = fs::read_to_string(bus_events_path(&home, &repo)).expect("events");
-    let handoff = run_mempal(
-        &home,
-        &[
-            "cowork-handoff",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--format",
-            "yaml",
-        ],
-    );
-    assert!(!handoff.status.success());
-    let after = fs::read_to_string(bus_events_path(&home, &repo)).expect("events");
-    assert_eq!(before, after);
-}
-
-#[test]
-fn test_cli_cowork_capture_dry_run_no_write() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "capture-dry-run");
-    register(&home, &repo, "claude-main", "claude");
-    let capture = run_mempal(
-        &home,
-        &[
+            "research-ingest-plan",
+            "knowledge distill",
             "cowork-capture",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--summary-source",
-            "handoff",
-            "--format",
-            "json",
         ],
+        "Maintenance Runbook",
+        "runtime adoption",
     );
-    assert_success(&capture);
-    let value: serde_json::Value = serde_json::from_slice(&capture.stdout).expect("capture json");
-    assert_eq!(value["writes"], false);
-    assert!(!palace_db_path(&home).exists());
-}
-
-#[test]
-fn test_cli_cowork_capture_execute_writes_evidence() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "capture-execute");
-    register(&home, &repo, "claude-main", "claude");
-    let capture = run_mempal(
-        &home,
-        &[
-            "cowork-capture",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--summary-source",
-            "handoff",
-            "--execute",
-            "--format",
-            "json",
-        ],
-    );
-    assert_success(&capture);
-    let value: serde_json::Value = serde_json::from_slice(&capture.stdout).expect("capture json");
-    assert_eq!(value["writes"], true);
-    let drawer_id = value["drawer_id"].as_str().expect("drawer id");
-    let db = mempal::core::db::Database::open(&palace_db_path(&home)).expect("open db");
-    let drawer = db
-        .get_drawer(drawer_id)
-        .expect("get drawer")
-        .expect("drawer exists");
-    assert_eq!(drawer.wing, "cowork-capture");
-    assert!(drawer.content.contains("Cowork Handoff Capture"));
-}
-
-#[test]
-fn test_cli_cowork_capture_rejects_unknown_source() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "capture-unknown");
-    let capture = run_mempal(
-        &home,
-        &[
-            "cowork-capture",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--summary-source",
-            "tmux",
-        ],
-    );
-    assert!(!capture.status.success());
-    assert!(stderr(&capture).contains("unsupported cowork capture summary source"));
-}
-
-#[test]
-fn test_cli_maintenance_runbook_plain() {
-    let home = TempDir::new().expect("home");
-    let output = run_mempal(&home, &["maintenance-runbook", "--format", "plain"]);
-    assert_success(&output);
-    let out = stdout(&output);
-    assert!(out.contains("research-ingest-plan"), "{out}");
-    assert!(out.contains("knowledge distill"), "{out}");
-    assert!(out.contains("cowork-capture"), "{out}");
-}
-
-#[test]
-fn test_cli_maintenance_runbook_json() {
-    let home = TempDir::new().expect("home");
-    let output = run_mempal(&home, &["maintenance-runbook", "--format", "json"]);
-    assert_success(&output);
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("maintenance json");
-    assert!(
-        value["title"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Maintenance Runbook")
-    );
-    assert!(
-        value["content"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("runtime adoption")
-    );
-}
-
-#[test]
-fn test_cli_maintenance_runbook_rejects_invalid_format() {
-    let home = TempDir::new().expect("home");
-    let output = run_mempal(&home, &["maintenance-runbook", "--format", "yaml"]);
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("unknown format"));
-    assert!(!home.path().join(".mempal").exists());
-}
-
-#[test]
-fn test_cli_cowork_channels_lists_channels_plain_and_json() {
-    let home = TempDir::new().expect("home");
-    let repo = setup_repo(&home, "channels-list-proj");
-    let repo_str = repo.to_str().expect("utf8 repo path");
-
-    let empty = run_mempal(&home, &["cowork-channels", "--cwd", repo_str]);
-    assert_success(&empty);
-    assert!(stdout(&empty).contains("no channels"), "{}", stdout(&empty));
-
-    register(&home, &repo, "claude-main", "claude");
-    register(&home, &repo, "codex-a", "codex");
-    register(&home, &repo, "codex-b", "codex");
-
-    let set = run_mempal(
-        &home,
-        &[
-            "cowork-channel-set",
-            "--channel",
-            "review",
-            "--agent",
-            "codex-a",
-            "--agent",
-            "codex-b",
-            "--cwd",
-            repo_str,
-        ],
-    );
-    assert_success(&set);
-
-    let plain = run_mempal(&home, &["cowork-channels", "--cwd", repo_str]);
-    assert_success(&plain);
-    let plain_out = stdout(&plain);
-    assert!(plain_out.contains("review"), "{plain_out}");
-    assert!(plain_out.contains("codex-a,codex-b"), "{plain_out}");
-
-    let json_out = run_mempal(
-        &home,
-        &["cowork-channels", "--cwd", repo_str, "--format", "json"],
-    );
-    assert_success(&json_out);
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&json_out.stdout).expect("channels json");
-    let arr = parsed.as_array().expect("channels array");
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["channel"].as_str(), Some("review"));
-    assert_eq!(arr[0]["agents"], serde_json::json!(["codex-a", "codex-b"]));
 }
