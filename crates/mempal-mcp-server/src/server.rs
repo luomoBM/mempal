@@ -1232,6 +1232,7 @@ impl MempalMcpServer {
                     field: Some("*".to_string()),
                     domain: None,
                     cwd: request.cwd,
+                    include_cards: request.include_cards,
                     max_items: request.max_items,
                     dao_tian_limit: None,
                     verbose: request.verbose,
@@ -1899,7 +1900,7 @@ impl MempalMcpServer {
                 field: request.field.unwrap_or_else(|| "*".to_string()),
                 cwd,
                 include_evidence: true,
-                include_cards: true,
+                include_cards: request.include_cards.unwrap_or(true),
                 max_items,
                 dao_tian_limit: request.dao_tian_limit.unwrap_or(1),
                 // brief surface: P106 distill signal is scoped to context only.
@@ -3729,6 +3730,7 @@ impl MempalMcpServer {
         )
         .map_err(|e| match e {
             crate::cowork::inbox::InboxError::SelfPush(_)
+            | crate::cowork::inbox::InboxError::InvalidTarget(_)
             | crate::cowork::inbox::InboxError::MessageTooLarge(_)
             | crate::cowork::inbox::InboxError::InvalidCwd(_)
             | crate::cowork::inbox::InboxError::InboxFull { .. } => {
@@ -8437,20 +8439,32 @@ mod tests {
         }
     }
 
-    async fn setup_cowork_home(
-        tempdir: &TempDir,
-    ) -> (PathBuf, PathBuf, tokio::sync::MutexGuard<'static, ()>) {
+    struct CoworkHomeGuard {
+        // Declared before `_lock` so `HOME` is restored while the mutex is still held.
+        _home: HomeEnvRestore,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    async fn setup_cowork_home(tempdir: &TempDir) -> (PathBuf, PathBuf, CoworkHomeGuard) {
         // Lock FIRST before touching $HOME so no other parallel cowork
         // test can observe a half-written env var.
-        let guard = COWORK_HOME_LOCK.lock().await;
+        let lock = COWORK_HOME_LOCK.lock().await;
         let home = tempdir.path().to_path_buf();
         let mempal_home = home.join(".mempal");
         let repo = home.join("proj");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).expect("create fake git dir");
+        let old_home = std::env::var_os("HOME");
         unsafe {
             std::env::set_var("HOME", &home);
         }
-        (mempal_home, repo, guard)
+        (
+            mempal_home,
+            repo,
+            CoworkHomeGuard {
+                _home: HomeEnvRestore { old_home },
+                _lock: lock,
+            },
+        )
     }
 
     async fn setup_session_peek_home(
@@ -10776,6 +10790,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cowork_push_trims_client_info_for_self_push() {
+        let (tempdir, _db_path, server) = setup_server();
+        let (mempal_home, repo, _guard) = setup_cowork_home(&tempdir).await;
+        let cwd = repo.to_string_lossy().into_owned();
+        *server.client_name.lock().expect("client_name lock") = Some(" claude-code ".to_string());
+
+        let err = server
+            .cowork_json_for_test(serde_json::json!({
+                "action": "push",
+                "target_tool": "claude",
+                "cwd": cwd,
+                "content": "padded client name self push"
+            }))
+            .await
+            .expect_err("padded claude-code pushing to claude must fail as SelfPush");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("cannot push to self"),
+            "expected SelfPush error, got: {}",
+            err.message
+        );
+
+        let drained = mempal_runtime::cowork::inbox::drain(&mempal_home, Tool::Claude, &repo)
+            .expect("drain claude inbox");
+        assert!(
+            drained.is_empty(),
+            "rejected self-push must not write to claude inbox"
+        );
+    }
+
+    #[tokio::test]
     async fn test_admin_status_omits_protocol_by_default_and_supports_opt_in() {
         let (_tempdir, _db_path, server) = setup_server();
 
@@ -10892,6 +10937,86 @@ mod tests {
         assert_eq!(
             only_text(&call_result_of(default_pack)),
             only_text(&call_result_of(old_pack))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_context_brief_respects_include_cards_flag() {
+        let (_tempdir, db_path, server) = setup_server();
+        insert_drawer(
+            &db_path,
+            "drawer_brief_card_evidence",
+            "card context evidence for brief toggle",
+            "mempal",
+            Some("context"),
+            "/tmp/brief-card-evidence.md",
+            2,
+        );
+        let mut card = knowledge_card(
+            "card_brief_toggle",
+            KnowledgeTier::Shu,
+            KnowledgeStatus::Promoted,
+            "general",
+        );
+        card.anchor_id = anchor::LEGACY_REPO_ANCHOR_ID.to_string();
+        insert_knowledge_card(&db_path, card);
+        insert_knowledge_card_link(
+            &db_path,
+            "link_brief_card_supporting",
+            "card_brief_toggle",
+            "drawer_brief_card_evidence",
+            KnowledgeEvidenceRole::Supporting,
+        );
+
+        let default_brief = server
+            .context_tool_json_for_test(serde_json::json!({
+                "query": "card context",
+                "mode": "brief"
+            }))
+            .await
+            .expect("brief with omitted include_cards");
+        let default_cards = default_brief["cards"]
+            .as_array()
+            .expect("default brief cards array");
+        assert!(
+            default_cards
+                .iter()
+                .any(|card| card["card_id"].as_str() == Some("card_brief_toggle")),
+            "active card must appear in mode=brief by default: {default_brief}"
+        );
+
+        let explicit_true = server
+            .context_tool_json_for_test(serde_json::json!({
+                "query": "card context",
+                "mode": "brief",
+                "include_cards": true
+            }))
+            .await
+            .expect("brief with include_cards=true");
+        let true_cards = explicit_true["cards"]
+            .as_array()
+            .expect("explicit true cards array");
+        assert!(
+            true_cards
+                .iter()
+                .any(|card| card["card_id"].as_str() == Some("card_brief_toggle")),
+            "active card must appear in mode=brief when include_cards=true: {explicit_true}"
+        );
+
+        let explicit_false = server
+            .context_tool_json_for_test(serde_json::json!({
+                "query": "card context",
+                "mode": "brief",
+                "include_cards": false
+            }))
+            .await
+            .expect("brief with include_cards=false");
+        let false_cards = explicit_false["cards"]
+            .as_array()
+            .expect("explicit false cards array");
+        assert!(
+            false_cards.is_empty(),
+            "cards must be omitted in mode=brief when include_cards=false: {explicit_false}"
         );
     }
 

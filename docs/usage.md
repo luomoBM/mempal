@@ -124,6 +124,7 @@ Use this when you already know the concepts and just need the right command quic
 | `mempal compress <TEXT>` | format arbitrary text as AAAK |
 | `mempal kg add <S> <P> <O> [--source-drawer ID]` | add a knowledge graph triple |
 | `mempal kg query [--subject S] [--predicate P] [--object O]` | query triples |
+| `mempal kg invalidate <TRIPLE_ID> [--valid-to <UNIX_SECS>]` | invalidate a triple (now or at Unix epoch seconds) |
 | `mempal kg timeline <ENTITY>` | chronological view of an entity's relationships |
 | `mempal kg stats` | knowledge graph statistics |
 | `mempal tunnels` | discover rooms shared across multiple wings |
@@ -880,7 +881,7 @@ Working style: small reversible edits, verify before asserting.
 
 The default embedder is now a multilingual `model2vec` model, but English queries still retrieve more reliably than Chinese (and other non-English) queries in practice.
 
-**For AI agents**: MEMORY_PROTOCOL rule 3a tells agents to translate queries to English before calling `mempal_search`. This is handled automatically by agents that read the protocol.
+**For AI agents**: MEMORY_PROTOCOL rule 3c tells agents to translate queries to English before calling `mempal_search`. This is handled automatically by agents that read the protocol.
 
 **For CLI users**: translate your query to English manually, or use the `--wing` filter to narrow scope:
 

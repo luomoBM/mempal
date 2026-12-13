@@ -21,7 +21,7 @@ Next session (any agent) → mempal search → finds the decision with source ci
 - **Hybrid search**: BM25 keyword matching + vector semantic search, merged via Reciprocal Rank Fusion
 - **Knowledge graph**: subject-predicate-object triples with temporal validity (valid_from/valid_to)
 - **Cross-project tunnels**: automatic discovery when the same room appears in multiple wings
-- **Self-describing protocol**: MEMORY_PROTOCOL embedded in MCP ServerInfo teaches any agent how to use mempal — no system prompt configuration required
+- **Self-describing protocol**: short `MCP_INSTRUCTIONS` contract embedded in MCP `ServerInfo.instructions` teaches any agent how to use mempal without system prompt configuration; full `MEMORY_PROTOCOL` is available on demand via `mempal_admin(action="status", include_protocol=true)`
 - **Multilingual**: model2vec-rs (BGE-M3 distilled) as default embedder, zero native dependencies
 - **Single file**: everything lives in `~/.mempal/palace.db` (SQLite + sqlite-vec)
 
@@ -88,6 +88,7 @@ dimensions = 768  # optional; defaults to 384 when omitted
 | `mempal purge [--before TIMESTAMP]` | Permanently remove soft-deleted drawers |
 | `mempal kg add <S> <P> <O>` | Add a knowledge graph triple |
 | `mempal kg query [--subject S] [--predicate P]` | Query triples |
+| `mempal kg invalidate <TRIPLE_ID> [--valid-to <UNIX_SECS>]` | Invalidate a triple (now or at Unix epoch seconds) |
 | `mempal kg timeline <ENTITY>` | Chronological view of an entity |
 | `mempal kg stats` | Knowledge graph statistics |
 | `mempal tunnels` | Cross-wing room links |
@@ -139,7 +140,7 @@ mempal teaches agents these rules through self-description:
 1. **WAKE UP** — different clients have different pre-load mechanisms
 2. **VERIFY BEFORE ASSERTING** — search before stating project facts
 3. **QUERY WHEN UNCERTAIN** — search on "why did we...", "last time we..."
-3a. **TRANSLATE TO ENGLISH** — translate non-English queries before searching
+3c. **TRANSLATE TO ENGLISH** — translate non-English queries before searching
 4. **SAVE AFTER DECISIONS** — persist rationale as raw evidence, not just outcomes
 5. **CITE EVERYTHING** — reference drawer_id and source_file
 5a. **KEEP A DIARY** — record behavioral observations in wing="agent-diary"

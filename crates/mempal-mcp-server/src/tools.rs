@@ -85,7 +85,7 @@ pub struct ContextRequest {
     pub cwd: Option<String>,
     /// Include matching evidence drawers in mode=pack (default true).
     pub include_evidence: Option<bool>,
-    /// Include active Phase-2 knowledge cards (defaults to config).
+    /// Include active Phase-2 cards (pack: config; brief: true).
     pub include_cards: Option<bool>,
     /// Maximum total items across sections (default 12).
     #[schemars(with = "Option<i64>")]
@@ -193,6 +193,8 @@ pub struct BriefMcpRequest {
     pub field: Option<String>,
     pub domain: Option<String>,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub include_cards: Option<bool>,
     #[schemars(with = "Option<i64>")]
     pub max_items: Option<usize>,
     #[schemars(with = "Option<i64>")]

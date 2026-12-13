@@ -408,3 +408,126 @@ fn test_cli_kg_invalidate_marks_triple_expired() {
     assert_eq!(bob_timeline.len(), 1);
     assert_eq!(bob_timeline[0].valid_to.as_deref(), Some("1700000000"));
 }
+
+#[test]
+fn test_cli_kg_invalidate_rejects_non_unix_valid_to() {
+    let (tmp, db) = setup_cli_db();
+    insert_triple_active(&db, "Alice", "works_at", "Acme");
+    let alice_id = mempal::core::utils::build_triple_id("Alice", "works_at", "Acme");
+    drop(db);
+
+    for bad in [
+        "2026-01-01",
+        "2026-01-01T00:00:00Z",
+        "",
+        "-100",
+        "not-a-timestamp",
+    ] {
+        let output = Command::new(mempal_bin())
+            .args(["kg", "invalidate", &alice_id, &format!("--valid-to={bad}")])
+            .env("HOME", tmp.path())
+            .output()
+            .expect("run mempal kg invalidate with bad valid-to");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit for --valid-to={bad:?}, stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("unix epoch seconds"),
+            "expected clear Unix epoch seconds format error for --valid-to={bad:?}, got stderr: {stderr}"
+        );
+    }
+
+    let reopened = Database::open(&tmp.path().join(".mempal/palace.db")).expect("reopen db");
+    let active = reopened
+        .query_triples(None, None, None, true)
+        .expect("query active triples");
+    assert_eq!(
+        active.len(),
+        1,
+        "triple must remain active after rejected updates"
+    );
+    assert_eq!(active[0].id, alice_id);
+    assert_eq!(active[0].valid_to, None);
+}
+
+#[test]
+fn test_cli_kg_invalidate_past_unix_secs_triggers_stale_fact() {
+    let (tmp, db) = setup_cli_db();
+    insert_triple_active(&db, "Alice", "works_at", "Acme");
+    let alice_id = mempal::core::utils::build_triple_id("Alice", "works_at", "Acme");
+    drop(db);
+
+    let inv = Command::new(mempal_bin())
+        .args(["kg", "invalidate", &alice_id, "--valid-to", "1000000000"])
+        .env("HOME", tmp.path())
+        .output()
+        .expect("run mempal kg invalidate --valid-to 1000000000");
+    assert!(
+        inv.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&inv.stderr)
+    );
+
+    let reopened = Database::open(&tmp.path().join(".mempal/palace.db")).expect("reopen db");
+    let active = reopened
+        .query_triples(None, None, None, true)
+        .expect("query active triples");
+    assert!(
+        active.is_empty(),
+        "invalidated triple must be inactive in query_triples(..., true): {active:?}"
+    );
+
+    let report = check("Alice works at Acme", &reopened, NOW_SECS, None).expect("fact check");
+    let has_stale = report.issues.iter().any(|issue| {
+        matches!(
+            issue,
+            FactIssue::StaleFact {
+                triple_id,
+                subject,
+                predicate,
+                object,
+                valid_to,
+            } if triple_id == &alice_id
+                && subject == "Alice"
+                && predicate == "works_at"
+                && object == "Acme"
+                && valid_to == "1000000000"
+        )
+    });
+    assert!(
+        has_stale,
+        "expected StaleFact after past Unix-seconds invalidation, got: {:?}",
+        report.issues
+    );
+    drop(reopened);
+
+    let mut child = Command::new(mempal_bin())
+        .args(["fact-check", "-", "--now", NOW_RFC3339])
+        .env("HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mempal fact-check");
+
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"Alice works at Acme")
+        .expect("write stdin");
+
+    let output = child.wait_with_output().expect("wait output");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(stdout.contains("\"stale_fact\""), "{stdout}");
+    assert!(stdout.contains("\"1000000000\""), "{stdout}");
+}

@@ -24,7 +24,7 @@ impl Tool {
     /// cowork push/drain target parsing** — those paths require a concrete
     /// `claude|codex` and must reject `"auto"`. Use `from_target_str` instead.
     pub fn from_str_ci(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" | "claude_code" => Some(Tool::Claude),
             // `codex-mcp-client` is what `codex-rs/codex-mcp/src/mcp_connection_manager.rs:1458`
             // sends as `ClientInfo.name` on the MCP `initialize` handshake — the string
@@ -440,6 +440,20 @@ mod tests {
         // Unknown garbage still rejected.
         assert_eq!(Tool::from_target_str("bogus"), None);
         assert_eq!(Tool::from_target_str(""), None);
+    }
+
+    #[test]
+    fn tool_from_str_ci_and_from_target_str_trim_whitespace() {
+        assert_eq!(Tool::from_str_ci(" claude-code "), Some(Tool::Claude));
+        assert_eq!(Tool::from_target_str(" claude-code "), Some(Tool::Claude));
+        assert_eq!(Tool::from_str_ci("\tcodex-mcp-client\n"), Some(Tool::Codex));
+        assert_eq!(
+            Tool::from_target_str("\tcodex-mcp-client\n"),
+            Some(Tool::Codex)
+        );
+        assert_eq!(Tool::from_str_ci("  AUTO  "), Some(Tool::Auto));
+        assert_eq!(Tool::from_target_str("  AUTO  "), None);
+        assert_eq!(Tool::from_target_str("   "), None);
     }
 
     #[test]

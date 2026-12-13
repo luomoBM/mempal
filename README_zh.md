@@ -21,7 +21,7 @@ Agent 写代码 → 提交 → mempal 保存决策上下文
 - **混合检索**：BM25 关键词匹配 + 向量语义搜索，通过 RRF（Reciprocal Rank Fusion）融合
 - **知识图谱**：subject-predicate-object 三元组，支持时态验证（valid_from/valid_to）
 - **跨项目隧道**：自动发现多个 Wing 中同名 Room 的链接
-- **自描述协议**：MEMORY_PROTOCOL 嵌入 MCP ServerInfo，任何 agent 连接后自动学会使用方式——无需系统提示配置
+- **自描述协议**：短契约 `MCP_INSTRUCTIONS` 嵌入 MCP `ServerInfo.instructions`，任何 agent 连接后即可学会使用方式——无需系统提示配置；完整 `MEMORY_PROTOCOL` 可通过 `mempal_admin(action="status", include_protocol=true)` 按需获取
 - **多语言**：model2vec-rs（BGE-M3 蒸馏）作为默认嵌入器，零原生依赖
 - **单文件**：所有数据在 `~/.mempal/palace.db`（SQLite + sqlite-vec）
 
@@ -88,6 +88,7 @@ dimensions = 768  # 可选；省略时默认 384
 | `mempal purge [--before TIMESTAMP]` | 永久清除已软删除的记忆 |
 | `mempal kg add <S> <P> <O>` | 添加知识图谱三元组 |
 | `mempal kg query [--subject S] [--predicate P]` | 查询三元组 |
+| `mempal kg invalidate <TRIPLE_ID> [--valid-to <UNIX_SECS>]` | 失效三元组（默认当前时间或指定 Unix 秒时间戳） |
 | `mempal kg timeline <ENTITY>` | 实体的时间线视图 |
 | `mempal kg stats` | 知识图谱统计 |
 | `mempal tunnels` | 跨 Wing room 链接 |
@@ -138,7 +139,7 @@ mempal 通过自描述教 agent 这些规则：
 1. **唤醒** — 不同客户端有不同的预加载机制
 2. **断言前验证** — 陈述项目事实前先搜索
 3. **不确定时查询** — "我们为什么..."、"上次我们..."
-3a. **翻译为英文** — 非英文查询先翻译再搜索
+3c. **翻译为英文** — 非英文查询先翻译再搜索
 4. **决策后保存** — 以原始 evidence 保存理由，不仅是结果
 5. **引用一切** — 引用 drawer_id 和 source_file
 5a. **记日记** — session 结束时在 `wing="agent-diary"` 下记行为观察

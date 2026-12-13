@@ -73,6 +73,8 @@ mempal cowork-channel-set \
   --agent codex-a \
   --agent codex-b
 
+mempal cowork-channels --cwd "$PWD"
+
 mempal cowork-channel-send \
   --cwd "$PWD" \
   --from claude-main \

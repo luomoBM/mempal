@@ -645,9 +645,11 @@ enum KgCommands {
         #[arg(long)]
         all: bool,
     },
+    /// Mark a triple as invalidated (sets `valid_to`).
     Invalidate {
         triple_id: String,
-        #[arg(long)]
+        /// Expiry timestamp as Unix epoch seconds (e.g. 1799999999); defaults to now.
+        #[arg(long, value_name = "UNIX_SECS")]
         valid_to: Option<String>,
     },
     Timeline {
@@ -5841,17 +5843,15 @@ fn kg_command(db: &Database, command: KgCommands) -> Result<()> {
                 None => db
                     .invalidate_triple(&triple_id)
                     .context("failed to invalidate triple")?,
-                Some("") => bail!("--valid-to must not be empty"),
-                Some(ts) => {
-                    let affected = db
-                        .conn()
-                        .execute(
-                            "UPDATE triples SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
-                            (ts, triple_id.as_str()),
-                        )
-                        .context("failed to invalidate triple")?;
-                    affected > 0
-                }
+                Some(ts) => match db.invalidate_triple_at(&triple_id, ts) {
+                    Ok(updated) => updated,
+                    Err(mempal::core::db::DbError::InvalidTimestamp(_)) => {
+                        bail!(
+                            "invalid --valid-to `{ts}`: expected Unix epoch seconds (unsigned integer, e.g. 1799999999)"
+                        );
+                    }
+                    Err(err) => return Err(err).context("failed to invalidate triple"),
+                },
             };
             if invalidated {
                 println!("triple {triple_id} invalidated");

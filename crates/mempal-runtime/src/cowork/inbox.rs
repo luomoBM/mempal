@@ -25,6 +25,8 @@ pub enum InboxError {
     MessageTooLarge(usize),
     #[error("invalid cwd path (contains `..` or is not absolute): {0}")]
     InvalidCwd(String),
+    #[error("invalid target tool ({0:?}): expected a concrete partner (claude|codex)")]
+    InvalidTarget(Tool),
     #[error("cannot push to self (both caller and target resolve to {0:?})")]
     SelfPush(Tool),
     #[error(
@@ -108,16 +110,18 @@ pub fn push_with_receipt(
 
 /// Receipt-tracked push supporting non-Claude/Codex MCP clients (P122).
 ///
-/// When `caller_tool` is `Some(tool)`, self-push (`tool == target`) is rejected
-/// with [`InboxError::SelfPush`] and `tool.dir_name()` is recorded as `from`.
-/// When `caller_tool` is `None`, the sanitized `caller_label` (falling back to
-/// `"mcp-client"` when blank) is recorded as `from` in both the inbox message
-/// and the queued receipt event.
+/// Rejects `target == Tool::Auto` with [`InboxError::InvalidTarget`] so an
+/// orphan `cowork-inbox/auto/` directory can never be created. When
+/// `caller_tool` is a concrete tool (`Claude` or `Codex`), self-push
+/// (`tool == target`) is rejected with [`InboxError::SelfPush`] and
+/// `tool.dir_name()` is recorded as `from`. Otherwise, the sanitized
+/// `caller_label` (falling back to `"mcp-client"` when blank or `"auto"`)
+/// is recorded as `from` in both the inbox message and the queued receipt.
 ///
 /// # Errors
 ///
-/// Returns [`InboxError`] when self-push, size, path, or backpressure checks
-/// fail or when the inbox message cannot be written.
+/// Returns [`InboxError`] when target validation, self-push, size, path, or
+/// backpressure checks fail or when the inbox message cannot be written.
 pub fn push_from_client_with_receipt(
     mempal_home: &Path,
     caller_tool: Option<Tool>,
@@ -127,12 +131,14 @@ pub fn push_from_client_with_receipt(
     content: String,
     pushed_at: String,
 ) -> Result<PushOutcome, InboxError> {
-    if let Some(caller) = caller_tool
+    validate_target(target)?;
+    let normalized_caller = caller_tool.filter(|caller| *caller != Tool::Auto);
+    if let Some(caller) = normalized_caller
         && caller == target
     {
         return Err(InboxError::SelfPush(caller));
     }
-    let from = match caller_tool {
+    let from = match normalized_caller {
         Some(caller) => caller.dir_name().to_string(),
         None => sanitize_caller_label(caller_label),
     };
@@ -187,6 +193,13 @@ pub fn push_from_client_with_receipt(
     })
 }
 
+fn validate_target(target: Tool) -> Result<(), InboxError> {
+    if target == Tool::Auto {
+        return Err(InboxError::InvalidTarget(target));
+    }
+    Ok(())
+}
+
 fn sanitize_caller_label(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
@@ -200,7 +213,7 @@ fn sanitize_caller_label(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         "mcp-client".to_string()
     } else {
         trimmed.to_string()
@@ -368,12 +381,18 @@ fn push_message(
     pushed_at: String,
     message_id: Option<String>,
 ) -> Result<(PathBuf, u64), InboxError> {
-    if caller == target {
+    validate_target(target)?;
+    if caller != Tool::Auto && caller == target {
         return Err(InboxError::SelfPush(caller));
     }
+    let from = if caller == Tool::Auto {
+        "mcp-client"
+    } else {
+        caller.dir_name()
+    };
     push_message_from_label(
         mempal_home,
-        caller.dir_name(),
+        from,
         target,
         cwd,
         content,
@@ -396,6 +415,7 @@ fn push_message_from_label(
     use std::fs;
     use std::io::Write;
 
+    validate_target(target)?;
     if content.len() > MAX_MESSAGE_SIZE {
         return Err(InboxError::MessageTooLarge(content.len()));
     }
@@ -1161,5 +1181,150 @@ mod tests {
             formatted.contains("[mcp-client]: fallback note"),
             "{formatted}"
         );
+    }
+
+    #[test]
+    fn push_from_client_with_receipt_rejects_auto_target() {
+        let tmp_home = TempDir::new().expect("tempdir");
+        let (_t, repo) = tmpdir_with_git();
+
+        let err = push_from_client_with_receipt(
+            tmp_home.path(),
+            None,
+            "antigravity",
+            Tool::Auto,
+            &repo,
+            "must fail".into(),
+            rfc3339(),
+        )
+        .expect_err("target Tool::Auto must be rejected");
+        assert!(
+            matches!(err, InboxError::InvalidTarget(Tool::Auto)),
+            "expected InvalidTarget(Auto), got {err:?}"
+        );
+
+        let both_auto = push_from_client_with_receipt(
+            tmp_home.path(),
+            Some(Tool::Auto),
+            "auto",
+            Tool::Auto,
+            &repo,
+            "must fail".into(),
+            rfc3339(),
+        )
+        .expect_err("target Tool::Auto with Auto caller must be rejected as InvalidTarget");
+        assert!(
+            matches!(both_auto, InboxError::InvalidTarget(Tool::Auto)),
+            "expected InvalidTarget(Auto), got {both_auto:?}"
+        );
+
+        let legacy = push(
+            tmp_home.path(),
+            Tool::Claude,
+            Tool::Auto,
+            &repo,
+            "must fail".into(),
+            rfc3339(),
+        )
+        .expect_err("push with target Tool::Auto must be rejected");
+        assert!(
+            matches!(legacy, InboxError::InvalidTarget(Tool::Auto)),
+            "expected InvalidTarget(Auto), got {legacy:?}"
+        );
+
+        assert!(
+            !tmp_home.path().join("cowork-inbox").join("auto").exists(),
+            "cowork-inbox/auto directory must never be created"
+        );
+    }
+
+    #[test]
+    fn push_from_client_with_receipt_never_records_auto_caller() {
+        let tmp_home = TempDir::new().expect("tempdir");
+        let (_t, repo) = tmpdir_with_git();
+
+        push_from_client_with_receipt(
+            tmp_home.path(),
+            Some(Tool::Auto),
+            "antigravity",
+            Tool::Claude,
+            &repo,
+            "named caller".into(),
+            rfc3339(),
+        )
+        .expect("Auto caller with explicit label falls back to label");
+
+        push_from_client_with_receipt(
+            tmp_home.path(),
+            Some(Tool::Auto),
+            "auto",
+            Tool::Claude,
+            &repo,
+            "auto label".into(),
+            rfc3339(),
+        )
+        .expect("Auto caller with auto label falls back to mcp-client");
+
+        push_from_client_with_receipt(
+            tmp_home.path(),
+            Some(Tool::Auto),
+            "",
+            Tool::Claude,
+            &repo,
+            "blank label".into(),
+            rfc3339(),
+        )
+        .expect("Auto caller with blank label falls back to mcp-client");
+
+        push_from_client_with_receipt(
+            tmp_home.path(),
+            None,
+            " auto ",
+            Tool::Claude,
+            &repo,
+            "mcp client named auto".into(),
+            rfc3339(),
+        )
+        .expect("None caller with auto label falls back to mcp-client");
+
+        push_from_client_with_receipt(
+            tmp_home.path(),
+            Some(Tool::Auto),
+            "---auto---",
+            Tool::Claude,
+            &repo,
+            "padded auto label".into(),
+            rfc3339(),
+        )
+        .expect("Auto caller with padded auto label falls back to mcp-client");
+
+        push(
+            tmp_home.path(),
+            Tool::Auto,
+            Tool::Claude,
+            &repo,
+            "legacy push with Auto caller".into(),
+            rfc3339(),
+        )
+        .expect("legacy push with Auto caller falls back to mcp-client");
+
+        let drained = drain(tmp_home.path(), Tool::Claude, &repo).expect("drain");
+        assert_eq!(drained.len(), 6);
+        assert_eq!(drained[0].from, "antigravity");
+        assert_eq!(drained[1].from, "mcp-client");
+        assert_eq!(drained[2].from, "mcp-client");
+        assert_eq!(drained[3].from, "mcp-client");
+        assert_eq!(drained[4].from, "mcp-client");
+        assert_eq!(drained[5].from, "mcp-client");
+        assert!(
+            drained.iter().all(|msg| msg.from != "auto"),
+            "drained messages must never record from=\"auto\": {drained:?}"
+        );
+
+        let receipts =
+            super::super::receipts::load_events(tmp_home.path(), &repo).expect("load receipts");
+        assert_eq!(receipts.len(), 5);
+        assert_eq!(receipts[0].from, "antigravity");
+        assert!(receipts[1..].iter().all(|r| r.from == "mcp-client"));
     }
 }

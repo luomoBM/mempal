@@ -187,6 +187,8 @@ pub enum DbError {
     },
     #[error("invalid tunnel: {0}")]
     InvalidTunnel(String),
+    #[error("invalid Unix epoch timestamp in seconds: {0}")]
+    InvalidTimestamp(String),
     #[error("failed to register sqlite-vec auto extension: {0}")]
     RegisterVec(String),
     #[error("database schema version {current} is newer than supported version {supported}")]
@@ -1674,7 +1676,7 @@ impl Database {
         active_only: bool,
     ) -> Result<Vec<Triple>, DbError> {
         let active_clause = if active_only {
-            "AND (valid_to IS NULL OR valid_to > strftime('%s', 'now'))"
+            "AND (valid_to IS NULL OR (valid_to != '' AND valid_to NOT GLOB '*[^0-9]*' AND CAST(valid_to AS INTEGER) > CAST(strftime('%s', 'now') AS INTEGER)))"
         } else {
             ""
         };
@@ -1707,13 +1709,19 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn invalidate_triple(&self, triple_id: &str) -> Result<bool, DbError> {
-        let timestamp = current_timestamp();
+    pub fn invalidate_triple_at(&self, triple_id: &str, valid_to: &str) -> Result<bool, DbError> {
+        let unix_secs = parse_unix_timestamp_secs(valid_to.trim())
+            .ok_or_else(|| DbError::InvalidTimestamp(valid_to.to_string()))?;
+        let normalized = unix_secs.to_string();
         let affected = self.conn.execute(
             "UPDATE triples SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
-            params![timestamp, triple_id],
+            params![normalized, triple_id],
         )?;
         Ok(affected > 0)
+    }
+
+    pub fn invalidate_triple(&self, triple_id: &str) -> Result<bool, DbError> {
+        self.invalidate_triple_at(triple_id, &current_timestamp())
     }
 
     pub fn triple_count(&self) -> Result<i64, DbError> {
@@ -2896,5 +2904,114 @@ mod tests {
             !columns.iter().any(|column| column == "memory_kind"),
             "failed migration must not leave partial columns behind"
         );
+    }
+
+    #[test]
+    fn test_invalidate_triple_at_sets_valid_to_once() {
+        let db = Database::open(Path::new(":memory:")).expect("open in-memory db");
+        let t1 = Triple {
+            id: "triple_1".to_string(),
+            subject: "Alice".to_string(),
+            predicate: "owns".to_string(),
+            object: "AuthService".to_string(),
+            valid_from: Some("1600000000".to_string()),
+            valid_to: None,
+            confidence: 1.0,
+            source_drawer: None,
+        };
+        let t2 = Triple {
+            id: "triple_2".to_string(),
+            subject: "Bob".to_string(),
+            predicate: "owns".to_string(),
+            object: "BillingService".to_string(),
+            valid_from: Some("1600000000".to_string()),
+            valid_to: None,
+            confidence: 1.0,
+            source_drawer: None,
+        };
+        db.insert_triple(&t1).expect("insert t1");
+        db.insert_triple(&t2).expect("insert t2");
+
+        let invalid = db
+            .invalidate_triple_at("triple_1", "2026-01-01")
+            .expect_err("non-unix valid_to must be rejected");
+        assert!(
+            matches!(invalid, DbError::InvalidTimestamp(_)),
+            "unexpected error: {invalid:?}"
+        );
+
+        assert!(
+            db.invalidate_triple_at("triple_1", "1700000000")
+                .expect("invalidate triple_1 at explicit timestamp")
+        );
+        assert!(
+            !db.invalidate_triple_at("triple_1", "1700009999")
+                .expect("already invalidated triple returns false")
+        );
+        assert!(
+            !db.invalidate_triple_at("missing_triple", "1700000000")
+                .expect("missing triple returns false")
+        );
+
+        let active = db
+            .query_triples(None, None, None, true)
+            .expect("query active triples");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "triple_2");
+
+        let timeline = db.timeline_for_entity("Alice").expect("alice timeline");
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].valid_to.as_deref(), Some("1700000000"));
+
+        assert!(
+            db.invalidate_triple("triple_2")
+                .expect("invalidate triple_2 at current timestamp")
+        );
+        assert!(
+            !db.invalidate_triple("triple_2")
+                .expect("second invalidate_triple returns false")
+        );
+        let bob_timeline = db.timeline_for_entity("Bob").expect("bob timeline");
+        assert_eq!(bob_timeline.len(), 1);
+        let bob_valid_to = bob_timeline[0]
+            .valid_to
+            .as_deref()
+            .expect("triple_2 valid_to set");
+        assert!(
+            parse_unix_timestamp_secs(bob_valid_to).is_some(),
+            "expected unix epoch seconds, got {bob_valid_to}"
+        );
+    }
+
+    #[test]
+    fn test_query_triples_compares_valid_to_numerically() {
+        let db = Database::open(Path::new(":memory:")).expect("open in-memory db");
+        for (id, valid_to) in [
+            ("t_nine_digit_past", Some("900000000")),
+            ("t_single_digit_past", Some("9")),
+            ("t_eleven_digit_future", Some("10000000000")),
+            ("t_null_active", None),
+        ] {
+            db.insert_triple(&Triple {
+                id: id.to_string(),
+                subject: "Svc".to_string(),
+                predicate: "uses".to_string(),
+                object: id.to_string(),
+                valid_from: Some("100".to_string()),
+                valid_to: valid_to.map(str::to_string),
+                confidence: 1.0,
+                source_drawer: None,
+            })
+            .expect("insert triple");
+        }
+
+        let mut active_ids: Vec<String> = db
+            .query_triples(Some("Svc"), None, None, true)
+            .expect("query active triples")
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        active_ids.sort();
+        assert_eq!(active_ids, vec!["t_eleven_digit_future", "t_null_active"]);
     }
 }
