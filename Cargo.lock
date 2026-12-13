@@ -1594,11 +1594,9 @@ dependencies = [
  "async-trait",
  "mempal-runtime",
  "rmcp",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
 ]
 
@@ -1608,7 +1606,6 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bimap",
  "clap",
  "ignore",
  "jieba-rs",
@@ -1637,7 +1634,6 @@ name = "mempal-store-sqlite"
 version = "0.10.0"
 dependencies = [
  "mempal-agent-memory",
- "mempal-search-core",
  "rusqlite",
  "serde",
  "serde_json",
