@@ -3436,8 +3436,19 @@ mod tests {
                 Err(serde::ser::Error::custom("boom"))
             }
         }
-        let err = emit_kv(&FailingSerialize, "plain", "test", "field")
-            .expect_err("emit_kv must propagate serde_json::to_value errors");
+        let mut extra_called = false;
+        let err = emit_kv_then(&FailingSerialize, "plain", "test", "field", |_, _| {
+            extra_called = true;
+        })
+        .expect_err("emit_kv_then(plain) must propagate serde_json::to_value errors");
         assert!(err.to_string().contains("boom"), "{err}");
+        assert!(
+            !extra_called,
+            "extra callback must not run on serialize error"
+        );
+
+        let json_err = emit_kv(&FailingSerialize, "json", "test", "field")
+            .expect_err("emit_kv(json) must propagate serialization errors");
+        assert!(json_err.to_string().contains("boom"), "{json_err}");
     }
 }

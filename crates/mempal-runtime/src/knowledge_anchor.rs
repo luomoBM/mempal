@@ -126,3 +126,73 @@ fn resolve_target_anchor(drawer: &Drawer, req: &PublishAnchorRequest) -> Result<
         parent_anchor_id: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::{BootstrapEvidenceArgs, SourceType};
+
+    fn worktree_drawer_without_parent() -> Drawer {
+        let mut d = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+            id: "drawer_test_anchor".into(),
+            content: "test".into(),
+            wing: "w".into(),
+            room: None,
+            source_file: None,
+            source_type: SourceType::Manual,
+            added_at: "1700000000".into(),
+            chunk_index: None,
+            importance: 3,
+        });
+        d.anchor_kind = AnchorKind::Worktree;
+        d.anchor_id = "worktree://wt".into();
+        d.parent_anchor_id = None;
+        d
+    }
+
+    fn repo_req(cwd: Option<PathBuf>) -> PublishAnchorRequest {
+        PublishAnchorRequest {
+            drawer_id: "drawer_test_anchor".into(),
+            to: "repo".into(),
+            target_anchor_id: None,
+            cwd,
+            reason: "test".into(),
+            reviewer: None,
+        }
+    }
+
+    #[test]
+    fn resolve_target_anchor_cwd_non_git_bails_and_missing_path_propagates_anchor_error() {
+        let drawer = worktree_drawer_without_parent();
+        let non_git = tempfile::tempdir().unwrap();
+
+        let err_non_git = resolve_target_anchor(&drawer, &repo_req(Some(non_git.path().into())))
+            .expect_err("non-git cwd must bail");
+        assert!(
+            err_non_git
+                .to_string()
+                .contains("repo publication requires --target-anchor-id"),
+            "unexpected error for non-git cwd: {err_non_git}"
+        );
+
+        let missing = non_git.path().join("does-not-exist");
+        let err_missing = resolve_target_anchor(&drawer, &repo_req(Some(missing)))
+            .expect_err("missing cwd must propagate AnchorError");
+        assert!(
+            err_missing.downcast_ref::<anchor::AnchorError>().is_some(),
+            "expected AnchorError, got: {err_missing:#}"
+        );
+
+        // An actual git repository derives a parent repo anchor.
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(non_git.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        let resolved = resolve_target_anchor(&drawer, &repo_req(Some(non_git.path().into())))
+            .expect("git repo cwd should derive repo anchor");
+        assert_eq!(resolved.anchor_kind, AnchorKind::Repo);
+        assert!(resolved.anchor_id.starts_with("repo://"));
+    }
+}

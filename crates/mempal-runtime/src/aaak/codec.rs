@@ -74,8 +74,12 @@ impl Default for AaakCodec {
 
 impl AaakCodec {
     pub fn with_entity_aliases(aliases: BTreeMap<String, String>) -> Self {
+        let entity_map = aliases
+            .into_iter()
+            .filter(|(name, code)| !name.is_empty() && !code.is_empty())
+            .collect();
         Self {
-            entity_map: aliases.into_iter().collect(),
+            entity_map,
             max_topics: DEFAULT_MAX_TOPICS,
         }
     }
@@ -149,26 +153,32 @@ impl AaakCodec {
     }
 
     fn decode_zettel(&self, zettel: &Zettel) -> String {
-        let mut quote = zettel.quote.clone();
-        for entity in &zettel.entities {
-            if let Some(name) = self.entity_map.get_by_right(entity) {
-                quote = replace_code(&quote, entity, name);
-            }
-        }
-        if quote.is_empty() {
+        if zettel.quote.is_empty() {
             return zettel
                 .entities
                 .iter()
                 .map(|entity| {
                     self.entity_map
                         .get_by_right(entity)
-                        .cloned()
-                        .unwrap_or_else(|| entity.clone())
+                        .map(String::as_str)
+                        .unwrap_or(entity.as_str())
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
         }
-        quote
+        let replacements: BTreeMap<&str, &str> = zettel
+            .entities
+            .iter()
+            .filter_map(|entity| {
+                self.entity_map
+                    .get_by_right(entity)
+                    .map(|name| (entity.as_str(), name.as_str()))
+            })
+            .collect();
+        if replacements.is_empty() {
+            return zettel.quote.clone();
+        }
+        replace_codes(&zettel.quote, &replacements)
     }
 
     fn entity_code(&self, entity: &str) -> String {
@@ -363,7 +373,7 @@ fn extract_cjk_words(segment: &str, proper_nouns: bool) -> Vec<String> {
     out
 }
 
-fn replace_code(quote: &str, code: &str, name: &str) -> String {
+fn replace_codes(quote: &str, replacements: &BTreeMap<&str, &str>) -> String {
     let mut replaced = String::with_capacity(quote.len());
     let mut token = String::new();
     for ch in quote.chars() {
@@ -371,18 +381,23 @@ fn replace_code(quote: &str, code: &str, name: &str) -> String {
             token.push(ch);
             continue;
         }
-        push_replacement(&mut replaced, &mut token, code, name);
+        flush_token(&mut replaced, &mut token, replacements);
         replaced.push(ch);
     }
-    push_replacement(&mut replaced, &mut token, code, name);
+    flush_token(&mut replaced, &mut token, replacements);
     replaced
 }
 
-fn push_replacement(output: &mut String, token: &mut String, code: &str, name: &str) {
+fn flush_token(output: &mut String, token: &mut String, replacements: &BTreeMap<&str, &str>) {
     if token.is_empty() {
         return;
     }
-    output.push_str(if token == code { name } else { token });
+    output.push_str(
+        replacements
+            .get(token.as_str())
+            .copied()
+            .unwrap_or(token.as_str()),
+    );
     token.clear();
 }
 
@@ -445,5 +460,53 @@ mod tests {
             codec.decode(&coded_doc),
             "Kai picked PostgreSQL over PGSDB.\nKai \u{5f20}\u{660e} UNK"
         );
+    }
+
+    #[test]
+    fn entity_aliases_avoid_chained_corruption_cjk_boundaries_and_empty_entries() {
+        let codec = AaakCodec::with_entity_aliases(BTreeMap::from([
+            ("PGS Engine".into(), "ENG".into()),
+            ("PostgreSQL".into(), "PGS".into()),
+            ("\u{5f20}\u{660e}".into(), "ZHM".into()),
+            ("".into(), "BAD".into()),
+            ("EmptyCode".into(), "".into()),
+        ]));
+        let meta = AaakMeta {
+            wing: "proj".into(),
+            room: "arch".into(),
+            date: "2026-12-13".into(),
+            source: "test".into(),
+        };
+
+        // Empty alias key must not spuriously match arbitrary lowercase text.
+        let plain = codec.encode("plain lowercase note", &meta);
+        assert_eq!(plain.document.zettels[0].entities, ["UNK"]);
+        // Empty alias code must not break AAAK parsing.
+        let empty_code_doc = codec.encode("EmptyCode note", &meta);
+        assert!(AaakDocument::parse(&empty_code_doc.document.to_string()).is_ok());
+
+        // Overlapping/chained aliases must decode in a single pass regardless of entity order.
+        for entities in [
+            vec!["ENG".into(), "PGS".into(), "ZHM".into()],
+            vec!["PGS".into(), "ENG".into(), "ZHM".into()],
+        ] {
+            let doc = AaakDocument {
+                header: plain.document.header.clone(),
+                body: vec![AaakLine::Zettel(Zettel {
+                    id: 0,
+                    entities,
+                    topics: vec!["db".into()],
+                    quote: "ENG uses PGS\u{ff0c}ZHM\u{9009}\u{62e9}\u{4e86}PGS\u{3002}".into(),
+                    weight: 3,
+                    emotions: vec!["determ".into()],
+                    flags: vec!["TECHNICAL".into()],
+                })],
+                zettels: Vec::new(),
+            };
+            assert_eq!(
+                codec.decode(&doc),
+                "PGS Engine uses PostgreSQL\u{ff0c}\u{5f20}\u{660e}\u{9009}\u{62e9}\u{4e86}PostgreSQL\u{3002}"
+            );
+        }
     }
 }

@@ -289,12 +289,14 @@ pub fn append_audit_json(db: &Database, entry: &serde_json::Value) -> anyhow::Re
         .path()
         .parent()
         .map_or_else(|| PathBuf::from("audit.jsonl"), |p| p.join("audit.jsonl"));
+    let mut line = serde_json::to_string(entry).context("failed to serialize audit log entry")?;
+    line.push('\n');
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("failed to open audit log {}", path.display()))?;
-    writeln!(file, "{entry}")
+    file.write_all(line.as_bytes())
         .with_context(|| format!("failed to write audit log {}", path.display()))
 }
 
@@ -371,5 +373,43 @@ mod tests {
         assert_eq!(rows[1]["details"]["drawer_id"], "d1");
         assert_eq!(rows[2]["command"], "ingest");
         assert_eq!(rows[2]["wing"], "w");
+    }
+
+    #[test]
+    fn append_audit_json_does_not_corrupt_jsonl_under_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("palace.db");
+        let _init = Database::open(&db_path).unwrap();
+        let threads = 6usize;
+        let per_thread = 60usize;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let p = db_path.clone();
+                s.spawn(move || {
+                    let db = Database::open(&p).unwrap();
+                    for i in 0..per_thread {
+                        append_audit_entry(
+                            &db,
+                            "timestamp",
+                            "concurrent_test",
+                            &serde_json::json!({
+                                "thread": t,
+                                "seq": i,
+                                "payload": "0123456789abcdef0123456789abcdef",
+                            }),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let raw = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), threads * per_thread);
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("corrupted audit.jsonl line {idx}: {e}: {line:?}"));
+            assert_eq!(parsed["command"], "concurrent_test");
+        }
     }
 }

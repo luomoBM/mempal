@@ -93,13 +93,22 @@ enum LockAcquire {
 }
 
 #[cfg(unix)]
+fn classify_flock_error(err: io::Error) -> LockAcquire {
+    // std maps each Unix target's native EAGAIN / EWOULDBLOCK to ErrorKind::WouldBlock
+    // without misclassifying EDEADLK (11 on macOS, 35 on Linux).
+    if err.kind() == io::ErrorKind::WouldBlock {
+        LockAcquire::WouldBlock
+    } else {
+        LockAcquire::Io(err)
+    }
+}
+
+#[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> Result<(), LockAcquire> {
     use std::os::fd::AsRawFd;
 
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
-    const EAGAIN: i32 = 11; // Linux EAGAIN / EWOULDBLOCK
-    const EWOULDBLOCK: i32 = 35; // macOS / BSD EWOULDBLOCK
 
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
@@ -107,11 +116,7 @@ fn try_lock_exclusive(file: &File) -> Result<(), LockAcquire> {
     if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
         return Ok(());
     }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(EAGAIN | EWOULDBLOCK) => Err(LockAcquire::WouldBlock),
-        _ => Err(LockAcquire::Io(err)),
-    }
+    Err(classify_flock_error(io::Error::last_os_error()))
 }
 
 #[cfg(windows)]
@@ -159,5 +164,42 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_flock_error_distinguishes_would_block_from_deadlock() {
+        assert!(matches!(
+            classify_flock_error(io::Error::from(io::ErrorKind::WouldBlock)),
+            LockAcquire::WouldBlock
+        ));
+        assert!(matches!(
+            classify_flock_error(io::Error::from(io::ErrorKind::PermissionDenied)),
+            LockAcquire::Io(_)
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                classify_flock_error(io::Error::from_raw_os_error(35)),
+                LockAcquire::WouldBlock
+            ));
+            // On macOS, errno 11 is EDEADLK (not Linux's EAGAIN).
+            assert!(matches!(
+                classify_flock_error(io::Error::from_raw_os_error(11)),
+                LockAcquire::Io(_)
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(matches!(
+                classify_flock_error(io::Error::from_raw_os_error(11)),
+                LockAcquire::WouldBlock
+            ));
+            // On Linux, errno 35 is EDEADLK (not macOS's EWOULDBLOCK).
+            assert!(matches!(
+                classify_flock_error(io::Error::from_raw_os_error(35)),
+                LockAcquire::Io(_)
+            ));
+        }
     }
 }
