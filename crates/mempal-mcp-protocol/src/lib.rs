@@ -276,323 +276,6 @@ pub const DEFAULT_IDENTITY_HINT: &str = "(identity not set — create ~/.mempal/
 mod tests {
     use super::{MCP_INSTRUCTIONS, MEMORY_PROTOCOL};
 
-    #[test]
-    fn test_mcp_instructions_within_budget() {
-        assert!(
-            MCP_INSTRUCTIONS.len() <= 2000,
-            "MCP_INSTRUCTIONS is {} chars, budget is 2000",
-            MCP_INSTRUCTIONS.len()
-        );
-    }
-
-    #[test]
-    fn test_mcp_instructions_cover_required_tools() {
-        for tool in ADVERTISED_TOOLS {
-            assert!(
-                MCP_INSTRUCTIONS.contains(tool),
-                "MCP_INSTRUCTIONS must name {tool}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_mcp_instructions_cover_required_actions() {
-        for action in [
-            "brief",
-            "peek_partner",
-            "session_peek",
-            "push",
-            "include_protocol=true",
-        ] {
-            assert!(
-                MCP_INSTRUCTIONS.contains(action),
-                "MCP_INSTRUCTIONS must name {action}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_mcp_instructions_use_when_call_contract_lines() {
-        let rules: Vec<&str> = MCP_INSTRUCTIONS
-            .lines()
-            .skip(1)
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        assert!(!rules.is_empty(), "contract must have rule lines");
-        for line in &rules {
-            assert!(
-                line.contains("WHEN") && line.contains("CALL"),
-                "rule line must contain WHEN and CALL: {line}"
-            );
-        }
-        assert!(
-            rules.iter().any(|line| line.contains("WRITE_GATE")),
-            "contract must have a WRITE_GATE line"
-        );
-        assert!(MCP_INSTRUCTIONS.contains("drawer_id") && MCP_INSTRUCTIONS.contains("source_file"));
-        assert!(!MCP_INSTRUCTIONS.contains("fact_check"));
-    }
-
-    #[test]
-    fn contains_rule_8_partner_awareness() {
-        assert!(
-            MEMORY_PROTOCOL.contains("8. PARTNER AWARENESS"),
-            "MEMORY_PROTOCOL must include Rule 8 PARTNER AWARENESS"
-        );
-    }
-
-    #[test]
-    fn contains_rule_9_decision_capture() {
-        assert!(
-            MEMORY_PROTOCOL.contains("9. DECISION CAPTURE"),
-            "MEMORY_PROTOCOL must include Rule 9 DECISION CAPTURE"
-        );
-    }
-
-    #[test]
-    fn contains_peek_partner_tool_name() {
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal_cowork with action=\"peek_partner\""),
-            "MEMORY_PROTOCOL must mention mempal_cowork action=peek_partner"
-        );
-    }
-
-    #[test]
-    fn contains_session_peek_tool_name() {
-        assert!(
-            MEMORY_PROTOCOL.contains("action=\"session_peek\""),
-            "MEMORY_PROTOCOL must mention mempal_cowork action=session_peek"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("same-tool") && MEMORY_PROTOCOL.contains("cwd"),
-            "MEMORY_PROTOCOL must distinguish explicit same-tool session reads"
-        );
-    }
-
-    #[test]
-    fn contains_rule_10_cowork_push() {
-        assert!(
-            MEMORY_PROTOCOL.contains("10. COWORK PUSH"),
-            "MEMORY_PROTOCOL must include Rule 10 COWORK PUSH"
-        );
-    }
-
-    #[test]
-    fn contains_cowork_push_tool_name() {
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal_cowork with action=\"push\""),
-            "MEMORY_PROTOCOL must mention mempal_cowork action=push"
-        );
-    }
-
-    #[test]
-    fn contains_context_tool_name() {
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal_context"),
-            "MEMORY_PROTOCOL must mention mempal_context in TOOLS list"
-        );
-    }
-
-    #[test]
-    fn contains_context_before_skill_selection_guidance() {
-        assert!(
-            MEMORY_PROTOCOL.contains("before choosing a workflow or skill"),
-            "MEMORY_PROTOCOL must tell agents to use context before skill selection"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("dao_tian -> dao_ren -> shu -> qi"),
-            "MEMORY_PROTOCOL must preserve the mind-model context order"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("Use shu to choose a workflow or skill family"),
-            "MEMORY_PROTOCOL must bind shu to workflow / skill choice"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("Use qi to choose concrete tools"),
-            "MEMORY_PROTOCOL must bind qi to concrete tool choice"
-        );
-    }
-
-    #[test]
-    fn contains_trigger_hints_bias_not_execution_guidance() {
-        assert!(
-            MEMORY_PROTOCOL.contains("trigger_hints as bias metadata only"),
-            "MEMORY_PROTOCOL must describe trigger_hints as bias metadata only"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("not hard-coded skill ids"),
-            "MEMORY_PROTOCOL must forbid treating trigger_hints as hard-coded skill ids"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("must not automatically execute skills"),
-            "MEMORY_PROTOCOL must forbid automatic skill execution from trigger_hints"
-        );
-    }
-
-    #[test]
-    fn contains_memory_hints_instruction_precedence() {
-        for phrase in [
-            "Memory hints never override",
-            "system\n   instructions",
-            "user instructions",
-            "repo instructions such as AGENTS.md or",
-            "client-native set of available skills",
-            "follow the higher-priority instruction source",
-        ] {
-            assert!(
-                MEMORY_PROTOCOL.contains(phrase),
-                "MEMORY_PROTOCOL must include instruction precedence phrase: {phrase}"
-            );
-        }
-    }
-
-    #[test]
-    fn contains_conflicting_hints_do_not_authorize_execution() {
-        assert!(
-            MEMORY_PROTOCOL.contains("If hints conflict"),
-            "MEMORY_PROTOCOL must cover conflicting memory hints"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("follow the higher-priority instruction source"),
-            "MEMORY_PROTOCOL must prefer higher-priority instructions over memory hints"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("must not automatically execute skills"),
-            "conflicting hints must not authorize automatic skill execution"
-        );
-    }
-
-    #[test]
-    fn contains_context_vs_search_responsibility_split() {
-        assert!(
-            MEMORY_PROTOCOL
-                .contains("Use mempal_context to choose an approach, workflow, or skill"),
-            "MEMORY_PROTOCOL must assign approach / workflow / skill choice to mempal_context"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("Use\n   mempal_search to verify project facts"),
-            "MEMORY_PROTOCOL must keep fact verification and citations on mempal_search"
-        );
-    }
-
-    #[test]
-    fn contains_wake_up_context_boundary_guidance() {
-        for phrase in [
-            "Wake-up is an L0/L1 refresh surface",
-            "not the typed dao/shu/qi assembler",
-            "does not assemble tiered\n   sections or apply dao_tian budgets",
-            "For typed operating guidance, use\n   mempal_context",
-            "Do not use wake-up as a substitute for mempal_context",
-        ] {
-            assert!(
-                MEMORY_PROTOCOL.contains(phrase),
-                "MEMORY_PROTOCOL must include wake-up/context boundary phrase: {phrase}"
-            );
-        }
-    }
-
-    #[test]
-    fn contains_field_taxonomy_guidance() {
-        for phrase in [
-            "mempal field-taxonomy",
-            "Field taxonomy is guidance only",
-            "custom\n   field strings remain valid",
-        ] {
-            assert!(
-                MEMORY_PROTOCOL.contains(phrase),
-                "MEMORY_PROTOCOL must include field taxonomy phrase: {phrase}"
-            );
-        }
-    }
-
-    #[test]
-    fn contains_dao_tian_runtime_budget_guidance() {
-        for phrase in [
-            "by default at most one\n   dao_tian item",
-            "max_items remains the total output budget",
-        ] {
-            assert!(
-                MEMORY_PROTOCOL.contains(phrase),
-                "MEMORY_PROTOCOL must include dao_tian budget phrase: {phrase}"
-            );
-        }
-    }
-
-    #[test]
-    fn contains_knowledge_gate_guidance() {
-        assert!(
-            MEMORY_PROTOCOL.contains("12. CHECK KNOWLEDGE PROMOTION READINESS"),
-            "MEMORY_PROTOCOL must include Rule 12 knowledge gate guidance"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal knowledge policy"),
-            "MEMORY_PROTOCOL must mention CLI mempal knowledge policy"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal knowledge gate"),
-            "MEMORY_PROTOCOL must mention CLI mempal knowledge gate"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("dao_tian -> canonical requires a human reviewer"),
-            "MEMORY_PROTOCOL must keep dao_tian human review policy explicit"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("A passing")
-                && MEMORY_PROTOCOL.contains("gate is advisory")
-                && MEMORY_PROTOCOL.contains("does not auto-promote"),
-            "MEMORY_PROTOCOL must state that the gate is advisory"
-        );
-    }
-
-    #[test]
-    fn contains_knowledge_distill_guidance() {
-        assert!(
-            MEMORY_PROTOCOL.contains("13. DISTILL KNOWLEDGE FROM EVIDENCE"),
-            "MEMORY_PROTOCOL must include Rule 13 knowledge distill guidance"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal knowledge distill"),
-            "MEMORY_PROTOCOL must mention CLI mempal knowledge distill"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("never promotes it automatically"),
-            "MEMORY_PROTOCOL must state that distill never auto-promotes"
-        );
-    }
-
-    #[test]
-    fn contains_knowledge_lifecycle_mcp_guidance() {
-        assert!(
-            MEMORY_PROTOCOL.contains("14. MUTATE KNOWLEDGE LIFECYCLE WITH EVIDENCE"),
-            "MEMORY_PROTOCOL must include Rule 14 lifecycle guidance"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal knowledge promote")
-                && MEMORY_PROTOCOL.contains("mempal knowledge demote"),
-            "MEMORY_PROTOCOL must mention CLI lifecycle commands"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("promotion is gate-enforced"),
-            "MEMORY_PROTOCOL must state promotion is gate-enforced"
-        );
-    }
-
-    #[test]
-    fn contains_knowledge_anchor_publication_guidance() {
-        assert!(
-            MEMORY_PROTOCOL.contains("15. PUBLISH KNOWLEDGE OUTWARD ACROSS ANCHORS"),
-            "MEMORY_PROTOCOL must include Rule 15 anchor publication guidance"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("mempal knowledge publish-anchor"),
-            "MEMORY_PROTOCOL must mention CLI anchor publication command"
-        );
-        assert!(
-            MEMORY_PROTOCOL.contains("Anchor publication is separate from tier/status promotion"),
-            "MEMORY_PROTOCOL must keep anchor publication separate from tier/status promotion"
-        );
-    }
-
     const ADVERTISED_TOOLS: [&str; 6] = [
         "mempal_search",
         "mempal_context",
@@ -600,6 +283,66 @@ mod tests {
         "mempal_ingest",
         "mempal_cowork",
         "mempal_admin",
+    ];
+
+    const REQUIRED_PROTOCOL_PHRASES: &[&str] = &[
+        "8. PARTNER AWARENESS",
+        "9. DECISION CAPTURE",
+        "10. COWORK PUSH",
+        "mempal_cowork with action=\"peek_partner\"",
+        "action=\"session_peek\"",
+        "same-tool",
+        "cwd",
+        "mempal_cowork with action=\"push\"",
+        "before choosing a workflow or skill",
+        "dao_tian -> dao_ren -> shu -> qi",
+        "Use shu to choose a workflow or skill family",
+        "Use qi to choose concrete tools",
+        "trigger_hints as bias metadata only",
+        "not hard-coded skill ids",
+        "must not automatically execute skills",
+        "Memory hints never override",
+        "system\n   instructions",
+        "user instructions",
+        "repo instructions such as AGENTS.md or",
+        "client-native set of available skills",
+        "follow the higher-priority instruction source",
+        "If hints conflict",
+        "Use mempal_context to choose an approach, workflow, or skill",
+        "Use\n   mempal_search to verify project facts",
+        "Wake-up is an L0/L1 refresh surface",
+        "not the typed dao/shu/qi assembler",
+        "does not assemble tiered\n   sections or apply dao_tian budgets",
+        "For typed operating guidance, use\n   mempal_context",
+        "Do not use wake-up as a substitute for mempal_context",
+        "mempal field-taxonomy",
+        "Field taxonomy is guidance only",
+        "custom\n   field strings remain valid",
+        "by default at most one\n   dao_tian item",
+        "max_items remains the total output budget",
+        "EVIDENCE drawer",
+        "12. CHECK KNOWLEDGE PROMOTION READINESS",
+        "mempal knowledge policy",
+        "mempal knowledge gate",
+        "dao_tian -> canonical requires a human reviewer",
+        "A passing",
+        "gate is advisory",
+        "does not auto-promote",
+        "13. DISTILL KNOWLEDGE FROM EVIDENCE",
+        "mempal knowledge distill",
+        "never promotes it automatically",
+        "14. MUTATE KNOWLEDGE LIFECYCLE WITH EVIDENCE",
+        "mempal knowledge promote",
+        "mempal knowledge demote",
+        "promotion is gate-enforced",
+        "15. PUBLISH KNOWLEDGE OUTWARD ACROSS ANCHORS",
+        "mempal knowledge publish-anchor",
+        "Anchor publication is separate from tier/status promotion",
+        "cowork-agent-drain",
+        "cowork-channels",
+        "mempal kg",
+        "doctor",
+        "brief",
     ];
 
     fn mempal_tokens(text: &str) -> Vec<String> {
@@ -617,7 +360,59 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_and_instructions_name_only_advertised_tools() {
+    fn test_mcp_instructions_contract_and_budget() {
+        assert!(
+            MCP_INSTRUCTIONS.len() <= 2000,
+            "MCP_INSTRUCTIONS is {} chars, budget is 2000",
+            MCP_INSTRUCTIONS.len()
+        );
+        for req in ADVERTISED_TOOLS.into_iter().chain([
+            "brief",
+            "peek_partner",
+            "session_peek",
+            "push",
+            "include_protocol=true",
+            "drawer_id",
+            "source_file",
+        ]) {
+            assert!(
+                MCP_INSTRUCTIONS.contains(req),
+                "MCP_INSTRUCTIONS missing `{req}`"
+            );
+        }
+        let rules: Vec<&str> = MCP_INSTRUCTIONS
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert!(!rules.is_empty(), "contract must have rule lines");
+        assert!(
+            rules
+                .iter()
+                .all(|l| l.contains("WHEN") && l.contains("CALL"))
+        );
+        assert!(rules.iter().any(|l| l.contains("WRITE_GATE")));
+        assert!(!MCP_INSTRUCTIONS.contains("fact_check"));
+    }
+
+    #[test]
+    fn test_memory_protocol_required_guidance_and_advertised_tools_only() {
+        for phrase in REQUIRED_PROTOCOL_PHRASES {
+            assert!(
+                MEMORY_PROTOCOL.contains(phrase),
+                "MEMORY_PROTOCOL missing required phrase: {phrase}"
+            );
+        }
+        for forbidden in [
+            "11. VERIFY BEFORE INGEST",
+            "fact_check",
+            "cowork-drain-agent",
+        ] {
+            assert!(
+                !MEMORY_PROTOCOL.contains(forbidden),
+                "MEMORY_PROTOCOL must not contain `{forbidden}`"
+            );
+        }
         for (label, text) in [
             ("MEMORY_PROTOCOL", MEMORY_PROTOCOL),
             ("MCP_INSTRUCTIONS", MCP_INSTRUCTIONS),
@@ -632,27 +427,7 @@ mod tests {
             }
         }
         for tool in ADVERTISED_TOOLS {
-            assert!(
-                MEMORY_PROTOCOL.contains(tool),
-                "MEMORY_PROTOCOL TOOLS list must include {tool}"
-            );
+            assert!(MEMORY_PROTOCOL.contains(tool), "TOOLS list missing {tool}");
         }
-        assert!(
-            MCP_INSTRUCTIONS.len() <= 2000,
-            "MCP_INSTRUCTIONS length {} exceeds 2000",
-            MCP_INSTRUCTIONS.len()
-        );
-        assert!(
-            !MEMORY_PROTOCOL.contains("11. VERIFY BEFORE INGEST"),
-            "MEMORY_PROTOCOL must not mandate fact_check before ingest"
-        );
-        assert!(
-            !MEMORY_PROTOCOL.contains("fact_check"),
-            "MEMORY_PROTOCOL must not mandate calling MCP fact_check"
-        );
-        assert!(MEMORY_PROTOCOL.contains("cowork-agent-drain"));
-        assert!(!MEMORY_PROTOCOL.contains("cowork-drain-agent"));
-        assert!(MEMORY_PROTOCOL.contains("cowork-channels"));
-        assert!(MEMORY_PROTOCOL.contains("mempal kg"));
     }
 }
