@@ -179,7 +179,7 @@ fn test_cli_release_readiness_json() {
         .collect::<Vec<_>>();
     assert!(check_names.contains(&"cargo-metadata"), "{check_names:?}");
     assert!(
-        check_names.contains(&"spec-plan-inventory"),
+        check_names.contains(&"architecture-invariants"),
         "{check_names:?}"
     );
     assert!(

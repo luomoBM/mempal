@@ -20,6 +20,19 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+
+/// SQLite predicate ensuring `added_at` is a non-empty unsigned decimal Unix timestamp
+/// before applying `CAST(added_at AS INTEGER)` (prevents empty/malformed/ISO strings
+/// from coercing to 0 or a year integer).
+pub const VALID_UNIX_ADDED_AT_SQL: &str = "(added_at != '' AND added_at NOT GLOB '*[^0-9]*')";
+
+/// Strictly parses a non-empty unsigned decimal Unix epoch timestamp (seconds).
+pub fn parse_unix_timestamp_secs(raw: &str) -> Option<i64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i64>().ok()
+}
 const DRAWER_SELECT_COLUMNS: &str = r#"
     id,
     content,

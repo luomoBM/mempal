@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -2027,10 +2029,8 @@ fn release_readiness_command(format: &str) -> Result<()> {
 
 fn build_release_readiness_report(repo_root: &Path) -> ReleaseReadinessReport {
     let cargo_toml = fs::read_to_string(repo_root.join("Cargo.toml")).unwrap_or_default();
-    let spec_plan_complete = (98..=104).all(|number| {
-        has_file_with_prefix(&repo_root.join("specs"), &format!("p{number}-"))
-            && has_file_name_containing(&repo_root.join("docs/plans"), &format!("p{number}"))
-    });
+    let invariants_present = repo_root.join("clippy.toml").is_file()
+        && repo_root.join("tests/architecture_invariants.rs").is_file();
     let checks = vec![
         ReleaseReadinessCheck {
             name: "cargo-metadata",
@@ -2046,9 +2046,11 @@ fn build_release_readiness_report(repo_root: &Path) -> ReleaseReadinessReport {
             detail: "README.md and README_zh.md are present".to_string(),
         },
         ReleaseReadinessCheck {
-            name: "spec-plan-inventory",
-            passed: spec_plan_complete,
-            detail: "P98-P104 each have a task spec and matching plan file".to_string(),
+            name: "architecture-invariants",
+            passed: invariants_present,
+            detail:
+                "Workspace lints (clippy.toml) and tests/architecture_invariants.rs are present"
+                    .to_string(),
         },
         ReleaseReadinessCheck {
             name: "runbooks",
@@ -2086,24 +2088,6 @@ fn build_release_readiness_report(repo_root: &Path) -> ReleaseReadinessReport {
             "cargo package".to_string(),
         ],
     }
-}
-
-fn has_file_with_prefix(dir: &Path, prefix: &str) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
-}
-
-fn has_file_name_containing(dir: &Path, needle: &str) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .any(|entry| entry.file_name().to_string_lossy().contains(needle))
 }
 
 fn print_release_readiness_plain(report: &ReleaseReadinessReport) {

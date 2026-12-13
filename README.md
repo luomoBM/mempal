@@ -202,7 +202,7 @@ The CLI command `mempal fact-check` compares a text blob against the existing KG
 
 Extracted triples today cover three narrow patterns: "X is Y's ROLE", "X works at / for Y", and "X is [the|a|an] ROLE of Y". Unknown sentence shapes are silently ignored, so the tool errs toward under-reporting rather than false positives.
 
-Fact checking runs on the offline CLI governance surface when curating KG triples and project decisions. See `specs/p9-fact-checker.spec.md` for the full contract.
+Fact checking runs on the offline CLI governance surface when curating KG triples and project decisions.
 
 ## Search Architecture
 
@@ -302,11 +302,8 @@ mempal reindex
 
 ## Docs
 
-- Design: [`docs/specs/2026-04-08-mempal-design.md`](docs/specs/2026-04-08-mempal-design.md)
 - Usage guide: [`docs/usage.md`](docs/usage.md)
 - AAAK dialect: [`docs/aaak-dialect.md`](docs/aaak-dialect.md)
-- Specs (internal agent-spec contracts, on GitHub): <https://github.com/ZhangHanDong/mempal/tree/main/specs>
-- Plans (internal implementation plans, on GitHub): <https://github.com/ZhangHanDong/mempal/tree/main/docs/plans>
 - Benchmark: [`benchmarks/longmemeval_s_summary.md`](benchmarks/longmemeval_s_summary.md) — includes the older 384d baseline and the newer model2vec 256d run
 
 ## Book: MemPalace — Reforging Memory in Rust

@@ -410,32 +410,21 @@ fn test_live_docs_use_only_new_tool_names() {
         root.join("README_zh.md"),
         root.join("AGENTS.md"),
         root.join("CLAUDE.md"),
-        root.join("GLOSSARY.md"),
         root.join("docs/COWORK-RUNBOOK.md"),
         root.join("docs/MAINTENANCE-RUNBOOK.md"),
         root.join("docs/usage.md"),
     ];
     collect_files(&root.join("hooks"), &mut files);
-    collect_files(&root.join(".claude/skills/run-mempal"), &mut files);
+    collect_files(&root.join("scripts"), &mut files);
 
     let mut offenders = Vec::new();
     for file in files {
+        if !file.is_file() {
+            continue;
+        }
         let content = fs::read_to_string(&file)
             .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
-        let is_agent_doc = matches!(
-            file.file_name().and_then(|name| name.to_str()),
-            Some("AGENTS.md" | "CLAUDE.md")
-        );
         for (number, line) in content.lines().enumerate() {
-            // The completed/draft spec inventory and plan list in AGENTS.md / CLAUDE.md
-            // are historical records of P0-P122 and keep the tool names of their time.
-            if is_agent_doc
-                && (line.starts_with("| `specs/")
-                    || line.starts_with("- `specs/")
-                    || line.starts_with("- `docs/plans/"))
-            {
-                continue;
-            }
             for name in removed_tool_names_in(line) {
                 offenders.push(format!("{}:{}: {name}", file.display(), number + 1));
             }

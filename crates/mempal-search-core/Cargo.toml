@@ -13,3 +13,6 @@ keywords = ["search", "sqlite", "rrf", "fts5", "mempal"]
 categories = ["algorithms", "development-tools"]
 
 [dependencies]
+
+[lints]
+workspace = true

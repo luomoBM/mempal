@@ -51,6 +51,7 @@ pub enum ReindexError {
     },
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn reindex_sources<E: Embedder + ?Sized>(
     db: &Database,
     embedder: &E,
@@ -126,6 +127,7 @@ pub async fn reindex_sources<E: Embedder + ?Sized>(
     Ok(report)
 }
 
+#[allow(clippy::result_large_err)]
 async fn reindex_one_source<E: Embedder + ?Sized>(
     db: &Database,
     embedder: &E,

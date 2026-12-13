@@ -13,3 +13,6 @@ keywords = ["mcp", "agents", "memory", "protocol", "mempal"]
 categories = ["development-tools"]
 
 [dependencies]
+
+[lints]
+workspace = true

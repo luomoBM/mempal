@@ -166,7 +166,7 @@ CLI 命令 `mempal fact-check` 对一段文本在现有 KG `triples` + 最近 dr
 | `RelationContradiction` | 文本断言的 predicate 与 KG 中同 `(subject, object)` 的现存 triple 在不兼容字典中 |
 | `StaleFact` | 文本断言的三元组在 KG 中 `valid_to < now`（Unix 秒） |
 
-文本 → 三元组当前支持三种窄模式："X is Y's ROLE"、"X works at / for Y"、"X is [the|a|an] ROLE of Y"。不认得的句型静默返回空，倾向少报不多报。事实核查属于离线 CLI 治理面，供人工或 dream 维护知识图谱时使用。完整契约见 `specs/p9-fact-checker.spec.md`。
+文本 → 三元组当前支持三种窄模式："X is Y's ROLE"、"X works at / for Y"、"X is [the|a|an] ROLE of Y"。不认得的句型静默返回空，倾向少报不多报。事实核查属于离线 CLI 治理面，供人工或 dream 维护知识图谱时使用。
 
 ## 检索架构
 
@@ -265,9 +265,6 @@ mempal reindex
 
 ## 文档
 
-- 设计文档：[`docs/specs/2026-04-08-mempal-design.md`](docs/specs/2026-04-08-mempal-design.md)
 - 使用指南：[`docs/usage.md`](docs/usage.md)
 - AAAK 方言：[`docs/aaak-dialect.md`](docs/aaak-dialect.md)
-- Spec 体系（仓库内部 agent-spec 合约，GitHub 查看）：<https://github.com/ZhangHanDong/mempal/tree/main/specs>
-- 实现计划（仓库内部实现计划，GitHub 查看）：<https://github.com/ZhangHanDong/mempal/tree/main/docs/plans>
 - Benchmark：[`benchmarks/longmemeval_s_summary.md`](benchmarks/longmemeval_s_summary.md)

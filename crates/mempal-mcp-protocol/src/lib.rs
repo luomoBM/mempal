@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(clippy::all)]
 
 //! Memory protocol — behavioral instructions that teach AI agents
