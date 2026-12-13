@@ -1,24 +1,11 @@
-use mempal_runtime::brief::{
-    BriefCard, BriefCitation, BriefEvidence, BriefEvidenceCitation, BriefFact, BriefSummary,
-    BriefUncertainty, BriefUnresolvedItem, CognitiveBrief,
-};
-use mempal_runtime::core::types::{
-    AnchorKind, ChunkNeighbors, MemoryDomain, NeighborChunk, SearchResult,
-};
-use mempal_runtime::cowork::PeekMessage;
-use mempal_runtime::doctor::{
-    ADMIN_ACTIONS, CONTEXT_MODES, COWORK_ACTIONS, DoctorDbReport, DoctorInstallReport, DoctorReport,
-};
+use mempal_runtime::core::types::{NeighborChunk, SearchResult};
+use mempal_runtime::doctor::{ADMIN_ACTIONS, CONTEXT_MODES, COWORK_ACTIONS};
 use mempal_runtime::projects::{ProjectSummary, ResumePack, ResumeResolution};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 fn string_enum_schema(values: &[&str], description: &str) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": values,
-        "description": description
-    })
+    schemars::json_schema!({ "type": "string", "enum": values, "description": description })
 }
 
 fn context_mode_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -37,12 +24,6 @@ fn admin_action_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         ADMIN_ACTIONS,
         "Admin action: status (default), doctor, or delete.",
     )
-}
-
-fn enum_slug<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value)
-        .map(|s| s.trim_matches('"').to_string())
-        .unwrap_or_default()
 }
 
 // --- Search ---
@@ -133,67 +114,56 @@ pub struct RouteDecisionDto {
 }
 
 impl SearchResultDto {
-    pub fn with_signals_from_result(value: SearchResult) -> Self {
-        let signals = mempal_runtime::aaak::analyze(&value.content);
+    pub fn with_signals_from_result(v: SearchResult) -> Self {
+        let s = mempal_runtime::aaak::analyze(&v.content);
+        let to_chunk = |c: NeighborChunk| NeighborChunkDto {
+            drawer_id: c.drawer_id,
+            content: c.content,
+            chunk_index: c.chunk_index,
+        };
         Self {
-            drawer_id: value.drawer_id,
-            content: value.content,
-            wing: value.wing,
-            room: value.room,
-            source_file: value.source_file,
-            similarity: value.similarity,
+            drawer_id: v.drawer_id,
+            content: v.content,
+            wing: v.wing,
+            room: v.room,
+            source_file: v.source_file,
+            similarity: v.similarity,
             route: RouteDecisionDto {
-                wing: value.route.wing,
-                room: value.route.room,
-                confidence: value.route.confidence,
-                reason: value.route.reason,
+                wing: v.route.wing,
+                room: v.route.room,
+                confidence: v.route.confidence,
+                reason: v.route.reason,
             },
-            tunnel_hints: value.tunnel_hints,
-            neighbors: value.neighbors.map(ChunkNeighborsDto::from),
-            entities: signals.entities,
-            topics: signals.topics,
-            flags: signals.flags,
-            emotions: signals.emotions,
-            importance_stars: signals.importance_stars,
-            memory_kind: enum_slug(&value.memory_kind),
-            domain: enum_slug(&value.domain),
-            field: value.field,
-            statement: value.statement,
-            tier: value.tier.as_ref().map(enum_slug),
-            status: value.status.as_ref().map(enum_slug),
-            anchor_kind: enum_slug(&value.anchor_kind),
-            anchor_id: value.anchor_id,
-            parent_anchor_id: value.parent_anchor_id,
+            tunnel_hints: v.tunnel_hints,
+            neighbors: v.neighbors.map(|n| ChunkNeighborsDto {
+                prev: n.prev.map(to_chunk),
+                next: n.next.map(to_chunk),
+            }),
+            entities: s.entities,
+            topics: s.topics,
+            flags: s.flags,
+            emotions: s.emotions,
+            importance_stars: s.importance_stars,
+            memory_kind: v.memory_kind.as_str().into(),
+            domain: v.domain.as_str().into(),
+            field: v.field,
+            statement: v.statement,
+            tier: v.tier.map(|t| t.as_str().into()),
+            status: v.status.map(|st| st.as_str().into()),
+            anchor_kind: v.anchor_kind.as_str().into(),
+            anchor_id: v.anchor_id,
+            parent_anchor_id: v.parent_anchor_id,
         }
     }
 }
 
-impl From<ChunkNeighbors> for ChunkNeighborsDto {
-    fn from(value: ChunkNeighbors) -> Self {
-        Self {
-            prev: value.prev.map(NeighborChunkDto::from),
-            next: value.next.map(NeighborChunkDto::from),
-        }
-    }
-}
-
-impl From<NeighborChunk> for NeighborChunkDto {
-    fn from(value: NeighborChunk) -> Self {
-        Self {
-            drawer_id: value.drawer_id,
-            content: value.content,
-            chunk_index: value.chunk_index,
-        }
-    }
-}
-
-// --- Context & Brief ---
+// --- Context & Resume ---
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ContextRequest {
     /// Task or question to assemble context for.
     pub query: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     #[schemars(schema_with = "context_mode_schema")]
     pub mode: Option<String>,
     /// Working directory used to resolve worktree/repo anchors.
@@ -208,131 +178,6 @@ pub struct ContextRequest {
     /// Return the full unpruned response (default false).
     pub verbose: Option<bool>,
 }
-
-/// Wire DTO for `mempal_context mode=brief`. Preserves explicit `card_id: null`
-/// and `citations: []` in `verbose=true` mode (unlike CLI `CognitiveBrief`).
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefMcpResponse {
-    pub query: String,
-    pub domain: MemoryDomain,
-    pub field: String,
-    pub summary: BriefSummary,
-    pub key_facts: Vec<BriefFactDto>,
-    pub evidence: Vec<BriefCitedTextDto>,
-    pub cards: Vec<BriefCardDto>,
-    pub entities: Vec<String>,
-    pub unresolved_items: Vec<BriefCitedTextDto>,
-    pub uncertainty: Vec<BriefUncertaintyDto>,
-    pub next_actions: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefFactDto {
-    pub text: String,
-    pub section: String,
-    pub citation: BriefCitationDto,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefCitedTextDto {
-    pub text: String,
-    pub citation: BriefCitationDto,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefCardDto {
-    pub card_id: String,
-    pub text: String,
-    pub citation: BriefCitationDto,
-    pub evidence_citations: Vec<BriefEvidenceCitation>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefUncertaintyDto {
-    pub kind: String,
-    pub message: String,
-    pub citations: Vec<BriefCitationDto>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BriefCitationDto {
-    pub drawer_id: String,
-    pub source_file: String,
-    pub anchor_kind: AnchorKind,
-    pub anchor_id: String,
-    pub card_id: Option<String>,
-}
-
-impl From<CognitiveBrief> for BriefMcpResponse {
-    fn from(brief: CognitiveBrief) -> Self {
-        Self {
-            query: brief.query,
-            domain: brief.domain,
-            field: brief.field,
-            summary: brief.summary,
-            key_facts: brief
-                .key_facts
-                .into_iter()
-                .map(|f: BriefFact| BriefFactDto {
-                    text: f.text,
-                    section: f.section,
-                    citation: f.citation.into(),
-                })
-                .collect(),
-            evidence: brief
-                .evidence
-                .into_iter()
-                .map(|e: BriefEvidence| BriefCitedTextDto {
-                    text: e.text,
-                    citation: e.citation.into(),
-                })
-                .collect(),
-            cards: brief
-                .cards
-                .into_iter()
-                .map(|c: BriefCard| BriefCardDto {
-                    card_id: c.card_id,
-                    text: c.text,
-                    citation: c.citation.into(),
-                    evidence_citations: c.evidence_citations,
-                })
-                .collect(),
-            entities: brief.entities,
-            unresolved_items: brief
-                .unresolved_items
-                .into_iter()
-                .map(|u: BriefUnresolvedItem| BriefCitedTextDto {
-                    text: u.text,
-                    citation: u.citation.into(),
-                })
-                .collect(),
-            uncertainty: brief
-                .uncertainty
-                .into_iter()
-                .map(|u: BriefUncertainty| BriefUncertaintyDto {
-                    kind: u.kind,
-                    message: u.message,
-                    citations: u.citations.into_iter().map(Into::into).collect(),
-                })
-                .collect(),
-            next_actions: brief.next_actions,
-        }
-    }
-}
-
-impl From<BriefCitation> for BriefCitationDto {
-    fn from(c: BriefCitation) -> Self {
-        Self {
-            drawer_id: c.drawer_id,
-            source_file: c.source_file,
-            anchor_kind: c.anchor_kind,
-            anchor_id: c.anchor_id,
-            card_id: c.card_id,
-        }
-    }
-}
-
-// --- Resume ---
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ResumeRequest {
@@ -349,12 +194,7 @@ pub struct ResumeRequest {
     pub verbose: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ProjectsResponse {
-    pub projects: Vec<ProjectSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct ResumeResponse {
     /// One of `resolved`, `ambiguous`, `not_found`.
     pub resolution: String,
@@ -371,25 +211,22 @@ impl From<ResumeResolution> for ResumeResponse {
     fn from(resolution: ResumeResolution) -> Self {
         match resolution {
             ResumeResolution::Resolved(pack) => Self {
-                resolution: "resolved".to_string(),
+                resolution: "resolved".into(),
                 query: pack.wing.clone(),
                 pack: Some(*pack),
-                candidates: Vec::new(),
-                available: Vec::new(),
+                ..Self::default()
             },
             ResumeResolution::Ambiguous { query, candidates } => Self {
-                resolution: "ambiguous".to_string(),
+                resolution: "ambiguous".into(),
                 query,
-                pack: None,
                 candidates,
-                available: Vec::new(),
+                ..Self::default()
             },
             ResumeResolution::NotFound { query, available } => Self {
-                resolution: "not_found".to_string(),
+                resolution: "not_found".into(),
                 query,
-                pack: None,
-                candidates: Vec::new(),
                 available,
+                ..Self::default()
             },
         }
     }
@@ -433,7 +270,7 @@ pub struct DuplicateWarning {
     pub preview: String,
 }
 
-// --- Cowork ---
+// --- Cowork & Admin ---
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct CoworkToolRequest {
@@ -460,26 +297,6 @@ pub struct CoworkToolRequest {
     pub since: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PeekPartnerResponse {
-    pub partner_tool: String,
-    pub session_path: Option<String>,
-    pub session_mtime: Option<String>,
-    pub partner_active: bool,
-    pub messages: Vec<PeekMessage>,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionPeekResponse {
-    pub tool: String,
-    pub session_path: Option<String>,
-    pub session_mtime: Option<String>,
-    pub active: bool,
-    pub messages: Vec<PeekMessage>,
-    pub truncated: bool,
-}
-
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoworkPushResponse {
     pub target_tool: String,
@@ -489,8 +306,6 @@ pub struct CoworkPushResponse {
     pub inbox_size_after: u64,
     pub message_id: String,
 }
-
-// --- Admin ---
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct AdminToolRequest {
@@ -526,52 +341,6 @@ pub struct ScopeCount {
     pub wing: String,
     pub room: Option<String>,
     pub drawer_count: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorResponse {
-    pub current_version: String,
-    pub supported_schema_version: u32,
-    pub db: DoctorDbReport,
-    pub install: DoctorInstallReport,
-    pub warnings: Vec<String>,
-    pub recommendations: Vec<String>,
-    pub mcp: DoctorMcpDto,
-}
-
-impl DoctorResponse {
-    pub fn from_report(report: DoctorReport, mcp: DoctorMcpDto) -> Self {
-        Self {
-            current_version: report.current_version,
-            supported_schema_version: report.supported_schema_version,
-            db: report.db,
-            install: report.install,
-            warnings: report.warnings,
-            recommendations: report.recommendations,
-            mcp,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorMcpDto {
-    pub required_tools: Vec<DoctorToolDto>,
-    pub context_modes: Vec<String>,
-    pub cowork_actions: Vec<String>,
-    pub admin_actions: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorToolDto {
-    pub name: String,
-    pub advertised: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DeleteResponse {
-    pub drawer_id: String,
-    pub deleted: bool,
-    pub message: String,
 }
 
 #[cfg(test)]

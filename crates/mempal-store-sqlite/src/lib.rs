@@ -13,7 +13,7 @@ use mempal_agent_memory::types::{
     RuntimeAdoptionFilter, RuntimeAdoptionTrack, SourceType, TaxonomyEntry, Triple, TripleStats,
     TunnelEndpoint, TunnelFollowResult,
 };
-use rusqlite::{Connection, OptionalExtension, Params, Row, params, types::FromSql};
+use rusqlite::{Connection, Params, Row, params, types::FromSql};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -35,33 +35,28 @@ pub fn current_timestamp() -> String {
         .map_or_else(|_| "0".to_string(), |d| d.as_secs().to_string())
 }
 
+fn trim_opt(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
 pub fn build_tunnel_id(left: &TunnelEndpoint, right: &TunnelEndpoint) -> String {
-    let key = |ep: &TunnelEndpoint| {
-        (
-            ep.wing.trim().to_string(),
-            ep.room
-                .as_deref()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .unwrap_or("")
-                .to_string(),
-        )
-    };
+    fn key(ep: &TunnelEndpoint) -> (&str, &str) {
+        (ep.wing.trim(), trim_opt(ep.room.as_deref()).unwrap_or(""))
+    }
     let mut eps = [key(left), key(right)];
     eps.sort();
     let mut hasher = Sha256::new();
-    for part in [&eps[0].0, &eps[0].1, &eps[1].0, &eps[1].1] {
+    for part in [eps[0].0, eps[0].1, eps[1].0, eps[1].1] {
         hasher.update([0]);
         hasher.update(part.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
-    format!("tunnel_{}", &digest[..16])
+    format!("tunnel_{}", &format!("{:x}", hasher.finalize())[..16])
 }
 
-pub fn format_tunnel_endpoint(endpoint: &TunnelEndpoint) -> String {
-    match endpoint.room.as_deref() {
-        Some(room) if !room.is_empty() => format!("{}:{room}", endpoint.wing),
-        _ => endpoint.wing.clone(),
+pub fn format_tunnel_endpoint(ep: &TunnelEndpoint) -> String {
+    match ep.room.as_deref().filter(|r| !r.is_empty()) {
+        Some(room) => format!("{}:{room}", ep.wing),
+        None => ep.wing.clone(),
     }
 }
 
@@ -93,6 +88,15 @@ const UPDATE_DRAWER_SQL: &str = "UPDATE drawers SET content=?2, wing=?3, room=?4
     parent_anchor_id=?16, provenance=?17, statement=?18, tier=?19, status=?20, \
     supporting_refs=?21, counterexample_refs=?22, teaching_refs=?23, verification_refs=?24, \
     scope_constraints=?25, trigger_hints=?26 WHERE id=?1 AND deleted_at IS NULL";
+
+const INSERT_CARD_SQL: &str = "INSERT INTO knowledge_cards (id, statement, content, tier, status, \
+    domain, field, anchor_kind, anchor_id, parent_anchor_id, scope_constraints, trigger_hints, \
+    created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)";
+const UPDATE_CARD_SQL: &str = "UPDATE knowledge_cards SET statement=?2, content=?3, tier=?4, \
+    status=?5, domain=?6, field=?7, anchor_kind=?8, anchor_id=?9, parent_anchor_id=?10, \
+    scope_constraints=?11, trigger_hints=?12, updated_at=?14 WHERE id=?1";
+const FTS_DELETE_SQL: &str =
+    "INSERT INTO drawers_fts(drawers_fts, rowid, content) VALUES ('delete', ?1, ?2)";
 
 static SQLITE_VEC_AUTO_EXTENSION: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -206,39 +210,89 @@ impl Database {
         Ok(self.conn.query_row(sql, params, |r| r.get(0))?)
     }
 
+    fn exec(&self, sql: &str, params: impl Params) -> Result<usize, DbError> {
+        Ok(self.conn.execute(sql, params)?)
+    }
+
+    fn exec_ok(&self, sql: &str, params: impl Params) -> Result<(), DbError> {
+        self.exec(sql, params)?;
+        Ok(())
+    }
+
+    fn exec_changed(&self, sql: &str, params: impl Params) -> Result<bool, DbError> {
+        Ok(self.exec(sql, params)? > 0)
+    }
+
+    fn exists(&self, sql: &str, params: impl Params) -> Result<bool, DbError> {
+        Ok(self.query_scalar::<i64, _>(sql, params)? == 1)
+    }
+
+    fn delete_drawer_refs(&self, id: &str, vecs: bool) -> Result<(), DbError> {
+        if vecs {
+            self.exec_ok("DELETE FROM drawer_vectors WHERE id = ?1", [id])?;
+        }
+        self.exec_ok(
+            "UPDATE triples SET source_drawer = NULL WHERE source_drawer = ?1",
+            [id],
+        )
+    }
+
     fn execute_drawer_sql(&self, sql: &str, d: &Drawer) -> Result<usize, DbError> {
         validate_anchor(&d.domain, &d.anchor_kind)?;
-        Ok(self.conn.execute(
+        self.exec(
             sql,
             params![
-                d.id.as_str(),
-                d.content.as_str(),
-                d.wing.as_str(),
-                d.room.as_deref(),
-                d.source_file.as_deref(),
+                d.id,
+                d.content,
+                d.wing,
+                d.room,
+                d.source_file,
                 d.source_type.as_str(),
-                d.added_at.as_str(),
+                d.added_at,
                 d.chunk_index,
                 i64::from(d.normalize_version),
                 d.importance,
                 d.memory_kind.as_str(),
                 d.domain.as_str(),
-                d.field.as_str(),
+                d.field,
                 d.anchor_kind.as_str(),
-                d.anchor_id.as_str(),
-                d.parent_anchor_id.as_deref(),
+                d.anchor_id,
+                d.parent_anchor_id,
                 d.provenance.as_ref().map(Provenance::as_str),
-                d.statement.as_deref(),
+                d.statement,
                 d.tier.as_ref().map(KnowledgeTier::as_str),
                 d.status.as_ref().map(KnowledgeStatus::as_str),
                 encode_json(&d.supporting_refs)?,
                 encode_json(&d.counterexample_refs)?,
                 encode_json(&d.teaching_refs)?,
                 encode_json(&d.verification_refs)?,
-                d.scope_constraints.as_deref(),
+                d.scope_constraints,
                 encode_opt_json(d.trigger_hints.as_ref())?,
             ],
-        )?)
+        )
+    }
+
+    fn execute_card_sql(&self, sql: &str, c: &KnowledgeCard) -> Result<usize, DbError> {
+        validate_anchor(&c.domain, &c.anchor_kind)?;
+        self.exec(
+            sql,
+            params![
+                c.id,
+                c.statement,
+                c.content,
+                c.tier.as_str(),
+                c.status.as_str(),
+                c.domain.as_str(),
+                c.field,
+                c.anchor_kind.as_str(),
+                c.anchor_id,
+                c.parent_anchor_id,
+                c.scope_constraints,
+                encode_opt_json(c.trigger_hints.as_ref())?,
+                c.created_at,
+                c.updated_at,
+            ],
+        )
     }
 
     pub fn insert_drawer(&self, drawer: &Drawer) -> Result<bool, DbError> {
@@ -250,7 +304,12 @@ impl Database {
             "SELECT wing, room, display_name, keywords FROM taxonomy ORDER BY wing, room",
             [],
             |r| {
-                let keywords = parse_keywords(r.get::<_, Option<String>>(3)?.as_deref())?;
+                let keywords = col_opt_json::<Value>(r, 3)?
+                    .and_then(|v| v.as_array().cloned())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
                 Ok(TaxonomyEntry {
                     wing: r.get(0)?,
                     room: r.get(1)?,
@@ -262,18 +321,11 @@ impl Database {
     }
 
     pub fn upsert_taxonomy_entry(&self, entry: &TaxonomyEntry) -> Result<(), DbError> {
-        let keywords = encode_json(&entry.keywords)?;
-        self.conn.execute(
+        self.exec_ok(
             "INSERT INTO taxonomy (wing, room, display_name, keywords) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(wing, room) DO UPDATE SET display_name = excluded.display_name, keywords = excluded.keywords",
-            (
-                entry.wing.as_str(),
-                entry.room.as_str(),
-                entry.display_name.as_deref(),
-                keywords.as_str(),
-            ),
-        )?;
-        Ok(())
+            params![entry.wing, entry.room, entry.display_name, encode_json(&entry.keywords)?],
+        )
     }
 
     pub fn top_drawers(&self, limit: usize) -> Result<Vec<Drawer>, DbError> {
@@ -290,20 +342,18 @@ impl Database {
     }
 
     pub fn drawer_exists(&self, drawer_id: &str) -> Result<bool, DbError> {
-        Ok(self.query_scalar::<i64, _>(
+        self.exists(
             "SELECT EXISTS(SELECT 1 FROM drawers WHERE id = ?1 AND deleted_at IS NULL)",
             [drawer_id],
-        )? == 1)
+        )
     }
 
     pub fn insert_vector(&self, drawer_id: &str, vector: &[f32]) -> Result<(), DbError> {
         self.ensure_vectors_table(vector.len())?;
-        let vec_json = encode_json(vector)?;
-        self.conn.execute(
+        self.exec_ok(
             "INSERT INTO drawer_vectors (id, embedding) VALUES (?1, vec_f32(?2))",
-            (drawer_id, vec_json.as_str()),
-        )?;
-        Ok(())
+            params![drawer_id, encode_json(vector)?],
+        )
     }
 
     pub fn upsert_drawer_and_replace_vector(
@@ -313,46 +363,35 @@ impl Database {
     ) -> Result<(), DbError> {
         validate_anchor(&drawer.domain, &drawer.anchor_kind)?;
         self.ensure_vectors_table(vector.len())?;
-
-        let existing = self
-            .conn
-            .query_row(
-                "SELECT rowid, content FROM drawers WHERE id = ?1 AND deleted_at IS NULL",
-                [drawer.id.as_str()],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-
+        let existing = self.query_opt(
+            "SELECT rowid, content FROM drawers WHERE id = ?1 AND deleted_at IS NULL",
+            [&drawer.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?;
         let Some((rowid, old_content)) = existing else {
             if self.insert_drawer(drawer)? {
                 return self.insert_vector(&drawer.id, vector);
             }
             return Ok(());
         };
-
         let vec_json = encode_json(vector)?;
         self.with_immediate_transaction(|db| {
             let fts = db.table_exists("drawers_fts")?;
             if fts {
-                db.conn.execute(
-                    "INSERT INTO drawers_fts(drawers_fts, rowid, content) VALUES ('delete', ?1, ?2)",
-                    params![rowid, old_content],
-                )?;
+                db.exec_ok(FTS_DELETE_SQL, params![rowid, old_content])?;
             }
             db.execute_drawer_sql(UPDATE_DRAWER_SQL, drawer)?;
             if fts {
-                db.conn.execute(
+                db.exec_ok(
                     "INSERT INTO drawers_fts(rowid, content) VALUES (?1, ?2)",
-                    params![rowid, drawer.content.as_str()],
+                    params![rowid, drawer.content],
                 )?;
             }
-            db.conn
-                .execute("DELETE FROM drawer_vectors WHERE id = ?1", [drawer.id.as_str()])?;
-            db.conn.execute(
+            db.exec_ok("DELETE FROM drawer_vectors WHERE id = ?1", [&drawer.id])?;
+            db.exec_ok(
                 "INSERT INTO drawer_vectors (id, embedding) VALUES (?1, vec_f32(?2))",
-                params![drawer.id.as_str(), vec_json.as_str()],
-            )?;
-            Ok(())
+                params![drawer.id, vec_json],
+            )
         })
     }
 
@@ -447,33 +486,11 @@ impl Database {
         })
     }
 
-    pub fn with_immediate_transaction<T, E>(
+    pub fn with_immediate_transaction<T, E: From<DbError>>(
         &self,
         f: impl FnOnce(&Self) -> Result<T, E>,
-    ) -> Result<T, E>
-    where
-        E: From<DbError>,
-    {
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| E::from(DbError::from(e)))?;
-        match f(self) {
-            Ok(value) => {
-                if let Err(err) = self
-                    .conn
-                    .execute_batch("COMMIT;")
-                    .map_err(|e| E::from(DbError::from(e)))
-                {
-                    let _ = self.conn.execute_batch("ROLLBACK;");
-                    return Err(err);
-                }
-                Ok(value)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+    ) -> Result<T, E> {
+        run_in_txn(&self.conn, || f(self))
     }
 
     fn replace_source_in_txn(
@@ -491,90 +508,70 @@ impl Database {
                 references: summary.references,
             });
         }
-        let rows: Vec<(i64, String, String)> = match room_filter {
-            Some(room) => self.query_all(
-                "SELECT rowid, id, content FROM drawers \
-                 WHERE deleted_at IS NULL AND source_file = ?1 AND wing = ?2 \
-                 AND ((?3 IS NULL AND room IS NULL) OR room = ?3) ORDER BY rowid",
-                (source_file, wing, room),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?,
-            None => self.query_all(
-                "SELECT rowid, id, content FROM drawers \
-                 WHERE deleted_at IS NULL AND source_file = ?1 AND wing = ?2 ORDER BY rowid",
-                (source_file, wing),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?,
-        };
+        let (has_room, room) = room_filter.map_or((0i64, None), |r| (1i64, r));
+        let rows: Vec<(i64, String, String)> = self.query_all(
+            "SELECT rowid, id, content FROM drawers \
+             WHERE deleted_at IS NULL AND source_file = ?1 AND wing = ?2 \
+             AND (?3 = 0 OR (?4 IS NULL AND room IS NULL) OR room = ?4) ORDER BY rowid",
+            params![source_file, wing, has_room, room],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         if rows.is_empty() {
             return Ok(0);
         }
-        let fts = self.table_exists("drawers_fts")?;
-        let vecs = self.table_exists("drawer_vectors")?;
+        let (fts, vecs) = (
+            self.table_exists("drawers_fts")?,
+            self.table_exists("drawer_vectors")?,
+        );
         for (rowid, id, content) in &rows {
             if fts {
-                self.conn.execute(
-                    "INSERT INTO drawers_fts(drawers_fts, rowid, content) VALUES ('delete', ?1, ?2)",
-                    params![rowid, content],
-                )?;
+                self.exec(FTS_DELETE_SQL, params![rowid, content])?;
             }
-            if vecs {
-                self.conn
-                    .execute("DELETE FROM drawer_vectors WHERE id = ?1", [id])?;
-            }
-            self.conn.execute(
-                "UPDATE triples SET source_drawer = NULL WHERE source_drawer = ?1",
-                [id],
-            )?;
-            self.conn
-                .execute("DELETE FROM drawers WHERE rowid = ?1", [rowid])?;
+            self.delete_drawer_refs(id, vecs)?;
+            self.exec("DELETE FROM drawers WHERE rowid = ?1", [rowid])?;
         }
         Ok(rows.len() as u64)
     }
 
     pub fn replace_active_source_drawers_in_txn(
         &self,
-        source_file: &str,
+        src: &str,
         wing: &str,
         room: Option<&str>,
     ) -> Result<u64, DbError> {
-        self.replace_source_in_txn(source_file, wing, Some(room))
+        self.replace_source_in_txn(src, wing, Some(room))
     }
 
     pub fn replace_active_source_drawers_across_rooms_in_txn(
         &self,
-        source_file: &str,
+        src: &str,
         wing: &str,
     ) -> Result<u64, DbError> {
-        self.replace_source_in_txn(source_file, wing, None)
+        self.replace_source_in_txn(src, wing, None)
     }
 
     pub fn replace_active_source_drawers(
         &self,
-        source_file: &str,
+        src: &str,
         wing: &str,
         room: Option<&str>,
     ) -> Result<u64, DbError> {
-        self.with_immediate_transaction(|db| {
-            db.replace_active_source_drawers_in_txn(source_file, wing, room)
-        })
+        self.with_immediate_transaction(|db| db.replace_source_in_txn(src, wing, Some(room)))
     }
 
     pub fn replace_active_source_drawers_across_rooms(
         &self,
-        source_file: &str,
+        src: &str,
         wing: &str,
     ) -> Result<u64, DbError> {
-        self.with_immediate_transaction(|db| {
-            db.replace_active_source_drawers_across_rooms_in_txn(source_file, wing)
-        })
+        self.with_immediate_transaction(|db| db.replace_source_in_txn(src, wing, None))
     }
 
     fn table_exists(&self, table_name: &str) -> Result<bool, DbError> {
-        Ok(self.query_scalar::<i64, _>(
+        self.exists(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1)",
             [table_name],
-        )? == 1)
+        )
     }
 
     pub fn taxonomy_count(&self) -> Result<i64, DbError> {
@@ -629,7 +626,7 @@ impl Database {
         verification_refs: &[String],
         counterexample_refs: &[String],
     ) -> Result<bool, DbError> {
-        let affected = self.conn.execute(
+        self.exec_changed(
             "UPDATE drawers SET status = ?2, verification_refs = ?3, counterexample_refs = ?4 \
              WHERE id = ?1 AND deleted_at IS NULL AND memory_kind = 'knowledge'",
             params![
@@ -638,8 +635,7 @@ impl Database {
                 encode_json(verification_refs)?,
                 encode_json(counterexample_refs)?,
             ],
-        )?;
-        Ok(affected > 0)
+        )
     }
 
     pub fn update_knowledge_anchor(
@@ -649,38 +645,15 @@ impl Database {
         anchor_id: &str,
         parent_anchor_id: Option<&str>,
     ) -> Result<bool, DbError> {
-        let affected = self.conn.execute(
+        self.exec_changed(
             "UPDATE drawers SET anchor_kind = ?2, anchor_id = ?3, parent_anchor_id = ?4 \
              WHERE id = ?1 AND deleted_at IS NULL AND memory_kind = 'knowledge'",
             params![drawer_id, anchor_kind.as_str(), anchor_id, parent_anchor_id],
-        )?;
-        Ok(affected > 0)
+        )
     }
 
     pub fn insert_knowledge_card(&self, c: &KnowledgeCard) -> Result<(), DbError> {
-        validate_anchor(&c.domain, &c.anchor_kind)?;
-        self.conn.execute(
-            &format!(
-                "INSERT INTO knowledge_cards ({CARD_COLS}) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
-            ),
-            params![
-                c.id.as_str(),
-                c.statement.as_str(),
-                c.content.as_str(),
-                c.tier.as_str(),
-                c.status.as_str(),
-                c.domain.as_str(),
-                c.field.as_str(),
-                c.anchor_kind.as_str(),
-                c.anchor_id.as_str(),
-                c.parent_anchor_id.as_deref(),
-                c.scope_constraints.as_deref(),
-                encode_opt_json(c.trigger_hints.as_ref())?,
-                c.created_at.as_str(),
-                c.updated_at.as_str(),
-            ],
-        )?;
+        self.execute_card_sql(INSERT_CARD_SQL, c)?;
         Ok(())
     }
 
@@ -735,27 +708,26 @@ impl Database {
     }
 
     pub fn insert_runtime_adoption_event(&self, e: &RuntimeAdoptionEvent) -> Result<(), DbError> {
-        self.conn.execute(
+        self.exec_ok(
             &format!(
                 "INSERT INTO runtime_adoption_events ({ADOPTION_COLS}) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"
             ),
             params![
-                e.id.as_str(),
+                e.id,
                 e.track.as_str(),
                 e.signal.as_str(),
-                e.feature.as_str(),
-                e.query.as_deref(),
-                e.context_hash.as_deref(),
-                e.card_id.as_deref(),
-                e.evaluator_id.as_deref(),
-                e.research_report_id.as_deref(),
-                e.note.as_deref(),
+                e.feature,
+                e.query,
+                e.context_hash,
+                e.card_id,
+                e.evaluator_id,
+                e.research_report_id,
+                e.note,
                 encode_opt_json(e.metadata.as_ref())?,
-                e.created_at.as_str(),
+                e.created_at,
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn list_runtime_adoption_events(
@@ -794,28 +766,7 @@ impl Database {
     }
 
     pub fn update_knowledge_card(&self, c: &KnowledgeCard) -> Result<bool, DbError> {
-        validate_anchor(&c.domain, &c.anchor_kind)?;
-        let affected = self.conn.execute(
-            "UPDATE knowledge_cards SET statement=?2, content=?3, tier=?4, status=?5, \
-             domain=?6, field=?7, anchor_kind=?8, anchor_id=?9, parent_anchor_id=?10, \
-             scope_constraints=?11, trigger_hints=?12, updated_at=?13 WHERE id=?1",
-            params![
-                c.id.as_str(),
-                c.statement.as_str(),
-                c.content.as_str(),
-                c.tier.as_str(),
-                c.status.as_str(),
-                c.domain.as_str(),
-                c.field.as_str(),
-                c.anchor_kind.as_str(),
-                c.anchor_id.as_str(),
-                c.parent_anchor_id.as_deref(),
-                c.scope_constraints.as_deref(),
-                encode_opt_json(c.trigger_hints.as_ref())?,
-                c.updated_at.as_str(),
-            ],
-        )?;
-        Ok(affected > 0)
+        Ok(self.execute_card_sql(UPDATE_CARD_SQL, c)? > 0)
     }
 
     pub fn insert_knowledge_evidence_link(
@@ -834,19 +785,11 @@ impl Database {
                 link.evidence_drawer_id
             )));
         }
-        self.conn.execute(
+        self.exec_ok(
             "INSERT INTO knowledge_evidence_links (id, card_id, evidence_drawer_id, role, note, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                link.id.as_str(),
-                link.card_id.as_str(),
-                link.evidence_drawer_id.as_str(),
-                link.role.as_str(),
-                link.note.as_deref(),
-                link.created_at.as_str(),
-            ],
-        )?;
-        Ok(())
+            params![link.id, link.card_id, link.evidence_drawer_id, link.role.as_str(), link.note, link.created_at],
+        )
     }
 
     fn evidence_links_by(
@@ -888,23 +831,22 @@ impl Database {
     }
 
     pub fn append_knowledge_event(&self, e: &KnowledgeCardEvent) -> Result<(), DbError> {
-        self.conn.execute(
+        self.exec_ok(
             &format!(
                 "INSERT INTO knowledge_events ({EVENT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)"
             ),
             params![
-                e.id.as_str(),
-                e.card_id.as_str(),
+                e.id,
+                e.card_id,
                 e.event_type.as_str(),
                 e.from_status.as_ref().map(KnowledgeStatus::as_str),
                 e.to_status.as_ref().map(KnowledgeStatus::as_str),
-                e.reason.as_str(),
-                e.actor.as_deref(),
+                e.reason,
+                e.actor,
                 encode_opt_json(e.metadata.as_ref())?,
-                e.created_at.as_str(),
+                e.created_at,
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn knowledge_events(&self, card_id: &str) -> Result<Vec<KnowledgeCardEvent>, DbError> {
@@ -942,29 +884,28 @@ impl Database {
             next: None,
         };
         for (drawer_id, content, row_idx) in rows {
-            let Ok(idx) = u32::try_from(row_idx) else {
+            let Ok(chunk_index) = u32::try_from(row_idx) else {
                 continue;
             };
-            let chunk = NeighborChunk {
+            let slot = if row_idx == prev_i {
+                &mut neighbors.prev
+            } else {
+                &mut neighbors.next
+            };
+            slot.get_or_insert(NeighborChunk {
                 drawer_id,
                 content,
-                chunk_index: idx,
-            };
-            if row_idx == prev_i && neighbors.prev.is_none() {
-                neighbors.prev = Some(chunk);
-            } else if row_idx == next_i && neighbors.next.is_none() {
-                neighbors.next = Some(chunk);
-            }
+                chunk_index,
+            });
         }
         Ok(neighbors)
     }
 
     pub fn soft_delete_drawer(&self, drawer_id: &str) -> Result<bool, DbError> {
-        let affected = self.conn.execute(
+        self.exec_changed(
             "UPDATE drawers SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![current_timestamp(), drawer_id],
-        )?;
-        Ok(affected > 0)
+        )
     }
 
     pub fn purge_deleted(&self, before: Option<&str>) -> Result<u64, DbError> {
@@ -979,15 +920,8 @@ impl Database {
         let vecs = self.table_exists("drawer_vectors")?;
         self.with_immediate_transaction(|db| {
             for id in &ids {
-                if vecs {
-                    db.conn
-                        .execute("DELETE FROM drawer_vectors WHERE id = ?1", [id])?;
-                }
-                db.conn.execute(
-                    "UPDATE triples SET source_drawer = NULL WHERE source_drawer = ?1",
-                    [id],
-                )?;
-                db.conn.execute("DELETE FROM drawers WHERE id = ?1", [id])?;
+                db.delete_drawer_refs(id, vecs)?;
+                db.exec("DELETE FROM drawers WHERE id = ?1", [id])?;
             }
             Ok(ids.len() as u64)
         })
@@ -1001,7 +935,7 @@ impl Database {
     }
 
     pub fn insert_triple(&self, t: &Triple) -> Result<(), DbError> {
-        self.conn.execute(
+        self.exec_ok(
             &format!(
                 "INSERT OR REPLACE INTO triples ({TRIPLE_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"
             ),
@@ -1015,8 +949,7 @@ impl Database {
                 t.confidence,
                 t.source_drawer
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn query_triples(
@@ -1046,11 +979,10 @@ impl Database {
     pub fn invalidate_triple_at(&self, triple_id: &str, valid_to: &str) -> Result<bool, DbError> {
         let secs = parse_unix_timestamp_secs(valid_to.trim())
             .ok_or_else(|| DbError::InvalidTimestamp(valid_to.to_string()))?;
-        let affected = self.conn.execute(
+        self.exec_changed(
             "UPDATE triples SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
             params![secs.to_string(), triple_id],
-        )?;
-        Ok(affected > 0)
+        )
     }
 
     pub fn invalidate_triple(&self, triple_id: &str) -> Result<bool, DbError> {
@@ -1073,10 +1005,12 @@ impl Database {
     }
 
     pub fn triple_stats(&self) -> Result<TripleStats, DbError> {
-        let total = self.triple_count()?;
-        let active: i64 =
-            self.query_scalar("SELECT COUNT(*) FROM triples WHERE valid_to IS NULL", [])?;
-        let entities: i64 = self.query_scalar(
+        let (total, active): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN valid_to IS NULL THEN 1 ELSE 0 END), 0) FROM triples",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let entities = self.query_scalar(
             "SELECT COUNT(DISTINCT e) FROM (SELECT subject AS e FROM triples UNION SELECT object AS e FROM triples)",
             [],
         )?;
@@ -1101,12 +1035,13 @@ impl Database {
              GROUP BY room HAVING COUNT(DISTINCT wing) > 1 ORDER BY room",
             [],
             |r| {
-                let wings = r
-                    .get::<_, String>(1)?
-                    .split(',')
-                    .map(ToOwned::to_owned)
-                    .collect();
-                Ok((r.get(0)?, wings))
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?
+                        .split(',')
+                        .map(str::to_owned)
+                        .collect(),
+                ))
             },
         )
     }
@@ -1130,8 +1065,7 @@ impl Database {
             return Err(DbError::InvalidTunnel("self-link is not allowed".into()));
         }
         let id = build_tunnel_id(&left, &right);
-        let created_by = created_by.map(str::trim).filter(|v| !v.is_empty());
-        self.conn.execute(
+        self.exec(
             &format!(
                 "INSERT INTO tunnels ({TUNNEL_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL) \
                  ON CONFLICT(id) DO UPDATE SET \
@@ -1140,7 +1074,7 @@ impl Database {
                  created_by = CASE WHEN tunnels.deleted_at IS NOT NULL THEN excluded.created_by ELSE tunnels.created_by END, \
                  deleted_at = NULL"
             ),
-            params![id, left.wing, left.room, right.wing, right.room, label, current_timestamp(), created_by],
+            params![id, left.wing, left.room, right.wing, right.room, label, current_timestamp(), trim_opt(created_by)],
         )?;
         self.query_opt(
             &format!("SELECT {TUNNEL_COLS} FROM tunnels WHERE id = ?1 AND deleted_at IS NULL"),
@@ -1154,24 +1088,22 @@ impl Database {
         &self,
         wing: Option<&str>,
     ) -> Result<Vec<ExplicitTunnel>, DbError> {
-        let wing = wing.map(str::trim).filter(|v| !v.is_empty());
         self.query_all(
             &format!(
                 "SELECT {TUNNEL_COLS} FROM tunnels WHERE deleted_at IS NULL \
                  AND (?1 IS NULL OR left_wing = ?1 OR right_wing = ?1) \
                  ORDER BY left_wing, left_room, right_wing, right_room, id"
             ),
-            [wing],
+            [trim_opt(wing)],
             explicit_tunnel_from_row,
         )
     }
 
     pub fn delete_explicit_tunnel(&self, tunnel_id: &str) -> Result<bool, DbError> {
-        let affected = self.conn.execute(
+        self.exec_changed(
             "UPDATE tunnels SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![current_timestamp(), tunnel_id],
-        )?;
-        Ok(affected > 0)
+        )
     }
 
     pub fn follow_explicit_tunnels(
@@ -1187,34 +1119,30 @@ impl Database {
         let mut visited = BTreeSet::from([from.clone()]);
         let mut queue = VecDeque::from([(from, 0_u8)]);
         let mut results = Vec::new();
-
         while let Some((current, hop)) = queue.pop_front() {
             if hop >= max_hops {
                 continue;
             }
-            for tunnel in &tunnels {
-                let neighbor = if tunnel.left == current {
-                    &tunnel.right
-                } else if tunnel.right == current {
-                    &tunnel.left
+            for t in &tunnels {
+                let next = if t.left == current {
+                    &t.right
+                } else if t.right == current {
+                    &t.left
                 } else {
                     continue;
                 };
-                if visited.insert(neighbor.clone()) {
+                if visited.insert(next.clone()) {
                     results.push(TunnelFollowResult {
-                        endpoint: neighbor.clone(),
-                        via_tunnel_id: tunnel.id.clone(),
+                        endpoint: next.clone(),
+                        via_tunnel_id: t.id.clone(),
                         hop: hop + 1,
                     });
-                    queue.push_back((neighbor.clone(), hop + 1));
+                    queue.push_back((next.clone(), hop + 1));
                 }
             }
         }
         results.sort_by(|a, b| {
-            a.hop
-                .cmp(&b.hop)
-                .then_with(|| a.endpoint.cmp(&b.endpoint))
-                .then_with(|| a.via_tunnel_id.cmp(&b.via_tunnel_id))
+            (a.hop, &a.endpoint, &a.via_tunnel_id).cmp(&(b.hop, &b.endpoint, &b.via_tunnel_id))
         });
         Ok(results)
     }
@@ -1277,18 +1205,28 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-fn apply_migration_atomic(conn: &Connection, version: u32, sql: &str) -> Result<(), DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let res = (|| -> Result<(), DbError> {
-        conn.execute_batch(sql)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {version};"))?;
-        conn.execute_batch("COMMIT;")?;
-        Ok(())
-    })();
+fn run_in_txn<T, E: From<DbError>>(
+    conn: &Connection,
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(DbError::from)?;
+    let res = f().and_then(|v| {
+        conn.execute_batch("COMMIT;").map_err(DbError::from)?;
+        Ok(v)
+    });
     if res.is_err() {
         let _ = conn.execute_batch("ROLLBACK;");
     }
     res
+}
+
+fn apply_migration_atomic(conn: &Connection, version: u32, sql: &str) -> Result<(), DbError> {
+    run_in_txn(conn, || {
+        conn.execute_batch(sql)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+        Ok(())
+    })
 }
 
 fn read_user_version(conn: &Connection) -> Result<u32, DbError> {
@@ -1302,12 +1240,7 @@ fn normalize_tunnel_endpoint(ep: &TunnelEndpoint) -> Result<TunnelEndpoint, DbEr
     }
     Ok(TunnelEndpoint {
         wing: wing.to_string(),
-        room: ep
-            .room
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(ToOwned::to_owned),
+        room: trim_opt(ep.room.as_deref()).map(str::to_owned),
     })
 }
 
@@ -1453,10 +1386,10 @@ fn runtime_adoption_event_from_row(r: &Row<'_>) -> Result<RuntimeAdoptionEvent, 
 
 fn drawer_from_row(r: &Row<'_>) -> Result<Drawer, DbError> {
     let source_raw: String = r.get(5)?;
-    let source_type = SourceType::parse(&source_raw)
-        .ok_or_else(|| DbError::InvalidSourceType(source_raw.clone()))?;
-    let domain: MemoryDomain = col_enum(r, 11, "domain")?;
-    let anchor_kind: AnchorKind = col_enum(r, 13, "anchor_kind")?;
+    let source_type =
+        SourceType::parse(&source_raw).ok_or_else(|| DbError::InvalidSourceType(source_raw))?;
+    let (domain, anchor_kind): (MemoryDomain, AnchorKind) =
+        (col_enum(r, 11, "domain")?, col_enum(r, 13, "anchor_kind")?);
     validate_anchor(&domain, &anchor_kind)?;
     Ok(Drawer {
         id: r.get(0)?,
@@ -1486,20 +1419,6 @@ fn drawer_from_row(r: &Row<'_>) -> Result<Drawer, DbError> {
         scope_constraints: r.get(24)?,
         trigger_hints: col_opt_json(r, 25)?,
     })
-}
-
-fn parse_keywords(raw: Option<&str>) -> Result<Vec<String>, DbError> {
-    let Some(raw) = raw else {
-        return Ok(Vec::new());
-    };
-    let val: Value = serde_json::from_str(raw)?;
-    Ok(val
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(ToOwned::to_owned)
-        .collect())
 }
 
 const MIGRATIONS: &[(u32, &str)] = &[

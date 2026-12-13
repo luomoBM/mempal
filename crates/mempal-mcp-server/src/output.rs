@@ -21,24 +21,20 @@ pub(crate) struct Render {
     pub(crate) verbose: bool,
 }
 
-impl Render {
-    const PLAIN: Self = Self {
-        shape: PayloadShape::Generic,
-        verbose: true,
-    };
-}
-
-/// Single-payload tool result. `.0` is always the full typed value, so
-/// `*_json_for_test` helpers keep returning the typed DTO.
+/// Single-payload tool result (`.0` is the typed value for `*_json_for_test`).
 pub struct McpOut<T>(pub T, pub(crate) Render);
 
 impl<T> McpOut<T> {
-    /// Emit the value exactly as serialized, with no pruning.
     pub fn plain(value: T) -> Self {
-        Self(value, Render::PLAIN)
+        Self(
+            value,
+            Render {
+                shape: PayloadShape::Generic,
+                verbose: true,
+            },
+        )
     }
 
-    /// Emit the value through the P119 renderer for `shape`.
     pub(crate) fn rendered(value: T, shape: PayloadShape, verbose: Option<bool>) -> Self {
         Self(
             value,
@@ -51,34 +47,28 @@ impl<T> McpOut<T> {
 }
 
 impl<T: Serialize> McpOut<T> {
-    /// Type-erase into a JSON value while keeping the render settings.
     pub(crate) fn into_value(self) -> Result<McpOut<Value>, rmcp::ErrorData> {
-        let value = to_json_value(&self.0).map_err(|error| {
-            rmcp::ErrorData::internal_error(format!("failed to serialize response: {error}"), None)
+        let value = to_json_value(&self.0).map_err(|e| {
+            rmcp::ErrorData::internal_error(format!("failed to serialize response: {e}"), None)
         })?;
         Ok(McpOut(value, self.1))
     }
 
-    /// Final wire text for this result.
     pub fn to_wire_text(&self) -> String {
         let rendered = if self.1.verbose {
             serde_json::to_string(&self.0)
         } else {
-            to_json_value(&self.0).and_then(|value| {
-                serde_json::to_string(&render_payload(value, self.1.shape, false))
-            })
+            to_json_value(&self.0)
+                .and_then(|v| serde_json::to_string(&render_payload(v, self.1.shape, false)))
         };
-        rendered.unwrap_or_else(|error| {
-            serde_json::json!({ "error": format!("failed to serialize response: {error}") })
-                .to_string()
+        rendered.unwrap_or_else(|e| {
+            serde_json::json!({ "error": format!("failed to serialize response: {e}") }).to_string()
         })
     }
 }
 
-/// Serialize through text so `f32` fields keep their short decimal form
-/// (`serde_json::to_value` would widen them to 17-digit `f64` values).
-fn to_json_value<T: Serialize>(value: &T) -> serde_json::Result<Value> {
-    // Round-trip through JSON text to preserve short f32 decimals instead of widening to f64.
+/// Round-trip through JSON text so `f32` fields keep short decimals instead of widening to `f64`.
+pub(crate) fn to_json_value<T: Serialize>(value: &T) -> serde_json::Result<Value> {
     serde_json::from_str(&serde_json::to_string(value)?)
 }
 
@@ -98,12 +88,8 @@ pub(crate) fn compress_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
     router
 }
 
-/// Generic, semantics-preserving schema compression.
-///
-/// Removes `$schema`, `title`, `default: null` and integer `format` values,
-/// collapses `type: [X, "null"]` and `anyOf: [S, {type: null}]`, and recurses
-/// into `properties`, `items`, `$defs`/`definitions`, `oneOf`, `anyOf`, `allOf`.
-/// `required` and enum value sets are never touched.
+/// Generic, semantics-preserving schema compression: drops `$schema`, `title`,
+/// `default: null`, and integer `format` noise, and collapses nullable `type`/`anyOf`.
 pub(crate) fn compress_schema_object(schema: &mut JsonObject) {
     collapse_nullable_any_of(schema);
     schema.remove("$schema");
@@ -114,7 +100,7 @@ pub(crate) fn compress_schema_object(schema: &mut JsonObject) {
     if schema
         .get("format")
         .and_then(Value::as_str)
-        .is_some_and(is_integer_format)
+        .is_some_and(|f| f.starts_with("int") || f.starts_with("uint"))
     {
         schema.remove("format");
     }
@@ -122,9 +108,7 @@ pub(crate) fn compress_schema_object(schema: &mut JsonObject) {
 
     for key in ["properties", "$defs", "definitions"] {
         if let Some(Value::Object(map)) = schema.get_mut(key) {
-            for child in map.values_mut() {
-                compress_value(child);
-            }
+            map.values_mut().for_each(compress_value);
         }
     }
     for key in ["items", "additionalProperties", "not"] {
@@ -134,9 +118,7 @@ pub(crate) fn compress_schema_object(schema: &mut JsonObject) {
     }
     for key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
         if let Some(Value::Array(children)) = schema.get_mut(key) {
-            for child in children {
-                compress_value(child);
-            }
+            children.iter_mut().for_each(compress_value);
         }
     }
 }
@@ -147,37 +129,31 @@ fn compress_value(value: &mut Value) {
     }
 }
 
-fn is_integer_format(format: &str) -> bool {
-    format.starts_with("int") || format.starts_with("uint")
-}
-
 fn collapse_nullable_type(schema: &mut JsonObject) {
     let Some(Value::Array(types)) = schema.get("type") else {
         return;
     };
-    if !types.iter().any(|item| item.as_str() == Some("null")) {
+    if !types.iter().any(|t| t.as_str() == Some("null")) {
         return;
     }
-    let mut remaining: Vec<Value> = types
+    let mut rest: Vec<Value> = types
         .iter()
-        .filter(|item| item.as_str() != Some("null"))
+        .filter(|t| t.as_str() != Some("null"))
         .cloned()
         .collect();
-    match remaining.len() {
-        0 => {}
-        1 => {
-            schema.insert("type".to_string(), remaining.remove(0));
-        }
-        _ => {
-            schema.insert("type".to_string(), Value::Array(remaining));
-        }
+    if let Some(next) = match rest.len() {
+        0 => None,
+        1 => Some(rest.remove(0)),
+        _ => Some(Value::Array(rest)),
+    } {
+        schema.insert("type".into(), next);
     }
 }
 
 fn is_null_schema(value: &Value) -> bool {
-    value.as_object().is_some_and(|map| {
-        map.len() == 1 && map.get("type").and_then(Value::as_str) == Some("null")
-    })
+    value
+        .as_object()
+        .is_some_and(|m| m.len() == 1 && m.get("type").and_then(Value::as_str) == Some("null"))
 }
 
 fn collapse_nullable_any_of(schema: &mut JsonObject) {
@@ -187,13 +163,12 @@ fn collapse_nullable_any_of(schema: &mut JsonObject) {
     if branches.len() != 2 || !branches.iter().any(is_null_schema) {
         return;
     }
-    let Some(Value::Object(inner)) = branches.iter().find(|item| !is_null_schema(item)).cloned()
-    else {
+    let Some(Value::Object(inner)) = branches.iter().find(|v| !is_null_schema(v)).cloned() else {
         return;
     };
     schema.remove("anyOf");
-    for (key, value) in inner {
-        schema.entry(key).or_insert(value);
+    for (k, v) in inner {
+        schema.entry(k).or_insert(v);
     }
 }
 

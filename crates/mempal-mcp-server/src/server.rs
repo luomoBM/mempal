@@ -40,23 +40,24 @@ use mempal_runtime::search::{
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{ServerCapabilities, ServerInfo},
+    model::{
+        ClientJsonRpcMessage, ClientRequest, ErrorCode, ServerCapabilities, ServerInfo,
+        ServerJsonRpcMessage,
+    },
     tool, tool_handler, tool_router,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::output::{McpOut, compress_router};
+use crate::output::{McpOut, compress_router, to_json_value};
 
 #[path = "compact.rs"]
 pub(crate) mod compact;
 
 use super::tools::{
-    AdminToolRequest, BriefMcpResponse, ContextRequest, CoworkPushResponse, CoworkToolRequest,
-    DeleteResponse, DoctorMcpDto, DoctorResponse, DoctorToolDto, DuplicateWarning, IngestRequest,
-    IngestResponse, PeekPartnerResponse, ProjectsResponse, ResumeRequest, ResumeResponse,
-    ScopeCount, SearchRequest, SearchResponse, SearchResultDto, SessionPeekResponse,
-    StatusResponse,
+    AdminToolRequest, ContextRequest, CoworkPushResponse, CoworkToolRequest, DuplicateWarning,
+    IngestRequest, IngestResponse, ResumeRequest, ResumeResponse, ScopeCount, SearchRequest,
+    SearchResponse, SearchResultDto, StatusResponse,
 };
 
 struct PreInitTolerantTransport<T> {
@@ -64,52 +65,33 @@ struct PreInitTolerantTransport<T> {
     initialized: bool,
 }
 
-impl<T> PreInitTolerantTransport<T> {
-    fn new(inner: T) -> Self {
-        Self {
-            inner,
-            initialized: false,
-        }
-    }
-}
-
-impl<T> rmcp::transport::Transport<rmcp::RoleServer> for PreInitTolerantTransport<T>
-where
-    T: rmcp::transport::Transport<rmcp::RoleServer>,
+impl<T: rmcp::transport::Transport<rmcp::RoleServer>> rmcp::transport::Transport<rmcp::RoleServer>
+    for PreInitTolerantTransport<T>
 {
     type Error = T::Error;
 
     fn send(
         &mut self,
-        item: rmcp::model::ServerJsonRpcMessage,
+        item: ServerJsonRpcMessage,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
         self.inner.send(item)
     }
 
-    async fn receive(&mut self) -> Option<rmcp::model::ClientJsonRpcMessage> {
+    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
         loop {
             let msg = self.inner.receive().await?;
             if !self.initialized
-                && let rmcp::model::ClientJsonRpcMessage::Request(req) = &msg
+                && let ClientJsonRpcMessage::Request(req) = &msg
             {
                 match &req.request {
-                    rmcp::model::ClientRequest::InitializeRequest(_) => {
-                        self.initialized = true;
-                        return Some(msg);
-                    }
-                    rmcp::model::ClientRequest::PingRequest(_) => return Some(msg),
+                    ClientRequest::InitializeRequest(_) => self.initialized = true,
+                    ClientRequest::PingRequest(_) => {}
                     _ => {
-                        let err = ErrorData::new(
-                            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                            "Method not found",
-                            None,
-                        );
+                        let err =
+                            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None);
                         let _ = self
                             .inner
-                            .send(rmcp::model::ServerJsonRpcMessage::error(
-                                err,
-                                req.id.clone(),
-                            ))
+                            .send(ServerJsonRpcMessage::error(err, req.id.clone()))
                             .await;
                         continue;
                     }
@@ -130,8 +112,7 @@ pub struct MempalMcpServer {
     config: Config,
     embedder_factory: Arc<dyn EmbedderFactory>,
     tool_router: ToolRouter<Self>,
-    /// Captured via `initialize` override so `auto` peek/push can infer the partner
-    /// from the calling MCP client's self-reported name.
+    /// Captured via `initialize` override so `auto` peek/push can infer the partner.
     client_name: Arc<Mutex<Option<String>>>,
 }
 
@@ -175,9 +156,10 @@ impl MempalMcpServer {
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
         W: tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
-        let transport = PreInitTolerantTransport::new(
-            rmcp::transport::async_rw::AsyncRwTransport::new_server(read, write),
-        );
+        let transport = PreInitTolerantTransport {
+            inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(read, write),
+            initialized: false,
+        };
         self.serve(transport)
             .await
             .context("failed to initialize MCP stdio transport")
@@ -185,20 +167,26 @@ impl MempalMcpServer {
 
     fn open_db(&self) -> Result<Database, ErrorData> {
         Database::open(&self.db_path)
-            .map_err(|e| ErrorData::internal_error(format!("failed to open database: {e}"), None))
+            .map_err(|e| internal_err(format!("failed to open database: {e}")))
+    }
+
+    fn client_name(&self) -> Option<String> {
+        self.client_name.lock().ok().and_then(|g| g.clone())
     }
 
     async fn embed_one(&self, text: &str) -> Result<Vec<f32>, ErrorData> {
-        let embedder = self.embedder_factory.build().await.map_err(|e| {
-            ErrorData::internal_error(format!("failed to build embedder: {e}"), None)
-        })?;
+        let embedder = self
+            .embedder_factory
+            .build()
+            .await
+            .map_err(|e| internal_err(format!("failed to build embedder: {e}")))?;
         embedder
             .embed(&[text])
             .await
-            .map_err(|e| ErrorData::internal_error(format!("embedding failed: {e}"), None))?
+            .map_err(|e| internal_err(format!("embedding failed: {e}")))?
             .into_iter()
             .next()
-            .ok_or_else(|| ErrorData::internal_error("embedder returned no vector", None))
+            .ok_or_else(|| internal_err("embedder returned no vector"))
     }
 
     pub async fn ingest_json_for_test(&self, value: Value) -> Result<IngestResponse, ErrorData> {
@@ -220,10 +208,18 @@ impl MempalMcpServer {
     }
 }
 
+fn bad_params(msg: impl Into<String>) -> ErrorData {
+    ErrorData::invalid_params(msg.into(), None)
+}
+
+fn internal_err(msg: impl std::fmt::Display) -> ErrorData {
+    ErrorData::internal_error(msg.to_string(), None)
+}
+
 fn parse_params<T: DeserializeOwned>(value: Value) -> Result<Parameters<T>, ErrorData> {
     serde_json::from_value(value)
         .map(Parameters)
-        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))
+        .map_err(|e| bad_params(e.to_string()))
 }
 
 fn trim_to_option(value: Option<&str>) -> Option<&str> {
@@ -231,68 +227,58 @@ fn trim_to_option(value: Option<&str>) -> Option<&str> {
 }
 
 fn resolve_peek_cwd(cwd: Option<String>) -> Result<PathBuf, ErrorData> {
-    match cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+    match trim_to_option(cwd.as_deref()) {
         Some(explicit) => Ok(PathBuf::from(explicit)),
-        None => std::env::current_dir()
-            .map_err(|e| ErrorData::internal_error(format!("cwd unavailable: {e}"), None)),
+        None => std::env::current_dir().map_err(|e| internal_err(format!("cwd unavailable: {e}"))),
     }
 }
 
 fn resolve_context_cwd(cwd: Option<&str>) -> Result<PathBuf, ErrorData> {
     match cwd {
-        Some(value) if !value.trim().is_empty() => Ok(PathBuf::from(value)),
-        Some(_) => Err(ErrorData::invalid_params(
-            "cwd must not be empty when provided",
-            None,
-        )),
-        None => std::env::current_dir().map_err(|e| {
-            ErrorData::internal_error(format!("failed to read current directory: {e}"), None)
-        }),
+        Some(v) if !v.trim().is_empty() => Ok(PathBuf::from(v)),
+        Some(_) => Err(bad_params("cwd must not be empty when provided")),
+        None => std::env::current_dir()
+            .map_err(|e| internal_err(format!("failed to read current directory: {e}"))),
     }
 }
 
 fn parse_session_peek_tool(raw: &str) -> Result<Tool, ErrorData> {
     let tool = raw.trim();
     if tool.eq_ignore_ascii_case("auto") {
-        return Err(ErrorData::invalid_params(
+        return Err(bad_params(
             "session_peek requires a concrete tool value of claude or codex; use mempal_cowork action=peek_partner with tool=auto for partner inference",
-            None,
         ));
     }
     Tool::from_target_str(tool).ok_or_else(|| {
-        ErrorData::invalid_params(
-            format!("unsupported tool `{raw}`: expected claude or codex"),
-            None,
-        )
+        bad_params(format!(
+            "unsupported tool `{raw}`: expected claude or codex"
+        ))
     })
 }
 
 fn derive_evidence_anchor(cwd: Option<&str>) -> Result<DerivedAnchor, ErrorData> {
     let derived = match trim_to_option(cwd) {
         Some(cwd) => anchor::derive_anchor_from_cwd(Some(Path::new(cwd)))
-            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+            .map_err(|e| bad_params(e.to_string()))?,
         None => {
-            let defaults = anchor::bootstrap_defaults(&SourceType::Manual);
+            let d = anchor::bootstrap_defaults(&SourceType::Manual);
             DerivedAnchor {
-                anchor_kind: defaults.anchor_kind,
-                anchor_id: defaults.anchor_id,
-                parent_anchor_id: defaults.parent_anchor_id,
+                anchor_kind: d.anchor_kind,
+                anchor_id: d.anchor_id,
+                parent_anchor_id: d.parent_anchor_id,
             }
         }
     };
     anchor::validate_anchor_domain(&MemoryDomain::Project, &derived.anchor_kind)
-        .map_err(|msg| ErrorData::invalid_params(msg.to_string(), None))?;
+        .map_err(bad_params)?;
     Ok(derived)
 }
 
 fn unknown_action_error(tool: &str, action: &str, valid_actions: &[&str]) -> ErrorData {
-    ErrorData::invalid_params(
-        format!(
-            "{tool}: unknown action `{action}`; valid actions: {}",
-            valid_actions.join(", ")
-        ),
-        None,
-    )
+    bad_params(format!(
+        "{tool}: unknown action `{action}`; valid actions: {}",
+        valid_actions.join(", ")
+    ))
 }
 
 fn require_action_fields(
@@ -307,10 +293,10 @@ fn require_action_fields(
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(ErrorData::invalid_params(
-            format!("{tool} action={action} requires: {}", missing.join(", ")),
-            None,
-        ))
+        Err(bad_params(format!(
+            "{tool} action={action} requires: {}",
+            missing.join(", ")
+        )))
     }
 }
 
@@ -330,15 +316,67 @@ fn run_peek(
         home_override: None,
     })
     .map_err(|e| match e {
-        PeekError::CannotInferPartner | PeekError::SelfPeek => {
-            ErrorData::invalid_params(e.to_string(), None)
-        }
-        PeekError::Io(_) | PeekError::Parse(_) => ErrorData::internal_error(e.to_string(), None),
+        PeekError::CannotInferPartner | PeekError::SelfPeek => bad_params(e.to_string()),
+        PeekError::Io(_) | PeekError::Parse(_) => internal_err(e),
     })
 }
 
+fn peek_output(r: CoworkPeekResponse, is_partner: bool) -> McpOut<Value> {
+    let (tool_key, active_key) = if is_partner {
+        ("partner_tool", "partner_active")
+    } else {
+        ("tool", "active")
+    };
+    McpOut::plain(json!({
+        tool_key: r.partner_tool.as_str(),
+        "session_path": r.session_path,
+        "session_mtime": r.session_mtime,
+        active_key: r.partner_active,
+        "messages": r.messages,
+        "truncated": r.truncated,
+    }))
+}
+
+/// Preserves explicit `card_id: null` and `citations: []` in `verbose=true` mode
+/// (unlike CLI `CognitiveBrief`, which omits them via `skip_serializing_if`).
+fn fill_brief_verbose_defaults(val: &mut Value) {
+    let ensure_card_id = |cit: &mut Value| {
+        if let Some(m) = cit.as_object_mut() {
+            m.entry("card_id").or_insert(Value::Null);
+        }
+    };
+    for key in ["key_facts", "evidence", "cards", "unresolved_items"] {
+        if let Some(items) = val.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(cit) = item.get_mut("citation") {
+                    ensure_card_id(cit);
+                }
+            }
+        }
+    }
+    if let Some(items) = val.get_mut("uncertainty").and_then(Value::as_array_mut) {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(cits) = item
+                .entry("citations")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+            {
+                cits.iter_mut().for_each(ensure_card_id);
+            }
+        }
+    }
+}
+
 fn checked_int<T: TryFrom<U>, U>(value: U, field: &str) -> Result<T, ErrorData> {
-    T::try_from(value).map_err(|_| ErrorData::internal_error(format!("{field} does not fit"), None))
+    T::try_from(value).map_err(|_| internal_err(format!("{field} does not fit")))
+}
+
+fn dry_ingest_out(drawer_id: String) -> McpOut<IngestResponse> {
+    McpOut::plain(IngestResponse {
+        drawer_id,
+        duplicate_warning: None,
+        lock_wait_ms: None,
+    })
 }
 
 #[tool_router(router = tool_router)]
@@ -359,7 +397,7 @@ impl MempalMcpServer {
             request.wing.as_deref(),
             request.room.as_deref(),
         )
-        .map_err(|e| ErrorData::internal_error(format!("routing failed: {e}"), None))?;
+        .map_err(|e| internal_err(format!("routing failed: {e}")))?;
         let results = search_with_vector_options(
             &db,
             &request.query,
@@ -371,8 +409,7 @@ impl MempalMcpServer {
             },
             request.top_k.unwrap_or(10),
         )
-        .map_err(|e| ErrorData::internal_error(format!("search failed: {e}"), None))?;
-
+        .map_err(|e| internal_err(format!("search failed: {e}")))?;
         Ok(McpOut::rendered(
             SearchResponse {
                 results: results
@@ -393,32 +430,26 @@ impl MempalMcpServer {
         &self,
         Parameters(request): Parameters<ContextRequest>,
     ) -> Result<McpOut<Value>, ErrorData> {
-        let mode = trim_to_option(request.mode.as_deref()).unwrap_or("pack");
-        match mode {
+        match trim_to_option(request.mode.as_deref()).unwrap_or("pack") {
             "pack" => self
                 .mempal_context_pack(Parameters(request))
                 .await?
                 .into_value(),
             "brief" => {
-                let verbose = request.verbose;
-                let include_cards = request.include_cards.unwrap_or(true);
+                let (verbose, include_cards) =
+                    (request.verbose, request.include_cards.unwrap_or(true));
                 let pack = self
                     .assemble_mcp_context(request, true, include_cards)
                     .await?;
-                McpOut::rendered(
-                    BriefMcpResponse::from(brief_from_context(pack)),
-                    compact::PayloadShape::Brief,
-                    verbose,
-                )
-                .into_value()
+                let mut val = to_json_value(&brief_from_context(pack))
+                    .map_err(|e| internal_err(format!("failed to serialize response: {e}")))?;
+                fill_brief_verbose_defaults(&mut val);
+                Ok(McpOut::rendered(val, compact::PayloadShape::Brief, verbose))
             }
-            other => Err(ErrorData::invalid_params(
-                format!(
-                    "mempal_context: unknown mode `{other}`; valid modes: {}",
-                    CONTEXT_MODES.join(", ")
-                ),
-                None,
-            )),
+            other => Err(bad_params(format!(
+                "mempal_context: unknown mode `{other}`; valid modes: {}",
+                CONTEXT_MODES.join(", ")
+            ))),
         }
     }
 
@@ -431,28 +462,29 @@ impl MempalMcpServer {
         Parameters(request): Parameters<ResumeRequest>,
     ) -> Result<McpOut<Value>, ErrorData> {
         let db = self.open_db()?;
+        let verbose = request.verbose;
         match trim_to_option(request.query.as_deref()) {
             None => {
-                let projects = list_projects(&db).map_err(db_error)?;
+                let projects = list_projects(&db).map_err(internal_err)?;
                 McpOut::rendered(
-                    ProjectsResponse { projects },
+                    json!({ "projects": projects }),
                     compact::PayloadShape::Generic,
-                    request.verbose,
+                    verbose,
                 )
                 .into_value()
             }
             Some(query) => {
-                let resolution = resume_project(
+                let res = resume_project(
                     &db,
                     query,
                     request.evidence_limit.unwrap_or(5),
                     request.candidate_limit.unwrap_or(5),
                 )
-                .map_err(db_error)?;
+                .map_err(internal_err)?;
                 McpOut::rendered(
-                    ResumeResponse::from(resolution),
+                    ResumeResponse::from(res),
                     compact::PayloadShape::Generic,
-                    request.verbose,
+                    verbose,
                 )
                 .into_value()
             }
@@ -469,6 +501,8 @@ impl MempalMcpServer {
     ) -> Result<McpOut<IngestResponse>, ErrorData> {
         let room = request.room.as_deref();
         let derived_anchor = derive_evidence_anchor(request.cwd.as_deref())?;
+        let dry_run = request.dry_run.unwrap_or(false);
+        let importance = request.importance.unwrap_or(0);
 
         if request.diary_rollup.unwrap_or(false) {
             if request.wing != DIARY_ROLLUP_WING {
@@ -476,37 +510,27 @@ impl MempalMcpServer {
                     wing: request.wing,
                 }));
             }
-            let room = room
-                .filter(|r| !r.trim().is_empty())
+            let room = trim_to_option(room)
                 .ok_or_else(|| ingest_error(IngestError::DiaryRollupMissingRoom))?;
             let day = current_rollup_day_utc();
-            let drawer_id = diary_rollup_drawer_id(room, &day);
-            if request.dry_run.unwrap_or(false) {
-                return Ok(McpOut::plain(IngestResponse {
-                    drawer_id,
-                    duplicate_warning: None,
-                    lock_wait_ms: None,
-                }));
+            if dry_run {
+                return Ok(dry_ingest_out(diary_rollup_drawer_id(room, &day)));
             }
-            let prepared = {
-                let db = self.open_db()?;
-                prepare_diary_rollup(
-                    &db,
-                    &request.content,
-                    DIARY_ROLLUP_WING,
-                    DiaryRollupOptions {
-                        room: Some(room),
-                        day: Some(&day),
-                        dry_run: false,
-                        importance: request.importance.unwrap_or(0),
-                    },
-                )
-                .map_err(ingest_error)?
-            };
+            let prepared = prepare_diary_rollup(
+                &self.open_db()?,
+                &request.content,
+                DIARY_ROLLUP_WING,
+                DiaryRollupOptions {
+                    room: Some(room),
+                    day: Some(&day),
+                    dry_run: false,
+                    importance,
+                },
+            )
+            .map_err(ingest_error)?;
             let vector = self.embed_one(&prepared.content).await?;
-            let db = self.open_db()?;
-            let outcome =
-                commit_prepared_diary_rollup(&db, prepared, &vector).map_err(ingest_error)?;
+            let outcome = commit_prepared_diary_rollup(&self.open_db()?, prepared, &vector)
+                .map_err(ingest_error)?;
             return Ok(McpOut::plain(IngestResponse {
                 drawer_id: outcome.drawer_id,
                 duplicate_warning: None,
@@ -539,13 +563,8 @@ impl MempalMcpServer {
             },
             request.source.as_deref(),
         );
-
-        if request.dry_run.unwrap_or(false) {
-            return Ok(McpOut::plain(IngestResponse {
-                drawer_id,
-                duplicate_warning: None,
-                lock_wait_ms: None,
-            }));
+        if dry_run {
+            return Ok(dry_ingest_out(drawer_id));
         }
 
         let vector = self.embed_one(&request.content).await?;
@@ -553,14 +572,13 @@ impl MempalMcpServer {
         let mempal_home = db
             .path()
             .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let lock_guard = acquire_source_lock(&mempal_home, &drawer_id, Duration::from_secs(5))
-            .map_err(|e| ErrorData::internal_error(format!("ingest lock: {e}"), None))?;
+            .map_err(|e| internal_err(format!("ingest lock: {e}")))?;
         let lock_wait_ms = Some(lock_guard.wait_duration().as_millis() as u64);
         let duplicate_warning = check_semantic_duplicate(&db, &vector);
 
-        if !db.drawer_exists(&drawer_id).map_err(db_error)? {
+        if !db.drawer_exists(&drawer_id).map_err(internal_err)? {
             let source_file = source_file_or_synthetic(&drawer_id, request.source.as_deref());
             let mut drawer = Drawer::new_bootstrap_evidence(
                 mempal_runtime::core::types::BootstrapEvidenceArgs {
@@ -572,7 +590,7 @@ impl MempalMcpServer {
                     source_type: SourceType::Manual,
                     added_at: current_timestamp(),
                     chunk_index: Some(0),
-                    importance: request.importance.unwrap_or(0),
+                    importance,
                 },
             );
             drawer.normalize_version = CURRENT_NORMALIZE_VERSION;
@@ -580,12 +598,12 @@ impl MempalMcpServer {
             drawer.anchor_id = derived_anchor.anchor_id;
             drawer.parent_anchor_id = derived_anchor.parent_anchor_id;
             drawer.provenance = Some(provenance);
-            if db.insert_drawer(&drawer).map_err(db_error)? {
-                db.insert_vector(&drawer_id, &vector).map_err(db_error)?;
+            if db.insert_drawer(&drawer).map_err(internal_err)? {
+                db.insert_vector(&drawer_id, &vector)
+                    .map_err(internal_err)?;
             }
         }
         drop(lock_guard);
-
         Ok(McpOut::plain(IngestResponse {
             drawer_id,
             duplicate_warning,
@@ -599,57 +617,49 @@ impl MempalMcpServer {
     )]
     async fn mempal_cowork(
         &self,
-        Parameters(request): Parameters<CoworkToolRequest>,
+        Parameters(r): Parameters<CoworkToolRequest>,
     ) -> Result<McpOut<Value>, ErrorData> {
-        let action = trim_to_option(Some(request.action.as_str()))
+        let action = trim_to_option(Some(r.action.as_str()))
             .ok_or_else(|| unknown_action_error("mempal_cowork", "", COWORK_ACTIONS))?;
         match action {
             "push" => {
                 require_action_fields(
                     "mempal_cowork",
                     action,
-                    &[
-                        ("content", request.content.is_some()),
-                        ("cwd", request.cwd.is_some()),
-                    ],
+                    &[("content", r.content.is_some()), ("cwd", r.cwd.is_some())],
                 )?;
                 self.mempal_cowork_push(
-                    request.content.unwrap_or_default(),
-                    request.target_tool,
-                    request.cwd.unwrap_or_default(),
+                    r.content.unwrap_or_default(),
+                    r.target_tool,
+                    r.cwd.unwrap_or_default(),
                 )?
                 .into_value()
             }
             "peek_partner" => {
-                require_action_fields(
-                    "mempal_cowork",
-                    action,
-                    &[("tool", request.tool.is_some())],
-                )?;
-                self.mempal_peek_partner(
-                    request.tool.unwrap_or_default(),
-                    request.limit,
-                    request.since,
-                    request.cwd,
-                )?
-                .into_value()
+                require_action_fields("mempal_cowork", action, &[("tool", r.tool.is_some())])?;
+                let raw = r.tool.unwrap_or_default();
+                let tool = Tool::from_str_ci(&raw).ok_or_else(|| {
+                    bad_params(format!("unknown tool `{raw}`: expected claude|codex|auto"))
+                })?;
+                let caller = self.client_name().and_then(|n| Tool::from_str_ci(&n));
+                let resp = run_peek(tool, r.limit, r.since, resolve_peek_cwd(r.cwd)?, caller)?;
+                Ok(peek_output(resp, true))
             }
             "session_peek" => {
                 require_action_fields(
                     "mempal_cowork",
                     action,
-                    &[
-                        ("tool", request.tool.is_some()),
-                        ("cwd", request.cwd.is_some()),
-                    ],
+                    &[("tool", r.tool.is_some()), ("cwd", r.cwd.is_some())],
                 )?;
-                self.mempal_session_peek(
-                    request.tool.unwrap_or_default(),
-                    request.limit,
-                    request.since,
-                    request.cwd.unwrap_or_default(),
-                )?
-                .into_value()
+                let tool = parse_session_peek_tool(&r.tool.unwrap_or_default())?;
+                let cwd = trim_to_option(r.cwd.as_deref())
+                    .map(PathBuf::from)
+                    .ok_or_else(|| bad_params("cwd is required"))?;
+                // Explicit session peek is not partner peek: ignore MCP ClientInfo.
+                Ok(peek_output(
+                    run_peek(tool, r.limit, r.since, cwd, None)?,
+                    false,
+                ))
             }
             other => Err(unknown_action_error("mempal_cowork", other, COWORK_ACTIONS)),
         }
@@ -661,23 +671,34 @@ impl MempalMcpServer {
     )]
     async fn mempal_admin(
         &self,
-        Parameters(request): Parameters<AdminToolRequest>,
+        Parameters(r): Parameters<AdminToolRequest>,
     ) -> Result<McpOut<Value>, ErrorData> {
-        let action = trim_to_option(request.action.as_deref()).unwrap_or("status");
+        let action = trim_to_option(r.action.as_deref()).unwrap_or("status");
         match action {
             "status" => self
-                .mempal_status(request.include_protocol.unwrap_or(false))
+                .mempal_status(r.include_protocol.unwrap_or(false))
                 .await?
                 .into_value(),
-            "doctor" => self.mempal_doctor().into_value(),
+            "doctor" => Ok(self.mempal_doctor()),
             "delete" => {
                 require_action_fields(
                     "mempal_admin",
                     action,
-                    &[("drawer_id", request.drawer_id.is_some())],
+                    &[("drawer_id", r.drawer_id.is_some())],
                 )?;
-                self.mempal_delete(request.drawer_id.unwrap_or_default())?
-                    .into_value()
+                let drawer_id = r.drawer_id.unwrap_or_default();
+                let deleted = self
+                    .open_db()?
+                    .soft_delete_drawer(&drawer_id)
+                    .map_err(internal_err)?;
+                let msg = if deleted {
+                    format!("drawer {drawer_id} soft-deleted")
+                } else {
+                    format!("drawer {drawer_id} not found or already deleted")
+                };
+                Ok(McpOut::plain(
+                    json!({ "drawer_id": drawer_id, "deleted": deleted, "message": msg }),
+                ))
             }
             other => Err(unknown_action_error("mempal_admin", other, ADMIN_ACTIONS)),
         }
@@ -710,10 +731,7 @@ impl MempalMcpServer {
     ) -> Result<ContextPack, ErrorData> {
         let max_items = request.max_items.unwrap_or(12);
         if max_items == 0 {
-            return Err(ErrorData::invalid_params(
-                "max_items must be greater than 0",
-                None,
-            ));
+            return Err(bad_params("max_items must be greater than 0"));
         }
         let cwd = resolve_context_cwd(request.cwd.as_deref())?;
         let query_vector = self.embed_one(&request.query).await?;
@@ -723,7 +741,7 @@ impl MempalMcpServer {
             mempal_runtime::context::ContextRequest {
                 query: request.query,
                 domain: MemoryDomain::Project,
-                field: "*".to_string(),
+                field: "*".into(),
                 cwd,
                 include_evidence,
                 include_cards,
@@ -743,7 +761,7 @@ impl MempalMcpServer {
         let db = self.open_db()?;
         let scopes = db
             .scope_counts()
-            .map_err(db_error)?
+            .map_err(internal_err)?
             .into_iter()
             .map(|(wing, room, drawer_count)| ScopeCount {
                 wing,
@@ -751,34 +769,34 @@ impl MempalMcpServer {
                 drawer_count,
             })
             .collect();
-        let (aaak_spec, memory_protocol) = if include_protocol {
-            (
-                Some(mempal_runtime::aaak::generate_spec()),
-                Some(MEMORY_PROTOCOL.to_string()),
-            )
-        } else {
-            (None, None)
-        };
-
+        let (aaak_spec, memory_protocol) = include_protocol
+            .then(|| {
+                (
+                    mempal_runtime::aaak::generate_spec(),
+                    MEMORY_PROTOCOL.into(),
+                )
+            })
+            .unzip();
         Ok(McpOut::plain(StatusResponse {
-            schema_version: checked_int(db.schema_version().map_err(db_error)?, "schema_version")?,
+            schema_version: checked_int(
+                db.schema_version().map_err(internal_err)?,
+                "schema_version",
+            )?,
             normalize_version_current: checked_int(
                 CURRENT_NORMALIZE_VERSION,
                 "normalize_version_current",
             )?,
-            stale_drawer_count: checked_int(
-                db.stale_drawer_count(CURRENT_NORMALIZE_VERSION)
-                    .map_err(db_error)?,
-                "stale_drawer_count",
-            )?,
-            drawer_count: db.drawer_count().map_err(db_error)?,
-            taxonomy_count: db.taxonomy_count().map_err(db_error)?,
+            stale_drawer_count: db
+                .stale_drawer_count(CURRENT_NORMALIZE_VERSION)
+                .map_err(internal_err)?,
+            drawer_count: db.drawer_count().map_err(internal_err)?,
+            taxonomy_count: db.taxonomy_count().map_err(internal_err)?,
             db_size_bytes: checked_int(
-                db.database_size_bytes().map_err(db_error)?,
+                db.database_size_bytes().map_err(internal_err)?,
                 "db_size_bytes",
             )?,
             diary_rollup_days: checked_int(
-                db.diary_rollup_days().map_err(db_error)?,
+                db.diary_rollup_days().map_err(internal_err)?,
                 "diary_rollup_days",
             )?,
             scopes,
@@ -787,93 +805,25 @@ impl MempalMcpServer {
         }))
     }
 
-    fn mempal_doctor(&self) -> McpOut<DoctorResponse> {
-        let advertised_tools = self.tool_router.list_all();
-        let to_strings = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect();
-        let mcp = DoctorMcpDto {
-            required_tools: REQUIRED_MCP_TOOLS
-                .iter()
-                .map(|name| DoctorToolDto {
-                    name: (*name).to_string(),
-                    advertised: advertised_tools.iter().any(|t| t.name == *name),
-                })
-                .collect(),
-            context_modes: to_strings(CONTEXT_MODES),
-            cowork_actions: to_strings(COWORK_ACTIONS),
-            admin_actions: to_strings(ADMIN_ACTIONS),
-        };
-        McpOut::plain(DoctorResponse::from_report(
-            build_doctor_report(&self.db_path),
-            mcp,
-        ))
-    }
-
-    fn mempal_delete(&self, drawer_id: String) -> Result<McpOut<DeleteResponse>, ErrorData> {
-        let db = self.open_db()?;
-        let deleted = db.soft_delete_drawer(&drawer_id).map_err(db_error)?;
-        let message = if deleted {
-            format!("drawer {drawer_id} soft-deleted")
-        } else {
-            format!("drawer {drawer_id} not found or already deleted")
-        };
-        Ok(McpOut::plain(DeleteResponse {
-            drawer_id,
-            deleted,
-            message,
-        }))
-    }
-
-    fn mempal_peek_partner(
-        &self,
-        raw_tool: String,
-        limit: Option<usize>,
-        since: Option<String>,
-        cwd: Option<String>,
-    ) -> Result<McpOut<PeekPartnerResponse>, ErrorData> {
-        let tool = Tool::from_str_ci(&raw_tool).ok_or_else(|| {
-            ErrorData::invalid_params(
-                format!("unknown tool `{raw_tool}`: expected claude|codex|auto"),
-                None,
-            )
-        })?;
-        let caller_tool = self
-            .client_name
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|n| Tool::from_str_ci(&n));
-        let resp = run_peek(tool, limit, since, resolve_peek_cwd(cwd)?, caller_tool)?;
-        Ok(McpOut::plain(PeekPartnerResponse {
-            partner_tool: resp.partner_tool.as_str().to_string(),
-            session_path: resp.session_path,
-            session_mtime: resp.session_mtime,
-            partner_active: resp.partner_active,
-            messages: resp.messages,
-            truncated: resp.truncated,
-        }))
-    }
-
-    fn mempal_session_peek(
-        &self,
-        raw_tool: String,
-        limit: Option<usize>,
-        since: Option<String>,
-        raw_cwd: String,
-    ) -> Result<McpOut<SessionPeekResponse>, ErrorData> {
-        let tool = parse_session_peek_tool(&raw_tool)?;
-        let cwd = trim_to_option(Some(&raw_cwd))
-            .map(PathBuf::from)
-            .ok_or_else(|| ErrorData::invalid_params("cwd is required", None))?;
-        // Explicit session peek is not partner peek: ignore MCP ClientInfo.
-        let resp = run_peek(tool, limit, since, cwd, None)?;
-        Ok(McpOut::plain(SessionPeekResponse {
-            tool: resp.partner_tool.as_str().to_string(),
-            session_path: resp.session_path,
-            session_mtime: resp.session_mtime,
-            active: resp.partner_active,
-            messages: resp.messages,
-            truncated: resp.truncated,
-        }))
+    fn mempal_doctor(&self) -> McpOut<Value> {
+        let advertised = self.tool_router.list_all();
+        let req_tools: Vec<Value> = REQUIRED_MCP_TOOLS
+            .iter()
+            .map(|&name| json!({ "name": name, "advertised": advertised.iter().any(|t| t.name == name) }))
+            .collect();
+        let mut val = serde_json::to_value(build_doctor_report(&self.db_path)).unwrap_or_default();
+        if let Some(map) = val.as_object_mut() {
+            map.insert(
+                "mcp".into(),
+                json!({
+                    "required_tools": req_tools,
+                    "context_modes": CONTEXT_MODES,
+                    "cowork_actions": COWORK_ACTIONS,
+                    "admin_actions": ADMIN_ACTIONS,
+                }),
+            );
+        }
+        McpOut::plain(val)
     }
 
     fn mempal_cowork_push(
@@ -882,19 +832,14 @@ impl MempalMcpServer {
         target_tool: Option<String>,
         cwd: String,
     ) -> Result<McpOut<CoworkPushResponse>, ErrorData> {
-        let caller_name = self.client_name.lock().ok().and_then(|g| g.clone());
+        let caller_name = self.client_name();
         let caller_tool = caller_name.as_deref().and_then(Tool::from_target_str);
         let target = match trim_to_option(target_tool.as_deref()) {
-            Some(name) => Tool::from_target_str(name).ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("unknown target_tool `{name}`: expected claude|codex"),
-                    None,
-                )
-            })?,
+            Some(name) => Tool::from_target_str(name)
+                .ok_or_else(|| bad_params(format!("unknown target_tool `{name}`: expected claude|codex")))?,
             None => caller_tool.and_then(Tool::partner).ok_or_else(|| {
-                ErrorData::invalid_params(
+                bad_params(
                     "cannot infer partner from MCP client info; pass explicit target_tool (\"claude\" or \"codex\")",
-                    None,
                 )
             })?,
         };
@@ -913,13 +858,12 @@ impl MempalMcpServer {
             | inbox::InboxError::InvalidTarget(_)
             | inbox::InboxError::MessageTooLarge(_)
             | inbox::InboxError::InvalidCwd(_)
-            | inbox::InboxError::InboxFull { .. } => ErrorData::invalid_params(e.to_string(), None),
-            _ => ErrorData::internal_error(e.to_string(), None),
+            | inbox::InboxError::InboxFull { .. } => bad_params(e.to_string()),
+            _ => internal_err(e),
         })?;
-
         Ok(McpOut::plain(CoworkPushResponse {
-            target_tool: target.dir_name().to_string(),
-            inbox_path: outcome.inbox_path.to_string_lossy().to_string(),
+            target_tool: target.dir_name().into(),
+            inbox_path: outcome.inbox_path.to_string_lossy().into_owned(),
             pushed_at,
             inbox_size_after: outcome.inbox_size_after,
             message_id: outcome.message_id,
@@ -950,44 +894,32 @@ impl ServerHandler for MempalMcpServer {
     }
 }
 
-fn db_error(error: impl std::fmt::Display) -> ErrorData {
-    ErrorData::internal_error(format!("{error}"), None)
-}
-
 fn ingest_error(error: IngestError) -> ErrorData {
     match error {
         IngestError::DiaryRollupWrongWing { .. }
         | IngestError::DiaryRollupMissingRoom
-        | IngestError::DailyRollupFull { .. } => ErrorData::invalid_params(error.to_string(), None),
-        _ => ErrorData::internal_error(error.to_string(), None),
+        | IngestError::DailyRollupFull { .. } => bad_params(error.to_string()),
+        _ => internal_err(error),
     }
 }
 
 fn context_error(error: ContextError) -> ErrorData {
     match error {
-        ContextError::DeriveAnchor(_) => ErrorData::invalid_params(error.to_string(), None),
-        ContextError::EmbedQuery(_)
-        | ContextError::MissingQueryVector
-        | ContextError::Search(_)
-        | ContextError::LoadDrawer(_)
-        | ContextError::LoadCard(_) => {
-            ErrorData::internal_error(format!("context assembly failed: {error}"), None)
-        }
+        ContextError::DeriveAnchor(_) => bad_params(error.to_string()),
+        _ => internal_err(format!("context assembly failed: {error}")),
     }
 }
-
-const DEDUP_THRESHOLD: f32 = 0.85;
 
 fn check_semantic_duplicate(db: &Database, vector: &[f32]) -> Option<DuplicateWarning> {
     let route = RouteDecision {
         wing: None,
         room: None,
         confidence: 0.0,
-        reason: "dedup check".to_string(),
+        reason: "dedup check".into(),
     };
     let results = search_by_vector(db, vector, route, 1).ok()?;
     let top = results.first()?;
-    (top.similarity >= DEDUP_THRESHOLD).then(|| DuplicateWarning {
+    (top.similarity >= 0.85).then(|| DuplicateWarning {
         similar_drawer_id: top.drawer_id.clone(),
         similarity: top.similarity,
         preview: top.content.chars().take(100).collect(),

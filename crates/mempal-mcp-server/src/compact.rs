@@ -4,33 +4,15 @@
 //! their full field set; only the wire text is pruned. `verbose = true` returns
 //! the value untouched (the exact pre-P119 field set).
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Which tool-specific rules apply on top of the generic pruning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PayloadShape {
-    /// Generic nested pruning only (context, resume, everything else).
     Generic,
-    /// `mempal_search`: drop `topics`, hoist `route`, round `similarity`.
     Search,
-    /// `mempal_context mode=brief`: drop `summary.*_count`.
     Brief,
 }
-
-/// Keys that are citation anchors and must survive pruning even when empty.
-const ALWAYS_PROTECTED_KEYS: [&str; 2] = ["drawer_id", "source_file"];
-
-fn is_protected_citation(key: &str, child: &Value) -> bool {
-    ALWAYS_PROTECTED_KEYS.contains(&key) || (key == "card_id" && !child.is_null())
-}
-
-const BRIEF_SUMMARY_COUNT_KEYS: [&str; 5] = [
-    "key_fact_count",
-    "evidence_count",
-    "card_count",
-    "unresolved_count",
-    "uncertainty_count",
-];
 
 /// Render a serialized payload for the wire.
 pub(crate) fn render_payload(mut value: Value, shape: PayloadShape, verbose: bool) -> Value {
@@ -40,9 +22,21 @@ pub(crate) fn render_payload(mut value: Value, shape: PayloadShape, verbose: boo
     match shape {
         PayloadShape::Generic => {}
         PayloadShape::Search => shape_search(&mut value),
-        PayloadShape::Brief => shape_brief(&mut value),
+        PayloadShape::Brief => {
+            if let Some(summary) = value.get_mut("summary").and_then(Value::as_object_mut) {
+                for key in [
+                    "key_fact_count",
+                    "evidence_count",
+                    "card_count",
+                    "unresolved_count",
+                    "uncertainty_count",
+                ] {
+                    summary.remove(key);
+                }
+            }
+        }
     }
-    prune_top_level(&mut value);
+    prune(&mut value, true);
     value
 }
 
@@ -51,19 +45,15 @@ fn shape_search(value: &mut Value) {
         return;
     };
     let mut hoisted: Option<Value> = None;
-    if let Some(Value::Array(hits)) = root.get_mut("results") {
-        for hit in hits.iter_mut() {
-            let Some(hit) = hit.as_object_mut() else {
-                continue;
-            };
+    if let Some(hits) = root.get_mut("results").and_then(Value::as_array_mut) {
+        for hit in hits.iter_mut().filter_map(Value::as_object_mut) {
             hit.remove("topics");
-            if let Some(similarity) = hit.get("similarity").and_then(Value::as_f64)
-                && let Some(rounded) =
-                    serde_json::Number::from_f64((similarity * 1000.0).round() / 1000.0)
+            if let Some(sim) = hit.get("similarity").and_then(Value::as_f64)
+                && let Some(n) = serde_json::Number::from_f64((sim * 1000.0).round() / 1000.0)
             {
-                hit.insert("similarity".to_string(), Value::Number(rounded));
+                hit.insert("similarity".into(), Value::Number(n));
             }
-            if let Some(route) = hit.get("route").filter(|route| !route.is_null()) {
+            if let Some(route) = hit.get("route").filter(|r| !r.is_null()) {
                 match &hoisted {
                     None => hoisted = Some(route.clone()),
                     Some(first) if first == route => {}
@@ -73,59 +63,29 @@ fn shape_search(value: &mut Value) {
             }
         }
     }
-    if let Some(route) = hoisted
-        && !root.contains_key("route")
-    {
-        root.insert("route".to_string(), route);
+    if let Some(route) = hoisted {
+        root.entry("route").or_insert(route);
     }
 }
 
-fn shape_brief(value: &mut Value) {
-    if let Some(Value::Object(summary)) = value.get_mut("summary") {
-        for key in BRIEF_SUMMARY_COUNT_KEYS {
-            summary.remove(key);
-        }
-    }
-}
-
-/// Prune nested null / empty array / empty object fields, keeping every
-/// top-level key so an empty `results: []` still reads as "nothing found".
-fn prune_top_level(value: &mut Value) {
+/// Prune nested null / empty array / empty object fields while keeping top-level keys
+/// and citation anchors (`drawer_id`, `source_file`, non-null `card_id`).
+fn prune(value: &mut Value, keep_root: bool) {
     match value {
         Value::Object(map) => {
-            for child in map.values_mut() {
-                prune_nested(child);
+            map.values_mut().for_each(|v| prune(v, false));
+            if !keep_root {
+                map.retain(|k, v| {
+                    matches!(k.as_str(), "drawer_id" | "source_file")
+                        || (k == "card_id" && !v.is_null())
+                        || !matches!(v, Value::Null)
+                            && !matches!(v, Value::Array(a) if a.is_empty())
+                            && !matches!(v, Value::Object(o) if o.is_empty())
+                });
             }
         }
-        other => prune_nested(other),
-    }
-}
-
-fn prune_nested(value: &mut Value) {
-    match value {
-        Value::Object(map) => prune_map(map),
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                prune_nested(item);
-            }
-        }
+        Value::Array(items) => items.iter_mut().for_each(|v| prune(v, false)),
         _ => {}
-    }
-}
-
-fn prune_map(map: &mut Map<String, Value>) {
-    for child in map.values_mut() {
-        prune_nested(child);
-    }
-    map.retain(|key, child| is_protected_citation(key, child) || !is_empty_value(child));
-}
-
-fn is_empty_value(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Array(items) => items.is_empty(),
-        Value::Object(map) => map.is_empty(),
-        _ => false,
     }
 }
 

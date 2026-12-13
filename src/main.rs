@@ -31,6 +31,7 @@ use mempal::{
             RuntimeAdoptionCaptureInput, RuntimeAdoptionCaptureReport,
             RuntimeAdoptionCheckedRecordReport, RuntimeAdoptionRecordPlanInput,
             RuntimeAdoptionRecordQualityReport, RuntimeAdoptionReviewFilters,
+            RuntimeAdoptionSignalCounts,
         },
         protocol::{DEFAULT_IDENTITY_HINT, MEMORY_PROTOCOL},
         types::{
@@ -57,7 +58,7 @@ use mempal::{
     embed::{ConfiguredEmbedderFactory, Embedder, EmbedderFactory},
     field_taxonomy::field_taxonomy,
     ingest::{
-        IngestOptions, IngestStats, ingest_dir_with_options, ingest_file_with_options,
+        IngestOptions, ingest_dir_with_options, ingest_file_with_options,
         normalize::CURRENT_NORMALIZE_VERSION,
         reindex::{ReindexMode, ReindexOptions, reindex_sources},
     },
@@ -85,6 +86,15 @@ use sha2::{Digest, Sha256};
 
 const CARD_FMT_ERR: &str = "unsupported knowledge-card format";
 const UNKNOWN_FMT_ERR: &str = "unknown format";
+
+macro_rules! map_fields {
+    ($src:expr => $dst:ident { $($f:ident),* $(,)?; $($k:ident : $v:expr),* $(,)? }) => {
+        $dst { $($f: $src.$f,)* $($k: $v,)* }
+    };
+    ($src:expr => $dst:ident { $($f:ident),* $(,)? }) => {
+        $dst { $($f: $src.$f,)* }
+    };
+}
 
 // Generates `#[derive(Args)]` structs with compact group shorthands while emitting exact clap attributes & arg IDs.
 macro_rules! cli_args_fields {
@@ -364,37 +374,33 @@ impl AdoptionTrackArgs {
         let track: RuntimeAdoptionTrack = parse_enum("runtime adoption track", &self.track)?;
         let signal: RuntimeAdoptionSignal = parse_enum("runtime adoption signal", &self.signal)?;
         let m = self.meta;
-        let input = RuntimeAdoptionRecordPlanInput {
-            id: m.id,
+        let metadata = parse_meta_json(m.metadata_json.as_deref())?;
+        let input = map_fields!(m => RuntimeAdoptionRecordPlanInput {
+            id, query, context_hash, card_id, evaluator_id, research_report_id, note;
             track: track.as_str().into(),
             signal: signal.as_str().into(),
             feature: self.feature,
-            query: m.query,
-            context_hash: m.context_hash,
-            card_id: m.card_id,
-            evaluator_id: m.evaluator_id,
-            research_report_id: m.research_report_id,
-            note: m.note,
-            metadata: parse_meta_json(m.metadata_json.as_deref())?,
-        };
+            metadata: metadata,
+        });
         Ok((track, signal, input, m.format))
     }
 }
 
 // --- Output & Parsing Helpers ---
 
-fn check_fmt(format: &str, label: &str) -> Result<()> {
-    if !matches!(format, "plain" | "json") {
-        bail!("unsupported {label} format: {format}");
+fn check_fmt_raw(fmt: &str, err: &str) -> Result<()> {
+    if !matches!(fmt, "plain" | "json") {
+        bail!("{err}: {fmt}");
     }
     Ok(())
 }
 
+fn check_fmt(format: &str, label: &str) -> Result<()> {
+    check_fmt_raw(format, &format!("unsupported {label} format"))
+}
+
 fn check_u(format: &str) -> Result<()> {
-    if !matches!(format, "plain" | "json") {
-        bail!("{UNKNOWN_FMT_ERR}: {format}");
-    }
-    Ok(())
+    check_fmt_raw(format, UNKNOWN_FMT_ERR)
 }
 
 fn emit_raw<T: Serialize + ?Sized>(
@@ -436,11 +442,35 @@ fn emit_card<T: Serialize + ?Sized>(v: &T, fmt: &str, plain: impl FnOnce(&T)) ->
     emit_raw(v, fmt, CARD_FMT_ERR, plain)
 }
 
-fn json_path<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
-    for seg in path.split('.') {
-        v = v.get(seg)?;
+fn opt_ln(prefix: &str, v: Option<&str>) {
+    if let Some(s) = v {
+        println!("{prefix}{s}");
     }
-    Some(v)
+}
+
+fn print_headed<T>(header: &str, items: &[T], mut f: impl FnMut(&T)) {
+    if !items.is_empty() {
+        println!("{header}");
+        items.iter().for_each(&mut f);
+    }
+}
+
+fn print_list<T>(items: &[T], empty: &str, mut f: impl FnMut(&T)) {
+    if items.is_empty() {
+        println!("{empty}");
+    } else {
+        items.iter().for_each(&mut f);
+    }
+}
+
+fn read_stdin() -> Result<String> {
+    let mut buf = String::new();
+    std::io::stdin().read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(v, |cur, seg| cur.get(seg))
 }
 
 fn scalar_str(v: &Value) -> Option<String> {
@@ -466,16 +496,13 @@ fn join_arr(root: &Value, path: &str, sep: &str) -> String {
 
 fn kv_one(root: &Value, tok: &str) -> Option<String> {
     if let Some(lit) = tok.strip_prefix('!') {
-        Some(lit.into())
-    } else if let Some((k, p)) = tok.split_once("?!") {
-        json_path(root, p)
-            .and_then(scalar_str)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("{k}={s}"))
+        return Some(lit.into());
+    }
+    let val = |p| json_path(root, p).and_then(scalar_str);
+    if let Some((k, p)) = tok.split_once("?!") {
+        val(p).filter(|s| !s.is_empty()).map(|s| format!("{k}={s}"))
     } else if let Some((k, p)) = tok.split_once('?') {
-        json_path(root, p)
-            .and_then(scalar_str)
-            .map(|s| format!("{k}={s}"))
+        val(p).map(|s| format!("{k}={s}"))
     } else if let Some((k, p)) = tok.split_once('#') {
         let n = json_path(root, p)
             .and_then(Value::as_array)
@@ -489,26 +516,24 @@ fn kv_one(root: &Value, tok: &str) -> Option<String> {
         let (k, def) = lhs
             .split_once('=')
             .map_or((lhs, None), |(k, d)| (k, Some(d)));
-        json_path(root, p)
-            .and_then(scalar_str)
+        val(p)
             .or_else(|| def.map(str::to_string))
             .map(|s| format!("{k}={s}"))
     } else {
-        json_path(root, tok)
-            .and_then(scalar_str)
-            .map(|s| format!("{tok}={s}"))
+        val(tok).map(|s| format!("{tok}={s}"))
     }
 }
 
 fn print_kv(root: &Value, spec: &str) {
     for tok in spec.split_whitespace() {
         if let Some(rest) = tok.strip_prefix('^') {
-            let line = rest
-                .split('|')
-                .filter_map(|p| kv_one(root, p))
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!("{line}");
+            println!(
+                "{}",
+                rest.split('|')
+                    .filter_map(|p| kv_one(root, p))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         } else if let Some((p, body)) = tok
             .split_once('[')
             .and_then(|(p, b)| Some((p, b.strip_suffix(']')?)))
@@ -536,11 +561,7 @@ fn print_kv(root: &Value, spec: &str) {
 }
 
 fn emit_kv<T: Serialize>(v: &T, fmt: &str, label: &str, spec: &str) -> Result<()> {
-    emit(v, fmt, label, |val| {
-        if let Ok(jv) = serde_json::to_value(val) {
-            print_kv(&jv, spec);
-        }
-    })
+    emit_kv_then(v, fmt, label, spec, |_, _| {})
 }
 
 fn emit_kv_then<T: Serialize>(
@@ -556,10 +577,6 @@ fn emit_kv_then<T: Serialize>(
             extra(val, &jv);
         }
     })
-}
-
-fn emit_adopt<T: Serialize + ?Sized>(v: &T, fmt: &str, plain: impl FnOnce(&T)) -> Result<()> {
-    emit(v, fmt, "phase3 adoption", plain)
 }
 
 fn emit_adopt_kv<T: Serialize>(v: &T, fmt: &str, spec: &str) -> Result<()> {
@@ -664,17 +681,14 @@ async fn run() -> Result<()> {
         Commands::CoworkChannels(cf) => {
             check_u(&cf.format)?;
             emit_u(&bus::list_channels(&h(), &cf.cwd)?, &cf.format, |cs| {
-                if cs.is_empty() {
-                    println!("no channels registered");
-                }
-                for r in cs {
+                print_list(cs, "no channels registered", |r| {
                     println!(
                         "channel {} agents={} updated_at={}",
                         r.channel,
                         r.agents.join(","),
                         r.updated_at
                     );
-                }
+                });
             })
         }
         Commands::CoworkChannelSend(a) => {
@@ -696,14 +710,10 @@ async fn run() -> Result<()> {
             bus::format_doctor_plain,
         ),
         Commands::CoworkSessionCreate(a) => {
-            let req = CreateSessionRequest {
-                session_id: a.s.session_id,
-                title: a.title,
-                goal: a.goal,
-                agents: a.agent,
-                channels: a.channel,
-                thread_id: a.thread_id,
-            };
+            let req = map_fields!(a => CreateSessionRequest {
+                title, goal, thread_id;
+                session_id: a.s.session_id, agents: a.agent, channels: a.channel,
+            });
             let s = bus::create_session(&h(), &a.s.cwd, req)?;
             println!(
                 "session {} status={} agents={}",
@@ -725,12 +735,10 @@ async fn run() -> Result<()> {
         }
         Commands::CoworkSessionClose(a) => cowork_session_close_command(a),
         Commands::CoworkHandoff(a) => {
-            let f = HandoffFilters {
-                thread_id: a.scope.thread_id,
-                channel: a.scope.channel,
-                session_id: a.scope.session_id,
+            let f = map_fields!(a.scope => HandoffFilters {
+                thread_id, channel, session_id;
                 limit: a.limit,
-            };
+            });
             emit_str(
                 &bus::build_handoff_summary(&h(), &a.scope.cf.cwd, f)?,
                 &a.scope.cf.format,
@@ -768,16 +776,11 @@ async fn run_db_command(cmd: Commands) -> Result<()> {
         Commands::Bench {
             command: BenchCommands::LongMemEval(a),
         } => {
-            let args = LongMemEvalArgs {
-                data_file: a.data_file,
-                mode: a.mode,
-                granularity: a.granularity,
-                limit: a.limit,
-                skip: a.skip,
-                top_k: a.top_k,
-                out: a.out,
-            };
-            longmemeval::run_longmemeval_command(&config, args).await
+            longmemeval::run_longmemeval_command(
+                &config,
+                map_fields!(a => LongMemEvalArgs { data_file, mode, granularity, limit, skip, top_k, out }),
+            )
+            .await
         }
         Commands::Reindex(a) => reindex_command(&db, &config, a).await,
         Commands::Kg { command } => kg_command(&db, command),
@@ -817,20 +820,17 @@ fn doctor_command(format: &str) -> Result<()> {
         rep.warnings
             .push(format!("config could not be loaded; using defaults: {e}"));
     }
-    emit(&rep, format, "doctor", |r| {
-        println!("mempal doctor");
-        if let Ok(jv) = serde_json::to_value(r) {
-            print_kv(
-                &jv,
-                "current_version supported_schema_version db_path:db.path db_exists:db.exists \
-                 db_schema_version=unknown:db.schema_version db_compatible:db.compatible \
-                 db_error?db.error current_exe=unknown:install.current_exe \
-                 path_mempal=not_found:install.path_mempal \
-                 path_matches_current_exe=unknown:install.path_matches_current_exe \
-                 warning@warnings recommendation@recommendations",
-            );
-        }
-    })
+    emit_kv(
+        &rep,
+        format,
+        "doctor",
+        "^!mempal|!doctor current_version supported_schema_version db_path:db.path db_exists:db.exists \
+         db_schema_version=unknown:db.schema_version db_compatible:db.compatible \
+         db_error?db.error current_exe=unknown:install.current_exe \
+         path_mempal=not_found:install.path_mempal \
+         path_matches_current_exe=unknown:install.path_matches_current_exe \
+         warning@warnings recommendation@recommendations",
+    )
 }
 
 const MAINTENANCE_STEPS: &str = "\
@@ -849,20 +849,24 @@ cowork|Explicitly lift a handoff summary into evidence memory when needed.|mempa
 fn maintenance_guided_run_command(format: &str) -> Result<()> {
     check_fmt(format, "maintenance guided-run")?;
     let db_path = expand_home(&Config::load().unwrap_or_default().db_path);
-    let ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let conn = db_path
         .exists()
-        .then(|| rusqlite::Connection::open_with_flags(&db_path, ro).ok())
+        .then(|| {
+            rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .ok()
+        })
         .flatten();
     let count = |t: &str| {
-        let q = |c: &rusqlite::Connection| {
-            c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .ok()
-        };
         conn.as_ref()
-            .and_then(q)
+            .and_then(|c| {
+                c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+            })
             .and_then(|n| u64::try_from(n).ok())
             .unwrap_or(0)
     };
@@ -883,16 +887,17 @@ fn maintenance_guided_run_command(format: &str) -> Result<()> {
         "runtime_adoption_event_count": count("runtime_adoption_events"),
         "card_count": count("knowledge_cards"), "steps": jsteps,
     });
-    emit(&rep, format, "maintenance guided-run", |jv| {
-        println!("Guided Maintenance Run");
-        print_kv(
-            jv,
-            "writes drawer_count runtime_adoption_event_count card_count",
-        );
-        for &(order, phase, purpose, command, writes) in &steps {
-            println!("\n{order}. {phase} ({purpose})\ncommand: {command}\nwrites={writes}");
-        }
-    })
+    emit_kv_then(
+        &rep,
+        format,
+        "maintenance guided-run",
+        "^!Guided|!Maintenance|!Run writes drawer_count runtime_adoption_event_count card_count",
+        |_, _| {
+            for &(order, phase, purpose, command, writes) in &steps {
+                println!("\n{order}. {phase} ({purpose})\ncommand: {command}\nwrites={writes}");
+            }
+        },
+    )
 }
 
 fn release_readiness_command(format: &str) -> Result<()> {
@@ -900,50 +905,49 @@ fn release_readiness_command(format: &str) -> Result<()> {
     let root = env::current_dir()?;
     let toml = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
     let has = |p: &str| root.join(p).is_file();
-    let c = |n: &str, p: bool, d: &str| json!({ "name": n, "passed": p, "detail": d });
-    let cargo_ok = toml.contains("name = \"mempal\"")
-        && toml.contains("version = ")
-        && toml.contains("readme = \"README.md\"");
-    let checks = vec![
-        c(
+    let schema_detail = format!("current supported schema version is {CURRENT_SCHEMA_VERSION}");
+    let specs: [(&str, bool, &str); 6] = [
+        (
             "cargo-metadata",
-            cargo_ok,
+            toml.contains("name = \"mempal\"")
+                && toml.contains("version = ")
+                && toml.contains("readme = \"README.md\""),
             "Cargo.toml includes package name, version, and README metadata",
         ),
-        c(
+        (
             "readme-docs",
             has("README.md") && has("README_zh.md"),
             "README.md and README_zh.md are present",
         ),
-        c(
+        (
             "architecture-invariants",
             has("clippy.toml") && has("tests/architecture_invariants.rs"),
             "Workspace lints (clippy.toml) and tests/architecture_invariants.rs are present",
         ),
-        c(
+        (
             "runbooks",
             has("docs/COWORK-RUNBOOK.md") && has("docs/MAINTENANCE-RUNBOOK.md"),
             "Cowork and maintenance runbooks are present",
         ),
-        c(
+        (
             "doctor",
             true,
             "mempal doctor is available for install/runtime diagnostics",
         ),
-        c(
+        (
             "schema-support",
             CURRENT_SCHEMA_VERSION == 9,
-            &format!("current supported schema version is {CURRENT_SCHEMA_VERSION}"),
+            &schema_detail,
         ),
     ];
-    let warns: Vec<String> = checks
+    let checks: Vec<Value> = specs
         .iter()
-        .filter(|x| x["passed"] == false)
-        .filter_map(|x| {
-            x["name"]
-                .as_str()
-                .map(|n| format!("release check failed: {n}"))
-        })
+        .map(|&(name, passed, detail)| json!({ "name": name, "passed": passed, "detail": detail }))
+        .collect();
+    let warns: Vec<String> = specs
+        .iter()
+        .filter(|x| !x.1)
+        .map(|x| format!("release check failed: {}", x.0))
         .collect();
     let cmds = [
         "mempal doctor --format json",
@@ -955,17 +959,16 @@ fn release_readiness_command(format: &str) -> Result<()> {
         "writes": false, "ready": warns.is_empty(), "supported_schema_version": CURRENT_SCHEMA_VERSION,
         "checks": checks, "warnings": warns, "recommended_commands": cmds,
     });
-    emit(&rep, format, "release-readiness", |jv| {
-        println!("Release Readiness");
-        print_kv(
-            jv,
-            "writes ready supported_schema_version checks[^check:name|passed|detail] warning@warnings",
-        );
-        println!("recommended_commands:");
-        for cmd in cmds {
-            println!("- {cmd}");
-        }
-    })
+    emit_kv_then(
+        &rep,
+        format,
+        "release-readiness",
+        "^!Release|!Readiness writes ready supported_schema_version checks[^check:name|passed|detail] warning@warnings",
+        |_, _| {
+            println!("recommended_commands:");
+            cmds.iter().for_each(|c| println!("- {c}"));
+        },
+    )
 }
 
 // --- Core: init, ingest, search, context, brief, projects, resume, wake-up, reindex ---
@@ -979,14 +982,13 @@ fn init_command(
     let wing = dir
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("default")
-        .to_string();
+        .unwrap_or("default");
     let rooms = detect_rooms_with_options(dir, &filter)?;
     if !dry_run {
         let sql = "INSERT OR IGNORE INTO taxonomy (wing, room, display_name, keywords) VALUES (?1, ?2, ?3, ?4)";
         for room in &rooms {
-            let kw = serde_json::to_string(&[room])?;
-            db.conn().execute(sql, (&wing, room, room, kw.as_str()))?;
+            db.conn()
+                .execute(sql, (wing, room, room, serde_json::to_string(&[room])?))?;
         }
     }
     println!("dry_run={dry_run}\nwing: {wing}");
@@ -994,25 +996,9 @@ fn init_command(
         println!("rooms: none detected");
     } else {
         println!("rooms:");
-        for r in rooms {
-            println!("- {r}");
-        }
+        rooms.iter().for_each(|r| println!("- {r}"));
     }
     Ok(())
-}
-
-async fn ingest_path<E: Embedder + ?Sized>(
-    db: &Database,
-    emb: &E,
-    path: &Path,
-    wing: &str,
-    opts: IngestOptions<'_>,
-) -> mempal::ingest::Result<IngestStats> {
-    if path.is_file() {
-        ingest_file_with_options(db, emb, path, wing, opts).await
-    } else {
-        ingest_dir_with_options(db, emb, path, wing, opts).await
-    }
 }
 
 async fn ingest_command(db: &Database, config: &Config, a: IngestArgs) -> Result<()> {
@@ -1027,18 +1013,20 @@ async fn ingest_command(db: &Database, config: &Config, a: IngestArgs) -> Result
             Some(&a.dir)
         },
         dry_run: a.dry_run,
-        source_file_override: None,
-        replace_existing_source: false,
-        replace_across_rooms: false,
         no_strip_noise: a.no_strip_noise,
         diary_rollup: a.diary_rollup,
-        diary_rollup_day: None,
         project_filter: a.ignore.into_options(),
+        ..Default::default()
     };
-    let s = if a.dry_run {
-        ingest_path(db, &NoopEmbedder, &a.dir, &a.wing, opts).await?
+    let emb: Box<dyn Embedder> = if a.dry_run {
+        Box::new(NoopEmbedder)
     } else {
-        ingest_path(db, &*build_embedder(config).await?, &a.dir, &a.wing, opts).await?
+        build_embedder(config).await?
+    };
+    let s = if a.dir.is_file() {
+        ingest_file_with_options(db, &*emb, &a.dir, &a.wing, opts).await?
+    } else {
+        ingest_dir_with_options(db, &*emb, &a.dir, &a.wing, opts).await?
     };
     append_audit_json(
         db,
@@ -1088,95 +1076,64 @@ fn append_audit_json(db: &Database, entry: &Value) -> Result<()> {
     Ok(writeln!(file, "{entry}")?)
 }
 
-struct ResolvedScope {
-    query: String,
-    domain: MemoryDomain,
-    field: String,
-    cwd: PathBuf,
-    format: String,
-    max_items: usize,
-    dao_tian_limit: usize,
-    embedder: Box<dyn Embedder>,
-}
-
 async fn resolve_scope(
     s: ScopeQueryArgs,
     config: &Config,
     fmt_label: Option<&str>,
-) -> Result<ResolvedScope> {
+) -> Result<(BriefRequest, Box<dyn Embedder>, String)> {
     if s.max_items == 0 {
         bail!("--max-items must be greater than 0");
     }
     if let Some(lbl) = fmt_label {
         check_fmt(&s.format, lbl)?;
     }
-    Ok(ResolvedScope {
+    let req = BriefRequest {
         query: s.query,
         domain: parse_enum("domain", &s.domain)?,
         field: s.field,
         cwd: s.cwd.map_or_else(env::current_dir, Ok)?,
-        format: s.format,
         max_items: s.max_items,
         dao_tian_limit: s.dao_tian_limit,
-        embedder: build_embedder(config).await?,
-    })
+    };
+    Ok((req, build_embedder(config).await?, s.format))
 }
 
 async fn context_command(db: &Database, config: &Config, a: ContextArgs) -> Result<()> {
-    let s = resolve_scope(a.scope, config, None).await?;
-    let include_cards =
-        !a.no_include_cards && (a.include_cards || config.context.include_cards_default);
-    let req = ContextRequest {
-        query: s.query,
-        domain: s.domain,
-        field: s.field,
-        cwd: s.cwd,
+    let (b, emb, fmt) = resolve_scope(a.scope, config, None).await?;
+    let req = map_fields!(b => ContextRequest {
+        query, domain, field, cwd, max_items, dao_tian_limit;
         include_evidence: a.include_evidence,
-        include_cards,
-        max_items: s.max_items,
-        dao_tian_limit: s.dao_tian_limit,
+        include_cards: !a.no_include_cards
+            && (a.include_cards || config.context.include_cards_default),
         include_distill_suggestions: !a.no_distill_suggestions,
-    };
+    });
     emit(
-        &assemble_context(db, &*s.embedder, req).await?,
-        &s.format,
+        &assemble_context(db, &*emb, req).await?,
+        &fmt,
         "context",
         print_context_plain,
     )
 }
 
 async fn brief_command(db: &Database, config: &Config, scope: ScopeQueryArgs) -> Result<()> {
-    let s = resolve_scope(scope, config, Some("brief")).await?;
-    let req = BriefRequest {
-        query: s.query,
-        domain: s.domain,
-        field: s.field,
-        cwd: s.cwd,
-        max_items: s.max_items,
-        dao_tian_limit: s.dao_tian_limit,
-    };
+    let (req, emb, fmt) = resolve_scope(scope, config, Some("brief")).await?;
     emit(
-        &assemble_brief(db, &*s.embedder, req).await?,
-        &s.format,
+        &assemble_brief(db, &*emb, req).await?,
+        &fmt,
         "brief",
         print_brief_plain,
     )
 }
 
 fn print_context_plain(pack: &ContextPack) {
-    if pack.sections.is_empty() {
-        println!("no context");
-    }
-    for sec in &pack.sections {
+    print_list(&pack.sections, "no context", |sec| {
         println!("## {}", sec.name);
         for it in &sec.items {
             println!(
                 "- {}\n  source: {}\n  drawer: {}",
                 it.text, it.source_file, it.drawer_id
             );
-            if let Some(cid) = it.card_id.as_deref() {
-                println!("  card: {cid}");
-            }
+            opt_ln("  card: ", it.card_id.as_deref());
             println!("  anchor: {} {}", it.anchor_kind, it.anchor_id);
             if let (Some(t), Some(st)) = (&it.tier, &it.status) {
                 println!("  knowledge: tier={t} status={st}");
@@ -1197,28 +1154,21 @@ fn print_context_plain(pack: &ContextPack) {
             }
         }
         println!();
-    }
-    if !pack.distill_suggestions.is_empty() {
-        println!("## distill_suggestions");
-        for s in &pack.distill_suggestions {
-            println!(
-                "- field={} evidence_count={} suggested_tier={}",
-                s.field, s.evidence_count, s.suggested_tier
-            );
-            if !s.sample_evidence_drawer_ids.is_empty() {
-                println!("  samples: {}", s.sample_evidence_drawer_ids.join(","));
-            }
+    });
+    print_headed("## distill_suggestions", &pack.distill_suggestions, |s| {
+        println!(
+            "- field={} evidence_count={} suggested_tier={}",
+            s.field, s.evidence_count, s.suggested_tier
+        );
+        if !s.sample_evidence_drawer_ids.is_empty() {
+            println!("  samples: {}", s.sample_evidence_drawer_ids.join(","));
         }
-    }
+    });
 }
 
 fn print_section<T>(title: &str, items: &[T], render: impl Fn(&T)) {
     println!("## {title}");
-    if items.is_empty() {
-        println!("- none");
-    } else {
-        items.iter().for_each(render);
-    }
+    print_list(items, "- none", render);
 }
 
 fn print_brief_plain(b: &CognitiveBrief) {
@@ -1255,14 +1205,7 @@ fn print_brief_plain(b: &CognitiveBrief) {
 async fn search_command(db: &Database, config: &Config, a: SearchArgs) -> Result<()> {
     let emb = build_embedder(config).await?;
     let opts = SearchOptions {
-        filters: SearchFilters {
-            memory_kind: a.memory_kind,
-            domain: a.domain,
-            field: a.field,
-            tier: a.tier,
-            status: a.status,
-            anchor_kind: a.anchor_kind,
-        },
+        filters: map_fields!(a => SearchFilters { memory_kind, domain, field, tier, status, anchor_kind }),
         with_neighbors: a.with_neighbors,
     };
     let hits: Vec<SearchResult> = search_with_options(
@@ -1279,16 +1222,12 @@ async fn search_command(db: &Database, config: &Config, a: SearchArgs) -> Result
         println!("{}", serde_json::to_string_pretty(&hits)?);
         return Ok(());
     }
-    if hits.is_empty() {
-        println!("no results");
-        return Ok(());
-    }
-    for r in hits {
-        let room = r.room.as_deref().unwrap_or("default");
+    print_list(&hits, "no results", |r| {
         println!(
-            "[{:.3}] {}/{room} {}\nsource: {}\nkind: {} domain: {} field: {} anchor: {} {}",
+            "[{:.3}] {}/{} {}\nsource: {}\nkind: {} domain: {} field: {} anchor: {} {}",
             r.similarity,
             r.wing,
+            r.room.as_deref().unwrap_or("default"),
             r.drawer_id,
             r.source_file,
             r.memory_kind,
@@ -1297,46 +1236,42 @@ async fn search_command(db: &Database, config: &Config, a: SearchArgs) -> Result
             r.anchor_kind,
             r.anchor_id,
         );
-        if let Some(pa) = r.parent_anchor_id.as_deref() {
-            println!("parent_anchor: {pa}");
-        }
+        opt_ln("parent_anchor: ", r.parent_anchor_id.as_deref());
         if let Some(t) = &r.tier {
             println!(
                 "knowledge: tier={t} status={}",
                 r.status.as_ref().map_or("unknown", KnowledgeStatus::as_str)
             );
         }
-        if let Some(s) = r.statement.as_deref() {
-            println!("statement: {s}");
-        }
+        opt_ln("statement: ", r.statement.as_deref());
         if !r.tunnel_hints.is_empty() {
             println!("tunnel: also in {}", r.tunnel_hints.join(", "));
         }
         if let Some(nb) = &r.neighbors {
-            if let Some(p) = &nb.prev {
-                println!("prev[{}]: {}", p.chunk_index, p.content);
-            }
-            if let Some(n) = &nb.next {
-                println!("next[{}]: {}", n.chunk_index, n.content);
+            for (tag, ch) in [("prev", &nb.prev), ("next", &nb.next)] {
+                if let Some(c) = ch {
+                    println!("{tag}[{}]: {}", c.chunk_index, c.content);
+                }
             }
         }
         println!("{}\n", r.content);
-    }
+    });
     Ok(())
 }
 
 fn projects_command(db: &Database, format: &str) -> Result<()> {
     emit_u(&list_projects(db)?, format, |ps| {
-        if ps.is_empty() {
-            println!("(no projects)");
-        }
-        for p in ps {
-            let path = p.path.as_deref().unwrap_or("(no worktree path)");
+        print_list(ps, "(no projects)", |p| {
             println!(
-                "{}\t{path}\tdrawers={} (ev={} kn={})\tlast={}",
-                p.wing, p.total, p.evidence, p.knowledge, p.last_activity
+                "{}\t{}\tdrawers={} (ev={} kn={})\tlast={}",
+                p.wing,
+                p.path.as_deref().unwrap_or("(no worktree path)"),
+                p.total,
+                p.evidence,
+                p.knowledge,
+                p.last_activity
             );
-        }
+        });
     })
 }
 
@@ -1355,40 +1290,32 @@ fn resume_command(db: &Database, a: ResumeArgs) -> Result<()> {
                     p.knowledge,
                     p.last_activity,
                 );
-                if !p.recent_evidence.is_empty() {
-                    println!("recent evidence:");
-                    for e in &p.recent_evidence {
-                        println!(
-                            "  [{}] {} :: {}",
-                            e.drawer_id,
-                            e.source_file.as_deref().unwrap_or("(no source)"),
-                            e.snippet
-                        );
-                    }
-                }
-                if !p.in_flight.is_empty() {
-                    println!("in-flight candidate knowledge:");
-                    for c in &p.in_flight {
-                        println!(
-                            "  [{}] {}",
-                            c.drawer_id,
-                            c.statement.as_deref().unwrap_or("(no statement)")
-                        );
-                    }
-                }
+                print_headed("recent evidence:", &p.recent_evidence, |e| {
+                    println!(
+                        "  [{}] {} :: {}",
+                        e.drawer_id,
+                        e.source_file.as_deref().unwrap_or("(no source)"),
+                        e.snippet
+                    );
+                });
+                print_headed("in-flight candidate knowledge:", &p.in_flight, |c| {
+                    println!(
+                        "  [{}] {}",
+                        c.drawer_id,
+                        c.statement.as_deref().unwrap_or("(no statement)")
+                    );
+                });
                 println!("next: {}", p.next_step);
             }
             ResumeResolution::Ambiguous { query, candidates } => {
                 println!("ambiguous '{query}' — matches:");
-                for c in candidates {
+                candidates.iter().for_each(|c| {
                     println!("  {} ({})", c.wing, c.path.as_deref().unwrap_or("no path"));
-                }
+                });
             }
             ResumeResolution::NotFound { query, available } => {
                 println!("not found '{query}'. available projects:");
-                for w in available {
-                    println!("  {w}");
-                }
+                available.iter().for_each(|w| println!("  {w}"));
             }
         },
     )
@@ -1443,28 +1370,19 @@ fn wake_up_command(db: &Database, format: Option<&str>) -> Result<()> {
         .iter()
         .map(|d| effective_wake_up_text(d).split_whitespace().count())
         .sum();
-    let id_txt = env::var_os("HOME")
-        .and_then(|h| fs::read_to_string(PathBuf::from(h).join(".mempal/identity.txt")).ok())
+    let id_txt = home_dir()
+        .and_then(|h| fs::read_to_string(h.join(".mempal/identity.txt")).ok())
         .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let ident = if id_txt.is_empty() {
-        DEFAULT_IDENTITY_HINT
-    } else {
-        &id_txt
-    };
+        .filter(|s| !s.is_empty());
+    let ident = id_txt.as_deref().unwrap_or(DEFAULT_IDENTITY_HINT);
     println!(
         "## L0 — Identity\n{ident}\n\ndrawer_count: {drawers}\ntaxonomy_entries: {tax}\n\n## L1 — Recent Context"
     );
-    if top.is_empty() {
-        println!("no recent drawers");
-    }
-    for d in &top {
+    print_list(&top, "no recent drawers", |d| {
         println!("- {}/{} {}", d.wing, render_room(d.room.as_deref()), d.id);
-        if let Some(src) = d.source_file.as_deref() {
-            println!("  source: {src}");
-        }
+        opt_ln("  source: ", d.source_file.as_deref());
         println!("  {}", truncate_for_summary(effective_wake_up_text(d), 120));
-    }
+    });
     println!("\nestimated_tokens: {tokens}\n\n## Memory Protocol\n{MEMORY_PROTOCOL}");
     Ok(())
 }
@@ -1505,45 +1423,48 @@ async fn reindex_command(db: &Database, config: &Config, a: ReindexArgs) -> Resu
                 r.skipped_protected_drawers, r.skipped_protected_sources, r.protecting_references
             );
         }
-    } else {
-        println!(
-            "reindex complete: processed {} sources, {} drawers selected, {} chunks written, skipped {} existing chunks, skipped {} missing-source drawers, skipped {} governance-protected drawers from {} sources ({} knowledge references)",
-            r.processed_sources,
-            r.candidate_drawers,
-            r.reingested_chunks,
-            r.skipped_existing_chunks,
-            r.skipped_missing_drawers,
-            r.skipped_protected_drawers,
-            r.skipped_protected_sources,
-            r.protecting_references
-        );
+        return Ok(());
     }
+    println!(
+        "reindex complete: processed {} sources, {} drawers selected, {} chunks written, skipped {} existing chunks, skipped {} missing-source drawers, skipped {} governance-protected drawers from {} sources ({} knowledge references)",
+        r.processed_sources,
+        r.candidate_drawers,
+        r.reingested_chunks,
+        r.skipped_existing_chunks,
+        r.skipped_missing_drawers,
+        r.skipped_protected_drawers,
+        r.skipped_protected_sources,
+        r.protecting_references
+    );
     Ok(())
 }
 
 // --- Knowledge & Knowledge Cards ---
 
-fn print_gate_tail(ev: &GateEvidenceCounts, q: &GateRequirements) {
-    println!(
-        "evidence_counts supporting={} verification={} teaching={} counterexample={}\n\
-         requirements supporting>={} verification>={} teaching>={} reviewer_required={} counterexamples_block={}",
-        ev.supporting,
-        ev.verification,
-        ev.teaching,
-        ev.counterexample,
+fn fmt_gate_reqs(q: &GateRequirements) -> String {
+    format!(
+        "supporting>={} verification>={} teaching>={} reviewer_required={} counterexamples_block={}",
         q.min_supporting_refs,
         q.min_verification_refs,
         q.min_teaching_refs,
         q.reviewer_required,
         q.counterexamples_block
+    )
+}
+
+fn print_gate_tail(ev: &GateEvidenceCounts, q: &GateRequirements) {
+    println!(
+        "evidence_counts supporting={} verification={} teaching={} counterexample={}\nrequirements {}",
+        ev.supporting,
+        ev.verification,
+        ev.teaching,
+        ev.counterexample,
+        fmt_gate_reqs(q)
     );
 }
 
 fn print_backfill_candidates(candidates: &[KnowledgeCardBackfillCandidate]) {
-    if candidates.is_empty() {
-        println!("no knowledge drawers");
-    }
-    for c in candidates {
+    print_list(candidates, "no knowledge drawers", |c| {
         println!(
             "{} -> {} status={:?}",
             c.source_drawer_id, c.prospective_card_id, c.status
@@ -1551,44 +1472,27 @@ fn print_backfill_candidates(candidates: &[KnowledgeCardBackfillCandidate]) {
         if !c.reasons.is_empty() {
             println!("  reasons: {}", c.reasons.join("; "));
         }
-        if let Some(s) = c.statement.as_deref() {
-            println!("  statement: {s}");
-        }
-    }
+        opt_ln("  statement: ", c.statement.as_deref());
+    });
 }
 
 fn print_cards_plain(cards: &[KnowledgeCard]) {
-    if cards.is_empty() {
-        println!("no knowledge cards");
-    }
-    for c in cards {
+    print_list(cards, "no knowledge cards", |c| {
         println!(
             "{} tier={} status={} domain={} field={} anchor={} {}\nstatement: {}",
             c.id, c.tier, c.status, c.domain, c.field, c.anchor_kind, c.anchor_id, c.statement
         );
-    }
+    });
 }
 
 async fn knowledge_command(db: &Database, config: &Config, cmd: KnowledgeCommands) -> Result<()> {
     match cmd {
         KnowledgeCommands::Distill(a) => {
-            let req = DistillRequest {
-                statement: a.statement,
-                content: a.content,
-                tier: a.tier,
-                supporting_refs: a.supporting_refs,
-                wing: a.wing,
-                room: a.room,
-                domain: a.domain,
-                field: a.field,
-                cwd: a.cwd,
-                scope_constraints: a.scope_constraints,
-                counterexample_refs: a.counterexample_refs,
-                teaching_refs: a.teaching_refs,
+            let req = map_fields!(a => DistillRequest {
+                statement, content, tier, supporting_refs, wing, room, domain, field, cwd,
+                scope_constraints, counterexample_refs, teaching_refs, importance, dry_run;
                 trigger_hints: a.hints.into_hints(),
-                importance: a.importance,
-                dry_run: a.dry_run,
-            };
+            });
             let o = match prepare_distill(db, req)? {
                 DistillPlan::Done(o) => o,
                 DistillPlan::Create(p) => {
@@ -1611,29 +1515,22 @@ async fn knowledge_command(db: &Database, config: &Config, cmd: KnowledgeCommand
         }
         KnowledgeCommands::Promote(a) => {
             let id = a.drawer_id.clone();
-            let req = PromoteRequest {
-                drawer_id: a.drawer_id,
-                status: a.status,
-                verification_refs: a.verification_refs,
-                reason: a.reason,
-                reviewer: a.reviewer,
-                allow_counterexamples: false,
-                enforce_gate: false,
-            };
-            let o = promote_knowledge(db, req)?;
+            let o = promote_knowledge(
+                db,
+                map_fields!(a => PromoteRequest {
+                    drawer_id, status, verification_refs, reason, reviewer;
+                    allow_counterexamples: false, enforce_gate: false,
+                }),
+            )?;
             println!("promoted {id}: {} -> {}", o.old_status, o.new_status);
             Ok(())
         }
         KnowledgeCommands::Demote(a) => {
             let id = a.drawer_id.clone();
-            let req = DemoteRequest {
-                drawer_id: a.drawer_id,
-                status: a.status,
-                evidence_refs: a.evidence_refs,
-                reason: a.reason,
-                reason_type: a.reason_type,
-            };
-            let o = demote_knowledge(db, req)?;
+            let o = demote_knowledge(
+                db,
+                map_fields!(a => DemoteRequest { drawer_id, status, evidence_refs, reason, reason_type }),
+            )?;
             println!("demoted {id}: {} -> {}", o.old_status, o.new_status);
             Ok(())
         }
@@ -1659,31 +1556,21 @@ async fn knowledge_command(db: &Database, config: &Config, cmd: KnowledgeCommand
         KnowledgeCommands::Policy(FmtArg { format }) => {
             emit(&promotion_policy(), &format, "policy", |policy| {
                 for e in policy {
-                    let q = &e.requirements;
                     println!(
-                        "{} -> {} supporting>={} verification>={} teaching>={} reviewer_required={} counterexamples_block={}",
+                        "{} -> {} {}",
                         e.tier,
                         e.target_status,
-                        q.min_supporting_refs,
-                        q.min_verification_refs,
-                        q.min_teaching_refs,
-                        q.reviewer_required,
-                        q.counterexamples_block
+                        fmt_gate_reqs(&e.requirements)
                     );
                 }
             })
         }
         KnowledgeCommands::PublishAnchor(a) => {
             let id = a.drawer_id.clone();
-            let req = PublishAnchorRequest {
-                drawer_id: a.drawer_id,
-                to: a.to,
-                target_anchor_id: a.target_anchor_id,
-                cwd: a.cwd,
-                reason: a.reason,
-                reviewer: a.reviewer,
-            };
-            let o = publish_anchor(db, req)?;
+            let o = publish_anchor(
+                db,
+                map_fields!(a => PublishAnchorRequest { drawer_id, to, target_anchor_id, cwd, reason, reviewer }),
+            )?;
             println!(
                 "published {id}: {}:{} -> {}:{}",
                 o.old_anchor_kind, o.old_anchor_id, o.new_anchor_kind, o.new_anchor_id
@@ -1705,35 +1592,26 @@ async fn knowledge_card_command(
             let domain: MemoryDomain = parse_enum("domain", &a.domain)?;
             let anchor_kind: AnchorKind = parse_enum("anchor kind", &a.anchor_kind)?;
             let id = a.id.unwrap_or_else(|| {
-                let p = [
-                    &a.statement,
-                    &a.content,
-                    tier.as_str(),
-                    status.as_str(),
-                    domain.as_str(),
-                    &a.field,
-                    anchor_kind.as_str(),
-                    &a.anchor_id,
-                ];
-                stable_cli_id("card", &p)
+                stable_cli_id(
+                    "card",
+                    &[
+                        &a.statement,
+                        &a.content,
+                        tier.as_str(),
+                        status.as_str(),
+                        domain.as_str(),
+                        &a.field,
+                        anchor_kind.as_str(),
+                        &a.anchor_id,
+                    ],
+                )
             });
             let now = current_timestamp();
-            let card = KnowledgeCard {
-                id: id.clone(),
-                statement: a.statement,
-                content: a.content,
-                tier,
-                status,
-                domain,
-                field: a.field,
-                anchor_kind,
-                anchor_id: a.anchor_id,
-                parent_anchor_id: a.parent_anchor_id,
-                scope_constraints: a.scope_constraints,
-                trigger_hints: a.hints.into_hints(),
-                created_at: now.clone(),
-                updated_at: now,
-            };
+            let card = map_fields!(a => KnowledgeCard {
+                statement, content, field, anchor_id, parent_anchor_id, scope_constraints;
+                id: id.clone(), tier: tier, status: status, domain: domain, anchor_kind: anchor_kind,
+                trigger_hints: a.hints.into_hints(), created_at: now.clone(), updated_at: now,
+            });
             db.insert_knowledge_card(&card)?;
             emit_card(&card, &a.format, |_| println!("card_id={id} created=true"))
         }
@@ -1765,10 +1643,7 @@ async fn knowledge_card_command(
             };
             let rs = retrieve_knowledge_cards(db, &*build_embedder(config).await?, req).await?;
             emit(&rs, &a.format, "knowledge-card retrieve", |rs| {
-                if rs.is_empty() {
-                    println!("no retrieved knowledge cards");
-                }
-                for r in rs {
+                print_list(rs, "no retrieved knowledge cards", |r| {
                     let c = &r.card;
                     println!(
                         "{} score={:.6} tier={} status={} domain={} field={}\nstatement: {}",
@@ -1780,7 +1655,7 @@ async fn knowledge_card_command(
                             ev.evidence_drawer_id, ev.role, ev.source_file, ev.score
                         );
                     }
-                }
+                });
             })
         }
         KnowledgeCardCommands::Link(a) => {
@@ -1796,15 +1671,10 @@ async fn knowledge_card_command(
                     ],
                 )
             });
-            let link = KnowledgeEvidenceLink {
-                id: id.clone(),
-                card_id: a.card_id,
-                evidence_drawer_id: a.evidence_drawer_id,
-                role,
-                note: a.note,
-                created_at: current_timestamp(),
-            };
-            db.insert_knowledge_evidence_link(&link)?;
+            db.insert_knowledge_evidence_link(&map_fields!(a => KnowledgeEvidenceLink {
+                card_id, evidence_drawer_id, note;
+                id: id.clone(), role: role, created_at: current_timestamp(),
+            }))?;
             println!("link_id={id} created=true");
             Ok(())
         }
@@ -1817,32 +1687,27 @@ async fn knowledge_card_command(
                     &[&a.card_id, event_type.as_str(), &a.reason, &created_at],
                 )
             });
-            let ev = KnowledgeCardEvent {
-                id: id.clone(),
-                card_id: a.card_id,
-                event_type,
-                from_status: parse_opt("knowledge status", a.from_status.as_deref())?,
-                to_status: parse_opt("knowledge status", a.to_status.as_deref())?,
-                reason: a.reason,
-                actor: a.actor,
-                metadata: parse_meta_json(a.metadata_json.as_deref())?,
-                created_at,
-            };
-            db.append_knowledge_event(&ev)?;
+            let (from_status, to_status, metadata) = (
+                parse_opt("knowledge status", a.from_status.as_deref())?,
+                parse_opt("knowledge status", a.to_status.as_deref())?,
+                parse_meta_json(a.metadata_json.as_deref())?,
+            );
+            db.append_knowledge_event(&map_fields!(a => KnowledgeCardEvent {
+                card_id, reason, actor;
+                id: id.clone(), event_type: event_type, from_status: from_status,
+                to_status: to_status, metadata: metadata, created_at: created_at,
+            }))?;
             println!("event_id={id} created=true");
             Ok(())
         }
         KnowledgeCardCommands::Events(a) => {
             emit_card(&db.knowledge_events(&a.card_id)?, &a.format, |es| {
-                if es.is_empty() {
-                    println!("no knowledge card events");
-                }
-                for e in es {
+                print_list(es, "no knowledge card events", |e| {
                     println!(
                         "{} card_id={} type={} reason={}",
                         e.id, e.card_id, e.event_type, e.reason
                     );
-                }
+                });
             })
         }
         KnowledgeCardCommands::Gate(a) => {
@@ -1866,38 +1731,27 @@ async fn knowledge_card_command(
                 },
             )
         }
-        KnowledgeCardCommands::Promote(a) => {
-            let req = PromoteCardRequest {
-                card_id: a.card_id,
-                status: a.status,
-                verification_refs: a.verification_refs,
-                reason: a.reason,
-                reviewer: a.reviewer,
-                allow_counterexamples: a.allow_counterexamples,
-                enforce_gate: a.enforce_gate,
-            };
-            emit_kv(
-                &promote_card(db, req)?,
-                &a.format,
-                "knowledge-card promote",
-                "^card_id|old_status|new_status|verification_refs,verification_refs",
-            )
-        }
-        KnowledgeCardCommands::Demote(a) => {
-            let req = DemoteCardRequest {
-                card_id: a.card_id,
-                status: a.status,
-                evidence_refs: a.evidence_refs,
-                reason: a.reason,
-                reason_type: a.reason_type,
-            };
-            emit_kv(
-                &demote_card(db, req)?,
-                &a.format,
-                "knowledge-card demote",
-                "^card_id|old_status|new_status|counterexample_refs,counterexample_refs",
-            )
-        }
+        KnowledgeCardCommands::Promote(a) => emit_kv(
+            &promote_card(
+                db,
+                map_fields!(a => PromoteCardRequest {
+                    card_id, status, verification_refs, reason, reviewer,
+                    allow_counterexamples, enforce_gate,
+                }),
+            )?,
+            &a.format,
+            "knowledge-card promote",
+            "^card_id|old_status|new_status|verification_refs,verification_refs",
+        ),
+        KnowledgeCardCommands::Demote(a) => emit_kv(
+            &demote_card(
+                db,
+                map_fields!(a => DemoteCardRequest { card_id, status, evidence_refs, reason, reason_type }),
+            )?,
+            &a.format,
+            "knowledge-card demote",
+            "^card_id|old_status|new_status|counterexample_refs,counterexample_refs",
+        ),
         KnowledgeCardCommands::BackfillPlan(f) => {
             let (filter, format) = f.into_filter()?;
             emit_kv_then(
@@ -1933,39 +1787,6 @@ async fn knowledge_card_command(
 }
 
 // --- Phase 3 ---
-
-#[derive(Debug, Default, Serialize)]
-struct RuntimeAdoptionStats {
-    total: usize,
-    used: usize,
-    accepted: usize,
-    rejected: usize,
-    misses: usize,
-    rollbacks: usize,
-    contradictions: usize,
-    neutral: usize,
-}
-
-impl RuntimeAdoptionStats {
-    fn from_events(events: &[RuntimeAdoptionEvent]) -> Self {
-        let mut s = Self {
-            total: events.len(),
-            ..Self::default()
-        };
-        for e in events {
-            match e.signal {
-                RuntimeAdoptionSignal::Used => s.used += 1,
-                RuntimeAdoptionSignal::Accepted => s.accepted += 1,
-                RuntimeAdoptionSignal::Rejected => s.rejected += 1,
-                RuntimeAdoptionSignal::Miss => s.misses += 1,
-                RuntimeAdoptionSignal::Rollback => s.rollbacks += 1,
-                RuntimeAdoptionSignal::Contradiction => s.contradictions += 1,
-                RuntimeAdoptionSignal::Neutral => s.neutral += 1,
-            }
-        }
-        s
-    }
-}
 
 fn expect_cand(got: &str, want: &str, kind: &str) -> Result<()> {
     if got != want {
@@ -2013,6 +1834,9 @@ fn adoption_event_from_input(
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or_else(|_| "0".into(), |d| d.as_nanos().to_string());
+    fn opt(o: &Option<String>) -> &str {
+        o.as_deref().unwrap_or("")
+    }
     let id = input.id.unwrap_or_else(|| {
         stable_cli_id(
             "adoption",
@@ -2020,30 +1844,20 @@ fn adoption_event_from_input(
                 track.as_str(),
                 signal.as_str(),
                 &input.feature,
-                input.query.as_deref().unwrap_or(""),
-                input.context_hash.as_deref().unwrap_or(""),
-                input.card_id.as_deref().unwrap_or(""),
-                input.evaluator_id.as_deref().unwrap_or(""),
-                input.research_report_id.as_deref().unwrap_or(""),
+                opt(&input.query),
+                opt(&input.context_hash),
+                opt(&input.card_id),
+                opt(&input.evaluator_id),
+                opt(&input.research_report_id),
                 &created_at,
                 &nonce,
             ],
         )
     });
-    RuntimeAdoptionEvent {
-        id,
-        track,
-        signal,
-        feature: input.feature,
-        query: input.query,
-        context_hash: input.context_hash,
-        card_id: input.card_id,
-        evaluator_id: input.evaluator_id,
-        research_report_id: input.research_report_id,
-        note: input.note,
-        metadata: input.metadata,
-        created_at,
-    }
+    map_fields!(input => RuntimeAdoptionEvent {
+        feature, query, context_hash, card_id, evaluator_id, research_report_id, note, metadata;
+        id: id, track: track, signal: signal, created_at: created_at,
+    })
 }
 
 fn write_checked_adoption(
@@ -2073,19 +1887,12 @@ fn run_adoption_capture(
     base: AdoptionCapBaseArgs,
     outcome: String,
 ) -> Result<(RuntimeAdoptionCaptureReport, String)> {
-    let format = base.meta.format;
-    let cap_in = RuntimeAdoptionCaptureInput {
-        id: base.meta.id,
-        surface: base.surface.clone(),
-        outcome: outcome.clone(),
-        query: base.meta.query,
-        context_hash: base.meta.context_hash,
-        card_id: base.meta.card_id,
-        evaluator_id: base.meta.evaluator_id,
-        research_report_id: base.meta.research_report_id,
-        note: base.meta.note,
-        metadata: parse_meta_json(base.meta.metadata_json.as_deref())?,
-    };
+    let m = base.meta;
+    let metadata = parse_meta_json(m.metadata_json.as_deref())?;
+    let cap_in = map_fields!(m => RuntimeAdoptionCaptureInput {
+        id, query, context_hash, card_id, evaluator_id, research_report_id, note;
+        surface: base.surface.clone(), outcome: outcome.clone(), metadata: metadata,
+    });
     let rec_in =
         phase3::capture_runtime_adoption_record_input(cap_in).map_err(anyhow::Error::msg)?;
     let mut rep = phase3::prepare_runtime_adoption_capture(
@@ -2108,7 +1915,7 @@ fn run_adoption_capture(
         rep.writes = checked.writes;
         rep.record_checked = Some(checked);
     }
-    Ok((rep, format))
+    Ok((rep, m.format))
 }
 
 async fn phase3_command(db: &Database, config: &Config, cmd: Phase3Commands) -> Result<()> {
@@ -2117,16 +1924,11 @@ async fn phase3_command(db: &Database, config: &Config, cmd: Phase3Commands) -> 
         Phase3Commands::Evaluator {
             command: Phase3EvaluatorCommands::Advise(a),
         } => {
-            let r = phase3::evaluator_advice(EvaluatorAdviceInput {
+            let r = phase3::evaluator_advice(map_fields!(a => EvaluatorAdviceInput {
+                subject_kind, subject_id, proposed_action, evidence_refs,
+                counterexample_refs, risk_notes, note;
                 evaluator_id: a.evaluator_id.unwrap_or_default(),
-                subject_kind: a.subject_kind,
-                subject_id: a.subject_id,
-                proposed_action: a.proposed_action,
-                evidence_refs: a.evidence_refs,
-                counterexample_refs: a.counterexample_refs,
-                risk_notes: a.risk_notes,
-                note: a.note,
-            })
+            }))
             .map_err(anyhow::Error::msg)?;
             emit_kv(
                 &r,
@@ -2150,16 +1952,10 @@ async fn phase3_command(db: &Database, config: &Config, cmd: Phase3Commands) -> 
             expect_cand(&a.candidate, "card-context", "default-control")?;
             let mut cfg = Config::load()?;
             let (requested, proposal, ready, reason) = if a.disable {
-                cfg.context.include_cards_default = false;
-                cfg.save_default()?;
                 ("disable", None, true, "card context default disabled")
             } else {
                 let p = phase3_default_proposal(db, &a.candidate, a.rollback_criteria)?;
                 let ok = p.proposal_ready;
-                if ok {
-                    cfg.context.include_cards_default = true;
-                    cfg.save_default()?;
-                }
                 let msg = if ok {
                     "card context default enabled"
                 } else {
@@ -2167,6 +1963,10 @@ async fn phase3_command(db: &Database, config: &Config, cmd: Phase3Commands) -> 
                 };
                 ("enable", Some(p), ok, msg)
             };
+            if ready {
+                cfg.context.include_cards_default = !a.disable;
+                cfg.save_default()?;
+            }
             let rep = json!({
                 "writes": ready, "candidate": a.candidate, "requested": requested, "applied": ready,
                 "include_cards_default": cfg.context.include_cards_default, "proposal": proposal, "reasons": [reason],
@@ -2199,23 +1999,25 @@ async fn phase3_command(db: &Database, config: &Config, cmd: Phase3Commands) -> 
             )
         }
         Phase3Commands::Gate(CandFmtArgs { candidate, format }) => {
-            let (track, ok_fn): (RuntimeAdoptionTrack, fn(&RuntimeAdoptionStats) -> bool) =
-                match candidate.as_str() {
-                    "card-context-default" => (RuntimeAdoptionTrack::CardContext, |s| {
-                        s.accepted >= 3 && s.rollbacks == 0 && s.rejected <= s.accepted
-                    }),
-                    "card-embeddings" => (RuntimeAdoptionTrack::CardEmbedding, |s| {
-                        s.misses >= 3 && s.rollbacks == 0
-                    }),
-                    "evaluator-api" => (RuntimeAdoptionTrack::Evaluator, |s| {
-                        s.accepted >= 3 && s.rollbacks == 0 && s.contradictions == 0
-                    }),
-                    "research-adapter" => (RuntimeAdoptionTrack::ResearchAdapter, |s| {
-                        s.accepted >= 1 && s.contradictions == 0 && s.rollbacks == 0
-                    }),
-                    other => bail!("unsupported phase3 candidate: {other}"),
-                };
-            let stats = RuntimeAdoptionStats::from_events(&list_adoption(
+            let (track, ok_fn): (
+                RuntimeAdoptionTrack,
+                fn(&RuntimeAdoptionSignalCounts) -> bool,
+            ) = match candidate.as_str() {
+                "card-context-default" => (RuntimeAdoptionTrack::CardContext, |s| {
+                    s.accepted >= 3 && s.rollbacks == 0 && s.rejected <= s.accepted
+                }),
+                "card-embeddings" => (RuntimeAdoptionTrack::CardEmbedding, |s| {
+                    s.misses >= 3 && s.rollbacks == 0
+                }),
+                "evaluator-api" => (RuntimeAdoptionTrack::Evaluator, |s| {
+                    s.accepted >= 3 && s.rollbacks == 0 && s.contradictions == 0
+                }),
+                "research-adapter" => (RuntimeAdoptionTrack::ResearchAdapter, |s| {
+                    s.accepted >= 1 && s.contradictions == 0 && s.rollbacks == 0
+                }),
+                other => bail!("unsupported phase3 candidate: {other}"),
+            };
+            let stats = RuntimeAdoptionSignalCounts::from_events(&list_adoption(
                 db,
                 Some(track.clone()),
                 None,
@@ -2367,9 +2169,9 @@ fn phase3_adoption_command(db: &Database, cmd: Phase3AdoptionCommands) -> Result
                 parse_opt("runtime adoption signal", a.signal.as_deref())?;
             let evs = list_adoption(db, track.clone(), a.filter.feature.clone(), a.limit)?;
             let filters = RuntimeAdoptionReviewFilters {
-                track: track.as_ref().map(|t| t.as_str().into()),
+                track: track.map(|t| t.as_str().into()),
                 feature: a.filter.feature,
-                signal: signal.as_ref().map(|s| s.as_str().into()),
+                signal: signal.map(|s| s.as_str().into()),
                 limit: a.limit,
             };
             emit_adopt_kv(
@@ -2384,33 +2186,32 @@ fn phase3_adoption_command(db: &Database, cmd: Phase3AdoptionCommands) -> Result
             let ev = adoption_event_from_input(input, track, signal);
             let id = ev.id.clone();
             db.insert_runtime_adoption_event(&ev)?;
-            emit_adopt(&ev, &format, |_| println!("event_id={id} created=true"))
+            emit(&ev, &format, "phase3 adoption", |_| {
+                println!("event_id={id} created=true");
+            })
         }
         Phase3AdoptionCommands::List(a) => {
             let track = parse_opt("runtime adoption track", a.filter.track.as_deref())?;
-            emit_adopt(
+            emit(
                 &list_adoption(db, track, a.filter.feature, a.limit)?,
                 &a.filter.format,
+                "phase3 adoption",
                 |es| {
-                    if es.is_empty() {
-                        println!("no runtime adoption events");
-                    }
-                    for e in es {
+                    print_list(es, "no runtime adoption events", |e| {
                         println!(
                             "{} track={} signal={} feature={} at={}",
                             e.id, e.track, e.signal, e.feature, e.created_at
                         );
-                        if let Some(n) = e.note.as_deref() {
-                            println!("  note: {n}");
-                        }
-                    }
+                        opt_ln("  note: ", e.note.as_deref());
+                    });
                 },
             )
         }
         Phase3AdoptionCommands::Stats(f) => {
             let track = parse_opt("runtime adoption track", f.track.as_deref())?;
-            let stats =
-                RuntimeAdoptionStats::from_events(&list_adoption(db, track, f.feature, 10_000)?);
+            let stats = RuntimeAdoptionSignalCounts::from_events(&list_adoption(
+                db, track, f.feature, 10_000,
+            )?);
             emit_adopt_kv(
                 &stats,
                 &f.format,
@@ -2419,20 +2220,22 @@ fn phase3_adoption_command(db: &Database, cmd: Phase3AdoptionCommands) -> Result
         }
         Phase3AdoptionCommands::Analytics(FmtArg { format }) => {
             let rep = build_runtime_adoption_analytics(&list_adoption(db, None, None, 10_000)?);
-            emit(&rep, &format, "phase3 adoption analytics", |r| {
-                println!("adoption analytics");
-                if let Ok(jv) = serde_json::to_value(r) {
-                    print_kv(&jv, "writes total_events");
+            emit_kv_then(
+                &rep,
+                &format,
+                "phase3 adoption analytics",
+                "^!adoption|!analytics writes total_events",
+                |r, jv| {
                     if r.groups.is_empty() {
                         println!("groups=none");
                     } else {
                         print_kv(
-                            &jv,
+                            jv,
                             "groups[^track|feature|total|used|accepted|rejected|misses|rollbacks|contradictions|neutral|recommendation]",
                         );
                     }
-                }
-            })
+                },
+            )
         }
     }
 }
@@ -2455,26 +2258,28 @@ async fn research_ingest_plan_command(
     let mut rep = build_research_ingest_plan(path)?;
     if rep.valid && execute {
         for p in &mut rep.evidence_drawers {
-            p.skipped = db.get_drawer(&p.drawer_id).ok().flatten().is_some();
+            p.skipped = db.drawer_exists(&p.drawer_id).unwrap_or(false);
         }
-        let pending: Vec<_> = rep
+        let pending: Vec<usize> = rep
             .evidence_drawers
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.skipped)
-            .map(|(i, p)| (i, p.drawer_id.clone(), p.content.clone()))
+            .filter_map(|(i, p)| (!p.skipped).then_some(i))
             .collect();
         if !pending.is_empty() {
-            let emb = build_embedder(config).await?;
-            let refs: Vec<&str> = pending.iter().map(|(_, _, c)| c.as_str()).collect();
-            let vecs = emb.embed(&refs).await?;
-            for ((idx, id, content), vec) in pending.into_iter().zip(vecs) {
+            let refs: Vec<&str> = pending
+                .iter()
+                .map(|&i| rep.evidence_drawers[i].content.as_str())
+                .collect();
+            let vecs = build_embedder(config).await?.embed(&refs).await?;
+            for (idx, vec) in pending.into_iter().zip(vecs) {
+                let p = &mut rep.evidence_drawers[idx];
                 let base = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
-                    id: id.clone(),
-                    content,
+                    id: p.drawer_id.clone(),
+                    content: p.content.clone(),
                     wing: "mempal".into(),
                     room: Some("research".into()),
-                    source_file: Some(rep.evidence_drawers[idx].source_file.clone()),
+                    source_file: Some(p.source_file.clone()),
                     source_type: SourceType::Project,
                     added_at: current_timestamp(),
                     chunk_index: Some(idx as i64),
@@ -2488,8 +2293,8 @@ async fn research_ingest_plan_command(
                     ..base
                 };
                 db.insert_drawer(&drawer)?;
-                db.insert_vector(&id, &vec)?;
-                rep.evidence_drawers[idx].created = true;
+                db.insert_vector(&p.drawer_id, &vec)?;
+                p.created = true;
             }
         }
         rep.created_count = rep.evidence_drawers.iter().filter(|p| p.created).count();
@@ -2552,7 +2357,7 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
     match cmd {
         KgCommands::Add(a) => {
             let id = build_triple_id(&a.subject, &a.predicate, &a.object);
-            let t = Triple {
+            db.insert_triple(&Triple {
                 id: id.clone(),
                 subject: a.subject.clone(),
                 predicate: a.predicate.clone(),
@@ -2561,8 +2366,7 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
                 valid_to: None,
                 confidence: 1.0,
                 source_drawer: a.source_drawer,
-            };
-            db.insert_triple(&t)?;
+            })?;
             println!(
                 "added: ({}) --[{}]--> ({})\n  id: {id}",
                 a.subject, a.predicate, a.object
@@ -2575,11 +2379,7 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
                 a.object.as_deref(),
                 !a.all,
             )?;
-            if ts.is_empty() {
-                println!("no triples found");
-                return Ok(());
-            }
-            for t in &ts {
+            print_list(&ts, "no triples found", |t| {
                 println!(
                     "({}) --[{}]--> ({})  [{}]  id={}",
                     t.subject,
@@ -2588,8 +2388,10 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
                     triple_valid_span(t),
                     t.id
                 );
+            });
+            if !ts.is_empty() {
+                println!("\n{} triple(s)", ts.len());
             }
-            println!("\n{} triple(s)", ts.len());
         }
         KgCommands::Invalidate {
             triple_id,
@@ -2599,30 +2401,22 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
                 None => db.invalidate_triple(&triple_id)?,
                 Some(ts) => match db.invalidate_triple_at(&triple_id, ts) {
                     Ok(v) => v,
-                    Err(DbError::InvalidTimestamp(_)) => {
-                        bail!(
-                            "invalid --valid-to `{ts}`: expected Unix epoch seconds (unsigned integer, e.g. 1799999999)"
-                        );
-                    }
+                    Err(DbError::InvalidTimestamp(_)) => bail!(
+                        "invalid --valid-to `{ts}`: expected Unix epoch seconds (unsigned integer, e.g. 1799999999)"
+                    ),
                     Err(e) => return Err(e.into()),
                 },
             };
-            println!(
-                "triple {triple_id} {}",
-                if ok {
-                    "invalidated"
-                } else {
-                    "not found or already invalidated"
-                }
-            );
+            let msg = if ok {
+                "invalidated"
+            } else {
+                "not found or already invalidated"
+            };
+            println!("triple {triple_id} {msg}");
         }
         KgCommands::Timeline { entity } => {
             let ts = db.timeline_for_entity(&entity)?;
-            if ts.is_empty() {
-                println!("no triples for '{entity}'");
-                return Ok(());
-            }
-            for t in &ts {
+            print_list(&ts, &format!("no triples for '{entity}'"), |t| {
                 let span = triple_valid_span(t);
                 if t.subject == entity {
                     println!(
@@ -2635,8 +2429,10 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
                         t.predicate, t.subject
                     );
                 }
+            });
+            if !ts.is_empty() {
+                println!("\n{} event(s) for '{entity}'", ts.len());
             }
-            println!("\n{} event(s) for '{entity}'", ts.len());
         }
         KgCommands::Stats => {
             let s = db.triple_stats()?;
@@ -2644,12 +2440,9 @@ fn kg_command(db: &Database, cmd: KgCommands) -> Result<()> {
                 "total: {}\nactive: {}\nexpired: {}\nentities: {}",
                 s.total, s.active, s.expired, s.entities
             );
-            if !s.top_predicates.is_empty() {
-                println!("top predicates:");
-                for (p, c) in &s.top_predicates {
-                    println!("  {p}: {c}");
-                }
-            }
+            print_headed("top predicates:", &s.top_predicates, |(p, c)| {
+                println!("  {p}: {c}");
+            });
         }
         KgCommands::List => println!("triple_count: {}", db.triple_count()?),
     }
@@ -2683,14 +2476,14 @@ fn tunnels_command(db: &Database, cmd: Option<TunnelCommands>) -> Result<()> {
     match cmd {
         None => {
             let ts = db.find_tunnels()?;
-            if ts.is_empty() {
-                println!("no tunnels (need rooms shared across multiple wings)");
-                return Ok(());
+            print_list(
+                &ts,
+                "no tunnels (need rooms shared across multiple wings)",
+                |(r, ws)| println!("room '{r}' ↔ wings: {}", ws.join(", ")),
+            );
+            if !ts.is_empty() {
+                println!("\n{} tunnel(s)", ts.len());
             }
-            for (r, ws) in &ts {
-                println!("room '{r}' ↔ wings: {}", ws.join(", "));
-            }
-            println!("\n{} tunnel(s)", ts.len());
         }
         Some(TunnelCommands::Add { left, right, label }) => {
             let t = db.create_tunnel(
@@ -2706,7 +2499,7 @@ fn tunnels_command(db: &Database, cmd: Option<TunnelCommands>) -> Result<()> {
                 bail!("unsupported tunnel kind: {kind}");
             }
             let mut n = 0usize;
-            if matches!(kind.as_str(), "all" | "passive") {
+            if kind != "explicit" {
                 for (r, ws) in db.find_tunnels()? {
                     if wing.as_deref().is_none_or(|f| ws.iter().any(|w| w == f)) {
                         println!("passive passive_{r}: room '{r}' ↔ wings: {}", ws.join(", "));
@@ -2714,7 +2507,7 @@ fn tunnels_command(db: &Database, cmd: Option<TunnelCommands>) -> Result<()> {
                     }
                 }
             }
-            if matches!(kind.as_str(), "all" | "explicit") {
+            if kind != "passive" {
                 for t in db.list_explicit_tunnels(wing.as_deref())? {
                     println!("explicit {}: {}", t.id, fmt_explicit_tunnel(&t));
                     n += 1;
@@ -2737,19 +2530,17 @@ fn tunnels_command(db: &Database, cmd: Option<TunnelCommands>) -> Result<()> {
         }
         Some(TunnelCommands::Follow { from, hops }) => {
             let rs = db.follow_explicit_tunnels(&parse_tunnel_endpoint(&from)?, hops)?;
-            if rs.is_empty() {
-                println!("no explicit tunnel neighbors");
-                return Ok(());
-            }
-            for r in &rs {
+            print_list(&rs, "no explicit tunnel neighbors", |r| {
                 println!(
                     "hop {} via {} -> {}",
                     r.hop,
                     r.via_tunnel_id,
                     format_tunnel_endpoint(&r.endpoint)
                 );
+            });
+            if !rs.is_empty() {
+                println!("\n{} tunnel neighbor(s)", rs.len());
             }
-            println!("\n{} tunnel neighbor(s)", rs.len());
         }
     }
     Ok(())
@@ -2758,35 +2549,30 @@ fn tunnels_command(db: &Database, cmd: Option<TunnelCommands>) -> Result<()> {
 fn taxonomy_command(db: &Database, cmd: TaxonomyCommands) -> Result<()> {
     match cmd {
         TaxonomyCommands::List => {
-            let entries = db.taxonomy_entries()?;
-            if entries.is_empty() {
-                println!("no taxonomy entries");
-            }
-            for e in entries {
+            print_list(&db.taxonomy_entries()?, "no taxonomy entries", |e| {
                 let kw = if e.keywords.is_empty() {
                     "<none>".into()
                 } else {
                     e.keywords.join(", ")
                 };
                 println!("- {}/{} [{kw}]", e.wing, render_room(Some(&e.room)));
-            }
+            });
         }
         TaxonomyCommands::Edit {
             wing,
             room,
             keywords,
         } => {
-            let kw: Vec<String> = keywords
-                .split(',')
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .map(str::to_string)
-                .collect();
             let entry = TaxonomyEntry {
                 wing: wing.clone(),
                 room: room.clone(),
                 display_name: Some(room.clone()),
-                keywords: kw,
+                keywords: keywords
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string)
+                    .collect(),
             };
             db.upsert_taxonomy_entry(&entry)?;
             println!(
@@ -2804,11 +2590,7 @@ fn fact_check_command(db: &Database, a: FactCheckArgs) -> Result<()> {
         Some(p) if p.as_os_str() != "-" => {
             fs::read_to_string(p).with_context(|| format!("failed to read {}", p.display()))?
         }
-        _ => {
-            let mut b = String::new();
-            std::io::stdin().read_to_string(&mut b)?;
-            b
-        }
+        _ => read_stdin()?,
     };
     let now = mempal::factcheck::resolve_now(a.now.as_deref())?;
     let scope = mempal::factcheck::validate_scope(a.wing.as_deref(), a.room.as_deref())?;
@@ -2836,13 +2618,9 @@ fn status_command(db: &Database) -> Result<()> {
         println!("triples: {tri}");
     }
     println!("db_size_bytes: {}\nscopes:", db.database_size_bytes()?);
-    let counts = db.scope_counts()?;
-    if counts.is_empty() {
-        println!("- none");
-    }
-    for (w, r, n) in counts {
+    print_list(&db.scope_counts()?, "- none", |(w, r, n)| {
         println!("- {w}/{}: {n}", render_room(r.as_deref()));
-    }
+    });
     Ok(())
 }
 
@@ -2879,17 +2657,18 @@ async fn serve_mcp_and_rest_command(config: &Config) -> Result<()> {
     let svc = MempalMcpServer::new(db_path, config.clone())
         .serve_stdio()
         .await?;
-    let mut mcp_task =
-        Box::pin(async move { svc.waiting().await.context("MCP server failed").map(|_| ()) });
+    let mut mcp_task = Box::pin(async move {
+        svc.waiting().await.context("MCP server failed")?;
+        Ok(())
+    });
     tokio::select! {
         mcp_res = &mut mcp_task => {
             rest_task.abort();
             match rest_task.await {
-                Ok(Err(e)) => return Err(e),
-                Err(e) if !e.is_cancelled() => return Err(e.into()),
-                _ => {}
+                Ok(Err(e)) => Err(e),
+                Err(e) if !e.is_cancelled() => Err(e.into()),
+                _ => mcp_res,
             }
-            mcp_res
         }
         rest_res = &mut rest_task => match rest_res {
             Ok(Ok(())) => bail!("REST server exited unexpectedly"),
@@ -2910,20 +2689,16 @@ fn static_runbook(title: &str, content: &str, format: &str) -> Result<()> {
 }
 
 fn cowork_register_command(a: CoworkRegisterArgs) -> Result<()> {
-    let req = RegisterAgentRequest {
-        agent_id: a.agent.agent_id,
-        tool: a.tool,
-        transport: a.transport,
-        tmux_target: a.tmux_target,
-    };
-    let r = bus::register_agent(&inbox::mempal_home(), &a.agent.cwd, req)?;
+    let r = bus::register_agent(
+        &inbox::mempal_home(),
+        &a.agent.cwd,
+        map_fields!(a => RegisterAgentRequest { tool, transport, tmux_target; agent_id: a.agent.agent_id }),
+    )?;
     println!(
         "registered agent {} tool={} transport={}",
         r.agent_id, r.tool, r.transport
     );
-    if let Some(t) = r.tmux_target {
-        println!("tmux_target={t}");
-    }
+    opt_ln("tmux_target=", r.tmux_target.as_deref());
     Ok(())
 }
 
@@ -2932,14 +2707,10 @@ fn cowork_send_command(
     targets: Vec<String>,
     operation: SendOperation,
 ) -> Result<()> {
-    let req = SendRequest {
-        from: msg.from,
-        targets,
-        message: msg.message,
-        operation,
-        thread_id: msg.thread_id,
-        channel: msg.channel,
-    };
+    let req = map_fields!(msg => SendRequest {
+        from, message, thread_id, channel;
+        targets: targets, operation: operation,
+    });
     print_delivery_report(bus::send(&inbox::mempal_home(), &msg.cwd, req)?.delivered);
     Ok(())
 }
@@ -2952,18 +2723,15 @@ fn print_delivery_report(deliveries: Vec<DeliveryReport>) {
             opt("channel", d.channel.as_deref()),
         );
         match d.transport.as_str() {
-            "inbox" => {
-                let p = d
-                    .inbox_path
+            "inbox" => println!(
+                "sent to {} message_id={} transport=inbox{th}{ch} inbox={} bytes={}",
+                d.target_agent_id,
+                d.message_id,
+                d.inbox_path
                     .as_ref()
-                    .map_or_else(String::new, |p| p.display().to_string());
-                println!(
-                    "sent to {} message_id={} transport=inbox{th}{ch} inbox={p} bytes={}",
-                    d.target_agent_id,
-                    d.message_id,
-                    d.inbox_size_after.unwrap_or_default()
-                );
-            }
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                d.inbox_size_after.unwrap_or_default()
+            ),
             "tmux" => println!(
                 "sent to {} message_id={} transport=tmux{th}{ch} tmux_target={}",
                 d.target_agent_id,
@@ -2980,22 +2748,18 @@ fn cowork_agent_drain_command(agent: &CoworkAgentArgs, format: &str) -> Result<(
     if msgs.is_empty() {
         return Ok(());
     }
-    if format == "plain" {
-        print!("{}", bus::format_agent_plain(&agent.agent_id, &msgs));
-        Ok(())
-    } else {
-        bail!("unknown format: {format}")
+    if format != "plain" {
+        bail!("unknown format: {format}");
     }
+    print!("{}", bus::format_agent_plain(&agent.agent_id, &msgs));
+    Ok(())
 }
 
 fn cowork_agents_command(cwd: &Path, now: Option<&str>) -> Result<()> {
     let statuses = bus::list_agent_status_at(&inbox::mempal_home(), cwd, now)?;
     println!("Project: {}\n", cwd.display());
-    if statuses.is_empty() {
-        println!("no registered agents");
-    }
-    for s in statuses {
-        let r = s.record;
+    print_list(&statuses, "no registered agents", |s| {
+        let r = &s.record;
         println!(
             "{}: tool={} transport={} presence={} last_seen_at={} pending={} bytes={}",
             r.agent_id,
@@ -3006,28 +2770,21 @@ fn cowork_agents_command(cwd: &Path, now: Option<&str>) -> Result<()> {
             s.pending_count,
             s.pending_bytes
         );
-        if let Some(t) = r.tmux_target {
-            println!("  tmux_target={t}");
-        }
-        for m in s.preview {
+        opt_ln("  tmux_target=", r.tmux_target.as_deref());
+        for m in &s.preview {
             println!("  from {} @ {}: {}", m.from, m.pushed_at, m.content);
         }
-    }
+    });
     Ok(())
 }
 
 fn cowork_peek_command(a: CoworkPeekArgs) -> Result<()> {
-    let target = PeekTool::from_str_ci(&a.tool)
+    let tool = PeekTool::from_str_ci(&a.tool)
         .ok_or_else(|| anyhow::anyhow!("unknown tool `{}`: expected claude|codex", a.tool))?;
-    let req = PeekRequest {
-        tool: target,
-        limit: a.limit,
-        since: a.since,
-        cwd: a.cf.cwd,
-        caller_tool: None,
-        home_override: None,
-    };
-    let resp = peek::peek_partner(req).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let resp = peek::peek_partner(map_fields!(a => PeekRequest {
+        limit, since; tool: tool, cwd: a.cf.cwd, caller_tool: None, home_override: None,
+    }))
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     emit_u(&resp, &a.cf.format, |r| {
         println!(
             "partner={} active={} session={}",
@@ -3049,27 +2806,27 @@ fn cowork_session_close_command(a: CoworkSessionCloseArgs) -> Result<()> {
     check_u(&a.format)?;
     let home = inbox::mempal_home();
     let session = bus::update_session_status(&home, &a.s.cwd, &a.s.session_id, "closed")?;
-    let capture = if a.capture {
-        let db = open_opt_db(a.execute)?;
-        let req = CoworkCaptureRequest {
-            summary_source: "handoff".into(),
-            wing: "cowork-capture".into(),
-            room: None,
-            thread_id: None,
-            channel: None,
-            session_id: Some(a.s.session_id),
-            note: Some("Session closed through cowork-session-close.".into()),
-            execute: a.execute,
-        };
-        Some(bus::capture_handoff_to_memory(
-            db.as_ref(),
-            &home,
-            &a.s.cwd,
-            req,
-        )?)
-    } else {
-        None
-    };
+    let capture = a
+        .capture
+        .then(|| -> Result<_> {
+            let db = open_opt_db(a.execute)?;
+            Ok(bus::capture_handoff_to_memory(
+                db.as_ref(),
+                &home,
+                &a.s.cwd,
+                CoworkCaptureRequest {
+                    summary_source: "handoff".into(),
+                    wing: "cowork-capture".into(),
+                    room: None,
+                    thread_id: None,
+                    channel: None,
+                    session_id: Some(a.s.session_id),
+                    note: Some("Session closed through cowork-session-close.".into()),
+                    execute: a.execute,
+                },
+            )?)
+        })
+        .transpose()?;
     let mut rep = json!({ "session": session });
     if let Some(c) = &capture {
         rep["capture"] = json!(c);
@@ -3084,16 +2841,10 @@ fn cowork_session_close_command(a: CoworkSessionCloseArgs) -> Result<()> {
 
 fn cowork_capture_command(a: CoworkCaptureArgs) -> Result<()> {
     let db = open_opt_db(a.execute)?;
-    let req = CoworkCaptureRequest {
-        summary_source: a.summary_source,
-        wing: a.wing,
-        room: a.room,
-        thread_id: a.scope.thread_id,
-        channel: a.scope.channel,
-        session_id: a.scope.session_id,
-        note: a.note,
-        execute: a.execute,
-    };
+    let req = map_fields!(a => CoworkCaptureRequest {
+        summary_source, wing, room, note, execute;
+        thread_id: a.scope.thread_id, channel: a.scope.channel, session_id: a.scope.session_id,
+    });
     let rep =
         bus::capture_handoff_to_memory(db.as_ref(), &inbox::mempal_home(), &a.scope.cf.cwd, req)?;
     emit_str(&rep, &a.scope.cf.format, bus::format_capture_plain)
@@ -3111,9 +2862,7 @@ fn cowork_drain_command(a: CoworkDrainArgs) -> Result<()> {
         let cwd = match (a.cwd, a.cwd_source.as_deref()) {
             (Some(p), None) => p,
             (None, Some("stdin-json")) => {
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                let v: Value = serde_json::from_str(&buf)?;
+                let v: Value = serde_json::from_str(&read_stdin()?)?;
                 PathBuf::from(
                     v.get("cwd")
                         .and_then(Value::as_str)
@@ -3139,18 +2888,36 @@ fn cowork_drain_command(a: CoworkDrainArgs) -> Result<()> {
             s.write_all(out.as_bytes())?;
             s.flush()?;
         }
-        let meta = DrainMeta {
-            injected_as: a.format,
-            hook_runtime: a.hook_runtime,
-            drained_at: peek::format_rfc3339(std::time::SystemTime::now()),
-        };
-        receipts::record_drained(&home, target, &cwd, &msgs, &meta);
+        receipts::record_drained(
+            &home,
+            target,
+            &cwd,
+            &msgs,
+            &DrainMeta {
+                injected_as: a.format,
+                hook_runtime: a.hook_runtime,
+                drained_at: peek::format_rfc3339(std::time::SystemTime::now()),
+            },
+        );
         Ok(())
     })();
     if let Err(e) = inner {
         eprintln!("mempal cowork-drain: {e}");
     }
     Ok(())
+}
+
+fn fmt_receipt_counts<'a>(statuses: impl Iterator<Item = &'a str>) -> String {
+    let (mut p, mut d, mut l) = (0usize, 0usize, 0usize);
+    for st in statuses {
+        match st {
+            "pending" => p += 1,
+            "drained" => d += 1,
+            "lost" => l += 1,
+            _ => {}
+        }
+    }
+    format!("{p} pending, {d} drained, {l} lost")
 }
 
 fn cowork_status_command(cwd: &Path) -> Result<()> {
@@ -3173,10 +2940,12 @@ fn cowork_status_command(cwd: &Path) -> Result<()> {
             if count == 1 { "" } else { "s" },
             body.len()
         );
-        for line in body.lines().take(3) {
-            if let Ok(m) = serde_json::from_str::<inbox::InboxMessage>(line) {
-                println!("  from {} @ {}: {}", m.from, m.pushed_at, m.content);
-            }
+        for m in body
+            .lines()
+            .take(3)
+            .filter_map(|l| serde_json::from_str::<inbox::InboxMessage>(l).ok())
+        {
+            println!("  from {} @ {}: {}", m.from, m.pushed_at, m.content);
         }
     }
     println!();
@@ -3184,17 +2953,14 @@ fn cowork_status_command(cwd: &Path) -> Result<()> {
         Ok(states) => {
             for target in [Tool::Claude, Tool::Codex] {
                 let d = target.dir_name();
-                let n = |st: &str| {
-                    states
-                        .iter()
-                        .filter(|s| s.to == d && s.status == st)
-                        .count()
-                };
                 println!(
-                    "{d} receipts: {} pending, {} drained, {} lost",
-                    n("pending"),
-                    n("drained"),
-                    n("lost")
+                    "{d} receipts: {}",
+                    fmt_receipt_counts(
+                        states
+                            .iter()
+                            .filter(|s| s.to == d)
+                            .map(|s| s.status.as_str())
+                    )
                 );
             }
             println!("see `mempal cowork-receipts --cwd {}`", cwd.display());
@@ -3215,14 +2981,11 @@ fn cowork_receipts_command(cwd: &Path, limit: Option<usize>, format: &str) -> Re
             println!("no delivery receipts for {}", cwd.display());
             return;
         }
-        let n = |st: &str| states.iter().filter(|s| s.status == st).count();
         let sfx = if states.len() == 1 { "" } else { "s" };
         println!(
-            "{} message{sfx} ({} pending, {} drained, {} lost)",
+            "{} message{sfx} ({})",
             states.len(),
-            n("pending"),
-            n("drained"),
-            n("lost")
+            fmt_receipt_counts(states.iter().map(|s| s.status.as_str()))
         );
         for s in states {
             let mut line = format!(
@@ -3233,11 +2996,10 @@ fn cowork_receipts_command(cwd: &Path, limit: Option<usize>, format: &str) -> Re
                 s.to,
                 s.queued_at.as_deref().unwrap_or("-")
             );
-            if let Some(d) = &s.drained_at {
-                let _ = write!(&mut line, " drained={d}");
-            }
-            if let Some(i) = &s.injected_as {
-                let _ = write!(&mut line, " injected_as={i}");
+            for (k, v) in [("drained", &s.drained_at), ("injected_as", &s.injected_as)] {
+                if let Some(v) = v {
+                    let _ = write!(&mut line, " {k}={v}");
+                }
             }
             if let Some(h) = &s.hook_runtime {
                 let _ = write!(&mut line, " hook_runtime={h:?}");
@@ -3283,7 +3045,6 @@ fn upsert_user_prompt_hook(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .context("UserPromptSubmit is not array")?;
-
     let classify = |entry: &Value| -> Option<bool> {
         entry.get("hooks")?.as_array()?.iter().find_map(|h| {
             let cmd = h.get("command")?.as_str()?;
@@ -3303,11 +3064,8 @@ fn upsert_user_prompt_hook(
         arr.retain(|e| classify(e).is_none());
         arr.push(entry_json);
         fs::write(path, serde_json::to_string_pretty(&root)?)?;
-        println!(
-            "✓ {} {}",
-            if stale { msgs.1 } else { msgs.2 },
-            path.display()
-        );
+        let verb = if stale { msgs.1 } else { msgs.2 };
+        println!("✓ {verb} {}", path.display());
     }
     Ok(())
 }
@@ -3361,7 +3119,21 @@ fn cowork_install_hooks_command(global_codex: bool) -> Result<()> {
                     "merged Codex hook into",
                 ),
             )?;
-            if !codex_hooks_feature_enabled(&codex_dir) {
+            let codex_enabled = fs::read_to_string(codex_dir.join("config.toml")).is_ok_and(|c| {
+                c.lines().any(|line| {
+                    line.split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .split_once('=')
+                        .is_some_and(|(k, v)| {
+                            let k = k.trim();
+                            k.strip_prefix("features.").unwrap_or(k) == "codex_hooks"
+                                && v.trim() == "true"
+                        })
+                })
+            });
+            if !codex_enabled {
                 println!(
                     "\n⚠  Codex `codex_hooks` feature is currently disabled.\n   This is an 'under development' feature in shipped Codex and is OFF\n   by default. Without it, ~/.codex/hooks.json is silently ignored and\n   the hook you just installed will never fire on user prompt submit.\n\n   To activate:\n     codex features enable codex_hooks\n\n   Or equivalent: add `codex_hooks = true` under `[features]` in\n     ~/.codex/config.toml"
                 );
@@ -3377,23 +3149,6 @@ fn cowork_install_hooks_command(global_codex: bool) -> Result<()> {
         bail!("cowork-install-hooks failed");
     }
     Ok(())
-}
-
-fn codex_hooks_feature_enabled(codex_dir: &Path) -> bool {
-    fs::read_to_string(codex_dir.join("config.toml")).is_ok_and(|content| {
-        content.lines().any(|line| {
-            line.split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .split_once('=')
-                .is_some_and(|(k, v)| {
-                    let key = k.trim();
-                    key.strip_prefix("features.").unwrap_or(key) == "codex_hooks"
-                        && v.trim() == "true"
-                })
-        })
-    })
 }
 
 // --- Shared utilities ---
