@@ -87,6 +87,8 @@ pub struct SearchResultDto {
     pub anchor_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_anchor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -115,7 +117,22 @@ pub struct RouteDecisionDto {
 
 impl SearchResultDto {
     pub fn with_signals_from_result(v: SearchResult) -> Self {
-        let s = mempal_runtime::aaak::analyze(&v.content);
+        Self::from_result(v, true)
+    }
+
+    pub fn from_result(v: SearchResult, include_signals: bool) -> Self {
+        let (entities, topics, flags, emotions, importance_stars) = if include_signals {
+            let s = mempal_runtime::aaak::analyze(&v.content);
+            (
+                s.entities,
+                s.topics,
+                s.flags,
+                s.emotions,
+                s.importance_stars,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
+        };
         let to_chunk = |c: NeighborChunk| NeighborChunkDto {
             drawer_id: c.drawer_id,
             content: c.content,
@@ -139,11 +156,11 @@ impl SearchResultDto {
                 prev: n.prev.map(to_chunk),
                 next: n.next.map(to_chunk),
             }),
-            entities: s.entities,
-            topics: s.topics,
-            flags: s.flags,
-            emotions: s.emotions,
-            importance_stars: s.importance_stars,
+            entities,
+            topics,
+            flags,
+            emotions,
+            importance_stars,
             memory_kind: v.memory_kind.as_str().into(),
             domain: v.domain.as_str().into(),
             field: v.field,
@@ -153,6 +170,7 @@ impl SearchResultDto {
             anchor_kind: v.anchor_kind.as_str().into(),
             anchor_id: v.anchor_id,
             parent_anchor_id: v.parent_anchor_id,
+            provenance: v.provenance.map(|p| p.as_str().into()),
         }
     }
 }
@@ -318,6 +336,9 @@ pub struct AdminToolRequest {
     /// Include full MEMORY_PROTOCOL and AAAK spec on status (default false).
     #[serde(default)]
     pub include_protocol: Option<bool>,
+    /// Full unpruned status (default false).
+    #[serde(default)]
+    pub verbose: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -346,8 +367,8 @@ pub struct ScopeCount {
 #[cfg(test)]
 mod tests {
     use mempal_runtime::core::types::{
-        AnchorKind, KnowledgeStatus, KnowledgeTier, MemoryDomain, MemoryKind, RouteDecision,
-        SearchResult,
+        AnchorKind, KnowledgeStatus, KnowledgeTier, MemoryDomain, MemoryKind, Provenance,
+        RouteDecision, SearchResult,
     };
     use serde::Serialize;
     use serde_json::Value;
@@ -372,6 +393,7 @@ mod tests {
             anchor_kind: AnchorKind::Repo,
             anchor_id: "repo://signals".to_string(),
             parent_anchor_id: None,
+            provenance: None,
             similarity: 0.91,
             route: RouteDecision {
                 wing: Some("mempal".to_string()),
@@ -488,8 +510,34 @@ mod tests {
             anchor_kind: String::new(),
             anchor_id: String::new(),
             parent_anchor_id: None,
+            provenance: None,
         };
         assert_required_props_serialized(&item_schema, &empty_dto);
+    }
+
+    #[test]
+    fn test_from_result_lazy_aaak_and_provenance_serialization() {
+        let mut res = sample_result("We decided to use Arc<Mutex<>> for shared state");
+        res.provenance = Some(Provenance::Human);
+
+        let lazy = SearchResultDto::from_result(res.clone(), false);
+        assert!(lazy.entities.is_empty());
+        assert!(lazy.topics.is_empty());
+        assert!(lazy.flags.is_empty());
+        assert!(lazy.emotions.is_empty());
+        assert_eq!(lazy.importance_stars, 0);
+        assert_eq!(lazy.provenance.as_deref(), Some("human"));
+        let lazy_json = serde_json::to_value(&lazy).expect("serialize lazy dto");
+        assert_eq!(lazy_json["provenance"], serde_json::json!("human"));
+
+        let mut no_prov = res;
+        no_prov.provenance = None;
+        let full = SearchResultDto::from_result(no_prov, true);
+        assert!(!full.entities.is_empty());
+        assert!(full.flags.contains(&"DECISION".to_string()));
+        assert!(full.importance_stars >= 2);
+        let full_json = serde_json::to_value(&full).expect("serialize full dto");
+        assert!(full_json.get("provenance").is_none());
     }
 
     #[test]

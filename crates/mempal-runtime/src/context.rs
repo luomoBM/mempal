@@ -1,6 +1,6 @@
 #![warn(clippy::all)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -11,12 +11,16 @@ use crate::core::{
     db::{Database, DbError},
     types::{
         AnchorKind, KnowledgeCard, KnowledgeCardFilter, KnowledgeEvidenceRole, KnowledgeStatus,
-        KnowledgeTier, MemoryDomain, MemoryKind, RouteDecision, TriggerHints,
+        KnowledgeTier, MemoryDomain, MemoryKind, Provenance, RouteDecision, TriggerHints,
     },
 };
 use crate::dto;
 use crate::embed::{EmbedError, Embedder};
-use crate::search::{SearchError, SearchFilters, SearchOptions, search_with_vector_options};
+use crate::search::{
+    DEFAULT_PER_SOURCE_CAP, ScoredSearchHit, SearchError, SearchFilters, SearchOptions,
+    SourceCapKey, collect_multi_chunk_manual_sources, search_with_vector_scored, should_cap_source,
+    source_cap_key,
+};
 
 pub type Result<T> = std::result::Result<T, ContextError>;
 
@@ -39,6 +43,13 @@ pub enum ContextError {
 pub const DISTILL_SIGNAL_MIN_EVIDENCE: i64 = 5;
 pub const DISTILL_SIGNAL_MAX_SUGGESTIONS: usize = 3;
 pub const DISTILL_SIGNAL_SAMPLE_LIMIT: usize = 3;
+const EVIDENCE_MIN_COSINE_SIM: f32 = 0.32;
+const EVIDENCE_RELATIVE_DROP: f32 = 0.15;
+
+fn effective_vector_similarity(qvec_norm: f32, vec_distance: f32) -> f32 {
+    let normalized_dist = vec_distance / qvec_norm;
+    (1.0 - 0.5 * normalized_dist * normalized_dist).clamp(-1.0, 1.0)
+}
 
 dto! {
     struct ContextRequest {
@@ -69,6 +80,7 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] status: Option<KnowledgeStatus>,
         anchor_kind: AnchorKind, anchor_id: String,
         #[serde(skip_serializing_if = "Option::is_none")] parent_anchor_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] provenance: Option<Provenance>,
         #[serde(skip_serializing_if = "Option::is_none")] trigger_hints: Option<TriggerHints>,
         #[serde(skip_serializing_if = "Vec::is_empty", default)] evidence_citations: Vec<ContextEvidenceCitation>,
     }
@@ -134,14 +146,25 @@ pub async fn assemble_context<E: Embedder + ?Sized>(
     assemble_context_with_vector(db, req, &qvec)
 }
 
+type SearchCacheKey = (
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
+
 struct Assembler<'a> {
     db: &'a Database,
     query: &'a str,
     field: Option<String>,
     qvec: &'a [f32],
+    qvec_norm: f32,
     route: RouteDecision,
     seen: BTreeSet<String>,
     rem: usize,
+    search_cache: HashMap<SearchCacheKey, Vec<ScoredSearchHit>>,
+    ev_source_counts: HashMap<SourceCapKey, usize>,
 }
 
 impl<'a> Assembler<'a> {
@@ -152,6 +175,53 @@ impl<'a> Assembler<'a> {
             *cap -= 1;
         }
         ok
+    }
+
+    fn cached_search(
+        &mut self,
+        anc: &AnchorCandidate,
+        kind: &MemoryKind,
+        ts: Option<(&KnowledgeTier, &KnowledgeStatus)>,
+        limit: usize,
+    ) -> Result<Vec<ScoredSearchHit>> {
+        let key: SearchCacheKey = (
+            kind.as_str(),
+            ts.map(|(t, _)| t.as_str()),
+            ts.map(|(_, s)| s.as_str()),
+            anc.domain.as_str(),
+            anc.anchor_kind.as_str(),
+        );
+        if let Some(cached) = self.search_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let opts = SearchOptions {
+            filters: SearchFilters {
+                memory_kind: Some(kind.as_str().into()),
+                domain: Some(anc.domain.as_str().into()),
+                field: self.field.clone(),
+                tier: ts.map(|(t, _)| t.as_str().into()),
+                status: ts.map(|(_, s)| s.as_str().into()),
+                anchor_kind: Some(anc.anchor_kind.as_str().into()),
+            },
+            ..Default::default()
+        };
+        let fetch_limit = if matches!(kind, MemoryKind::Evidence) {
+            limit.saturating_mul(3).min(48).max(limit)
+        } else {
+            limit
+        };
+        let hits = search_with_vector_scored(
+            self.db,
+            self.query,
+            self.qvec,
+            self.route.clone(),
+            opts,
+            fetch_limit,
+            false,
+        )
+        .map_err(ContextError::Search)?;
+        self.search_cache.insert(key, hits.clone());
+        Ok(hits)
     }
 
     fn search_into(
@@ -165,38 +235,61 @@ impl<'a> Assembler<'a> {
         if self.rem == 0 || *cap == 0 {
             return Ok(());
         }
-        let opts = SearchOptions {
-            filters: SearchFilters {
-                memory_kind: Some(kind.as_str().into()),
-                domain: Some(anc.domain.as_str().into()),
-                field: self.field.clone(),
-                tier: ts.map(|(t, _)| t.as_str().into()),
-                status: ts.map(|(_, s)| s.as_str().into()),
-                anchor_kind: Some(anc.anchor_kind.as_str().into()),
-            },
-            ..Default::default()
+        let hits = self.cached_search(anc, &kind, ts, *cap)?;
+        let is_evidence = matches!(kind, MemoryKind::Evidence);
+        let anchor_hits: Vec<ScoredSearchHit> = hits
+            .into_iter()
+            .filter(|h| h.result.anchor_id == anc.anchor_id)
+            .collect();
+        let multi_chunk_manual = if is_evidence {
+            collect_multi_chunk_manual_sources(&anchor_hits)
+        } else {
+            std::collections::HashSet::new()
         };
-        let hits = search_with_vector_options(
-            self.db,
-            self.query,
-            self.qvec,
-            self.route.clone(),
-            opts,
-            *cap,
-        )
-        .map_err(ContextError::Search)?;
-        for r in hits.into_iter().filter(|r| r.anchor_id == anc.anchor_id) {
+        let mut best_vec_sim: Option<f32> = None;
+        for hit in anchor_hits {
             if self.rem == 0 || *cap == 0 {
                 break;
             }
-            if !self.take_slot(r.drawer_id.clone(), cap) {
+            if is_evidence {
+                let sim = hit
+                    .vec_distance
+                    .filter(|_| self.qvec_norm > f32::EPSILON)
+                    .map(|d| effective_vector_similarity(self.qvec_norm, d));
+                if self.qvec_norm > f32::EPSILON && !hit.fts_matched {
+                    let Some(s) = sim else {
+                        continue;
+                    };
+                    if s < EVIDENCE_MIN_COSINE_SIM {
+                        continue;
+                    }
+                    if best_vec_sim.is_some_and(|best| s < best - EVIDENCE_RELATIVE_DROP) {
+                        continue;
+                    }
+                }
+                let src_key = source_cap_key(&hit.result);
+                let cap_source = should_cap_source(&hit, &src_key, &multi_chunk_manual);
+                if cap_source
+                    && self.ev_source_counts.get(&src_key).copied().unwrap_or(0)
+                        >= DEFAULT_PER_SOURCE_CAP
+                {
+                    continue;
+                }
+                if !self.take_slot(hit.result.drawer_id.clone(), cap) {
+                    continue;
+                }
+                if !hit.fts_matched {
+                    if let Some(s) = sim {
+                        best_vec_sim = Some(best_vec_sim.map_or(s, |b| b.max(s)));
+                    }
+                }
+                if cap_source {
+                    *self.ev_source_counts.entry(src_key).or_insert(0) += 1;
+                }
+            } else if !self.take_slot(hit.result.drawer_id.clone(), cap) {
                 continue;
             }
-            let trigger_hints = self
-                .db
-                .get_drawer(&r.drawer_id)
-                .map_err(ContextError::LoadDrawer)?
-                .and_then(|d| d.trigger_hints);
+            let r = hit.result;
             let text = match r.memory_kind {
                 MemoryKind::Knowledge => r
                     .statement
@@ -216,7 +309,8 @@ impl<'a> Assembler<'a> {
                 anchor_kind: r.anchor_kind,
                 anchor_id: r.anchor_id,
                 parent_anchor_id: r.parent_anchor_id,
-                trigger_hints,
+                provenance: r.provenance,
+                trigger_hints: hit.trigger_hints,
                 card_id: None,
                 evidence_citations: Vec::new(),
             });
@@ -266,13 +360,17 @@ pub fn assemble_context_with_vector(
 ) -> Result<ContextPack> {
     let anchors = derive_anchor_chain(&req.cwd, &req.domain)?;
     let f = req.field.trim();
+    let qvec_norm = query_vector.iter().map(|x| x * x).sum::<f32>().sqrt();
     let mut asm = Assembler {
         db,
         query: &req.query,
         field: (!f.is_empty() && f != "*").then(|| f.into()),
         qvec: query_vector,
+        qvec_norm,
         seen: BTreeSet::new(),
         rem: req.max_items,
+        search_cache: HashMap::new(),
+        ev_source_counts: HashMap::new(),
         route: RouteDecision {
             wing: None,
             room: None,
@@ -381,22 +479,16 @@ fn detect_distill_suggestions(db: &Database) -> Result<Vec<DistillSuggestion>> {
 
 fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextItem> {
     let evidence_citations = db
-        .knowledge_evidence_links(&card.id)
+        .knowledge_evidence_links_with_source(&card.id)
         .map_err(ContextError::LoadCard)?
         .into_iter()
-        .map(|link| {
-            let source_file = db
-                .get_drawer(&link.evidence_drawer_id)
-                .map_err(ContextError::LoadDrawer)?
-                .and_then(|d| d.source_file)
-                .unwrap_or_else(|| format!("drawer://{}", link.evidence_drawer_id));
-            Ok(ContextEvidenceCitation {
-                evidence_drawer_id: link.evidence_drawer_id,
-                role: link.role,
-                source_file,
-            })
+        .map(|(link, drawer_source_file)| ContextEvidenceCitation {
+            source_file: drawer_source_file
+                .unwrap_or_else(|| format!("drawer://{}", link.evidence_drawer_id)),
+            evidence_drawer_id: link.evidence_drawer_id,
+            role: link.role,
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     Ok(ContextItem {
         drawer_id: card.id.clone(),
         source_file: format!("knowledge-card://{}", card.id),
@@ -407,6 +499,7 @@ fn context_item_from_card(db: &Database, card: KnowledgeCard) -> Result<ContextI
         anchor_kind: card.anchor_kind,
         anchor_id: card.anchor_id,
         parent_anchor_id: card.parent_anchor_id,
+        provenance: None,
         trigger_hints: card.trigger_hints,
         evidence_citations,
     })

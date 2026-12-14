@@ -10,7 +10,10 @@ use mempal_runtime::core::{
     config::Config,
     db::Database,
     protocol::{MCP_INSTRUCTIONS, MEMORY_PROTOCOL},
-    types::{BootstrapIdentityParts, Drawer, MemoryDomain, MemoryKind, RouteDecision, SourceType},
+    types::{
+        BootstrapIdentityParts, Drawer, MemoryDomain, MemoryKind, Provenance, RouteDecision,
+        SourceType,
+    },
     utils::{
         build_bootstrap_drawer_id_from_parts_with_source_file, current_timestamp,
         source_file_or_synthetic,
@@ -207,7 +210,7 @@ impl MempalMcpServer {
     }
 
     pub async fn status_json_for_test(&self) -> Result<StatusResponse, ErrorData> {
-        self.mempal_status(false).await.map(|r| r.0)
+        self.mempal_status(false, None).await.map(|r| r.0)
     }
 }
 
@@ -386,24 +389,26 @@ fn dry_ingest_out(drawer_id: String) -> McpOut<IngestResponse> {
 impl MempalMcpServer {
     #[tool(
         name = "mempal_search",
-        description = "Read-only. Vector + FTS search over persistent project memory; prefer over grepping or guessing for past decisions, rationale, and bug history. Every hit carries drawer_id and source_file for citation plus AAAK signals. Compact by default; set verbose=true for full fields."
+        description = "Read-only. Vector + FTS search over persistent project memory; prefer over grepping or guessing for past decisions, rationale, and bug history. Every hit carries drawer_id and source_file for citation. Compact by default; set verbose=true for full text, fields, and AAAK signals."
     )]
     async fn mempal_search(
         &self,
         Parameters(request): Parameters<SearchRequest>,
     ) -> Result<McpOut<SearchResponse>, ErrorData> {
-        let query_vector = self.embed_one(&request.query).await?;
+        let include_signals = request.verbose.unwrap_or(false);
+        let query = request.query;
+        let query_vector = self.embed_one(&query).await?;
         let db = self.open_db()?;
         let route = resolve_route(
             &db,
-            &request.query,
+            &query,
             request.wing.as_deref(),
             request.room.as_deref(),
         )
         .map_err(|e| internal_err(format!("routing failed: {e}")))?;
         let results = search_with_vector_options(
             &db,
-            &request.query,
+            &query,
             &query_vector,
             route,
             SearchOptions {
@@ -413,15 +418,19 @@ impl MempalMcpServer {
             request.top_k.unwrap_or(10),
         )
         .map_err(|e| internal_err(format!("search failed: {e}")))?;
-        Ok(McpOut::rendered(
+        Ok(McpOut::rendered_with_options(
             SearchResponse {
                 results: results
                     .into_iter()
-                    .map(SearchResultDto::with_signals_from_result)
+                    .map(|r| SearchResultDto::from_result(r, include_signals))
                     .collect(),
             },
             compact::PayloadShape::Search,
             request.verbose,
+            compact::RenderOptions {
+                query: Some(query),
+                suppress_no_cards: false,
+            },
         ))
     }
 
@@ -441,15 +450,29 @@ impl MempalMcpServer {
             "brief" => {
                 let (verbose, include_cards) =
                     (request.verbose, request.include_cards.unwrap_or(true));
+                let query = request.query.clone();
                 let pack = self
                     .assemble_mcp_context(request, true, include_cards, |e| {
                         internal_err(format!("brief failed: {e}"))
                     })
                     .await?;
+                let has_no_cards = self
+                    .open_db()?
+                    .active_knowledge_card_count()
+                    .map_err(internal_err)?
+                    == 0;
                 let mut val = to_json_value(&brief_from_context(pack))
                     .map_err(|e| internal_err(format!("failed to serialize response: {e}")))?;
                 fill_brief_verbose_defaults(&mut val);
-                Ok(McpOut::rendered(val, compact::PayloadShape::Brief, verbose))
+                Ok(McpOut::rendered_with_options(
+                    val,
+                    compact::PayloadShape::Brief,
+                    verbose,
+                    compact::RenderOptions {
+                        query: Some(query),
+                        suppress_no_cards: has_no_cards,
+                    },
+                ))
             }
             other => Err(bad_params(format!(
                 "mempal_context: unknown mode `{other}`; valid modes: {}",
@@ -473,7 +496,7 @@ impl MempalMcpServer {
                 let projects = list_projects(&db).map_err(internal_err)?;
                 McpOut::rendered(
                     json!({ "projects": projects }),
-                    compact::PayloadShape::Generic,
+                    compact::PayloadShape::Projects,
                     verbose,
                 )
                 .into_value()
@@ -543,7 +566,7 @@ impl MempalMcpServer {
             }));
         }
 
-        let provenance = anchor::bootstrap_provenance(&SourceType::Manual);
+        let provenance = Provenance::Runtime;
         let drawer_id = build_bootstrap_drawer_id_from_parts_with_source_file(
             &request.wing,
             room,
@@ -681,7 +704,7 @@ impl MempalMcpServer {
         let action = trim_to_option(r.action.as_deref()).unwrap_or("status");
         match action {
             "status" => self
-                .mempal_status(r.include_protocol.unwrap_or(false))
+                .mempal_status(r.include_protocol.unwrap_or(false), r.verbose)
                 .await?
                 .into_value(),
             "doctor" => Ok(self.mempal_doctor()),
@@ -714,6 +737,7 @@ impl MempalMcpServer {
         Parameters(request): Parameters<ContextRequest>,
     ) -> Result<McpOut<ContextPack>, ErrorData> {
         let verbose = request.verbose;
+        let query = request.query.clone();
         let include_evidence = request.include_evidence.unwrap_or(true);
         let include_cards = request
             .include_cards
@@ -721,10 +745,14 @@ impl MempalMcpServer {
         let pack = self
             .assemble_mcp_context(request, include_evidence, include_cards, context_error)
             .await?;
-        Ok(McpOut::rendered(
+        Ok(McpOut::rendered_with_options(
             pack,
-            compact::PayloadShape::Generic,
+            compact::PayloadShape::Pack,
             verbose,
+            compact::RenderOptions {
+                query: Some(query),
+                suppress_no_cards: false,
+            },
         ))
     }
 
@@ -763,6 +791,7 @@ impl MempalMcpServer {
     async fn mempal_status(
         &self,
         include_protocol: bool,
+        verbose: Option<bool>,
     ) -> Result<McpOut<StatusResponse>, ErrorData> {
         let db = self.open_db()?;
         let scopes = db
@@ -783,32 +812,36 @@ impl MempalMcpServer {
                 )
             })
             .unzip();
-        Ok(McpOut::plain(StatusResponse {
-            schema_version: checked_int(
-                db.schema_version().map_err(internal_err)?,
-                "schema_version",
-            )?,
-            normalize_version_current: checked_int(
-                CURRENT_NORMALIZE_VERSION,
-                "normalize_version_current",
-            )?,
-            stale_drawer_count: db
-                .stale_drawer_count(CURRENT_NORMALIZE_VERSION)
-                .map_err(internal_err)?,
-            drawer_count: db.drawer_count().map_err(internal_err)?,
-            taxonomy_count: db.taxonomy_count().map_err(internal_err)?,
-            db_size_bytes: checked_int(
-                db.database_size_bytes().map_err(internal_err)?,
-                "db_size_bytes",
-            )?,
-            diary_rollup_days: checked_int(
-                db.diary_rollup_days().map_err(internal_err)?,
-                "diary_rollup_days",
-            )?,
-            scopes,
-            aaak_spec,
-            memory_protocol,
-        }))
+        Ok(McpOut::rendered(
+            StatusResponse {
+                schema_version: checked_int(
+                    db.schema_version().map_err(internal_err)?,
+                    "schema_version",
+                )?,
+                normalize_version_current: checked_int(
+                    CURRENT_NORMALIZE_VERSION,
+                    "normalize_version_current",
+                )?,
+                stale_drawer_count: db
+                    .stale_drawer_count(CURRENT_NORMALIZE_VERSION)
+                    .map_err(internal_err)?,
+                drawer_count: db.drawer_count().map_err(internal_err)?,
+                taxonomy_count: db.taxonomy_count().map_err(internal_err)?,
+                db_size_bytes: checked_int(
+                    db.database_size_bytes().map_err(internal_err)?,
+                    "db_size_bytes",
+                )?,
+                diary_rollup_days: checked_int(
+                    db.diary_rollup_days().map_err(internal_err)?,
+                    "diary_rollup_days",
+                )?,
+                scopes,
+                aaak_spec,
+                memory_protocol,
+            },
+            compact::PayloadShape::Status,
+            verbose,
+        ))
     }
 
     fn mempal_doctor(&self) -> McpOut<Value> {
@@ -1215,10 +1248,25 @@ mod tests {
         );
 
         let before = db_snapshot(&db_path);
-        let resp = server
+        // Default (!verbose) search skips AAAK signal computation.
+        let compact_resp = server
             .search_json_for_test(json!({"query": "state", "top_k": 2}))
             .await
-            .expect("search");
+            .expect("compact search");
+        assert_eq!(compact_resp.results.len(), 2);
+        for hit in &compact_resp.results {
+            assert!(hit.entities.is_empty());
+            assert!(hit.topics.is_empty());
+            assert!(hit.flags.is_empty());
+            assert!(hit.emotions.is_empty());
+            assert_eq!(hit.importance_stars, 0);
+        }
+
+        // verbose=true computes full AAAK signals (including CJK).
+        let resp = server
+            .search_json_for_test(json!({"query": "state", "top_k": 2, "verbose": true}))
+            .await
+            .expect("verbose search");
         assert_eq!(resp.results.len(), 2);
         let d1 = resp
             .results
@@ -1572,6 +1620,7 @@ mod tests {
         assert_eq!(drawer.memory_kind, MemoryKind::Evidence);
         assert_eq!(drawer.domain, MemoryDomain::Project);
         assert_eq!(drawer.field, "general");
+        assert_eq!(drawer.provenance, Some(Provenance::Runtime));
         assert_eq!(drawer.statement, None);
         assert_eq!(drawer.tier, None);
         assert_eq!(drawer.status, None);
@@ -2182,7 +2231,10 @@ mod tests {
                     "tool",
                 ],
             ),
-            ("mempal_admin", &["action", "drawer_id", "include_protocol"]),
+            (
+                "mempal_admin",
+                &["action", "drawer_id", "include_protocol", "verbose"],
+            ),
         ];
         assert_eq!(tools.len(), expected_props.len());
 
@@ -2382,7 +2434,19 @@ mod tests {
                 .await
                 .expect("verbose search"),
         );
-        assert_wire_matches_dto(server.mempal_status(false).await.expect("status"));
+        assert_wire_matches_dto(
+            server
+                .mempal_status(false, Some(true))
+                .await
+                .expect("verbose status"),
+        );
+        let compact_status = wire_json(
+            server
+                .mempal_status(false, None)
+                .await
+                .expect("compact status"),
+        );
+        assert_eq!(compact_status["scopes"], json!({"mempal": 5}));
         assert_wire_matches_dto(server.mempal_doctor());
 
         // Compact 5-hit search <= 60% of verbose, drops topics, hoists route, keeps citations.
@@ -2547,8 +2611,14 @@ mod tests {
                 .await
                 .expect("verbose projects"),
         );
+        assert_eq!(
+            proj_c["columns"],
+            json!(["wing", "total", "knowledge", "last_activity", "path"])
+        );
         assert!(!proj_c["projects"].as_array().expect("projects").is_empty());
-        assert!(proj_c["projects"][0].get("path").is_none());
+        let first_row = proj_c["projects"][0].as_array().expect("tabular row");
+        assert_eq!(first_row.len(), 5);
+        assert_eq!(first_row[4], Value::Null);
         assert_eq!(proj_v["projects"][0].get("path"), Some(&Value::Null));
 
         // Empty search keeps top-level results: [].
@@ -2576,6 +2646,356 @@ mod tests {
         check::<SearchRequest>(|r| r.verbose);
         check::<ContextRequest>(|r| r.verbose);
         check::<ResumeRequest>(|r| r.verbose);
+        let admin_v: AdminToolRequest =
+            serde_json::from_value(json!({"action": "status", "verbose": true}))
+                .expect("admin verbose");
+        let admin_d: AdminToolRequest =
+            serde_json::from_value(json!({"action": "status"})).expect("admin default");
+        assert_eq!(admin_v.verbose, Some(true));
+        assert!(!admin_d.verbose.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn test_p123_status_wing_map_with_literal_underscore_room_and_verbose() {
+        let (_tempdir, db_path, server) = setup_server();
+        let insert = |id: &str, wing: &str, room: Option<&str>| {
+            let db = Database::open(&db_path).expect("open db");
+            let drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+                id: id.to_string(),
+                content: format!("content for {id}"),
+                wing: wing.to_string(),
+                room: room.map(str::to_string),
+                source_file: Some(format!("/tmp/{id}.md")),
+                source_type: SourceType::Manual,
+                added_at: "1713000000".to_string(),
+                chunk_index: Some(0),
+                importance: 1,
+            });
+            db.insert_drawer(&drawer).expect("insert drawer");
+        };
+        insert("d1", "solo", None);
+        insert("d2", "solo", None);
+        insert("d3", "mixed", None);
+        insert("d4", "mixed", Some("_"));
+        insert("d5", "mixed", Some("ops"));
+        insert("d6", "rooms_only", Some("core"));
+
+        let compact = wire_json(
+            server
+                .mempal_admin(Parameters(AdminToolRequest::default()))
+                .await
+                .expect("compact status"),
+        );
+        assert_eq!(
+            compact["scopes"],
+            json!({
+                "solo": 2,
+                "mixed": {"": 1, "_": 1, "ops": 1},
+                "rooms_only": {"core": 1}
+            })
+        );
+
+        let verbose = wire_json(
+            server
+                .mempal_admin(Parameters(AdminToolRequest {
+                    action: Some("status".to_string()),
+                    verbose: Some(true),
+                    ..AdminToolRequest::default()
+                }))
+                .await
+                .expect("verbose status"),
+        );
+        assert!(verbose["scopes"].is_array());
+        assert_eq!(verbose["scopes"].as_array().expect("scopes").len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_p123_resume_tabular_projects_and_ambiguous_candidates_intact() {
+        let (_tempdir, db_path, server) = setup_server();
+        for (id, wing) in [("d_a", "alpha-app"), ("d_b", "alpha-cli")] {
+            let db = Database::open(&db_path).expect("open db");
+            let drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+                id: id.to_string(),
+                content: format!("work in {wing}"),
+                wing: wing.to_string(),
+                room: None,
+                source_file: Some(format!("/tmp/{id}.md")),
+                source_type: SourceType::Manual,
+                added_at: "1713000000".to_string(),
+                chunk_index: Some(0),
+                importance: 1,
+            });
+            db.insert_drawer(&drawer).expect("insert");
+        }
+
+        // query: None -> tabular JSON
+        let list_c = wire_json(
+            server
+                .mempal_resume(Parameters(ResumeRequest::default()))
+                .await
+                .expect("compact list"),
+        );
+        assert_eq!(
+            list_c["columns"],
+            json!(["wing", "total", "knowledge", "last_activity", "path"])
+        );
+        assert_eq!(list_c["projects"].as_array().expect("rows").len(), 2);
+
+        // query: Some("alpha") -> Ambiguous branch preserves structured `candidates` objects.
+        let amb = wire_json(
+            server
+                .mempal_resume(Parameters(ResumeRequest {
+                    query: Some("alpha".to_string()),
+                    ..ResumeRequest::default()
+                }))
+                .await
+                .expect("ambiguous resume"),
+        );
+        assert_eq!(amb["resolution"], "ambiguous");
+        let candidates = amb["candidates"].as_array().expect("candidates");
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].is_object());
+        assert!(candidates[0].get("wing").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_p123_p124_search_lazy_aaak_rollup_excerpt_and_inverted_provenance() {
+        let (_tempdir, db_path, server) = setup_server();
+        let insert_with_prov = |id: &str, content: &str, source: &str, prov: Provenance| {
+            let db = Database::open(&db_path).expect("open db");
+            let mut drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+                id: id.to_string(),
+                content: content.to_string(),
+                wing: "mempal".to_string(),
+                room: Some("ops".to_string()),
+                source_file: Some(source.to_string()),
+                source_type: SourceType::Manual,
+                added_at: "1713000000".to_string(),
+                chunk_index: Some(0),
+                importance: 2,
+            });
+            drawer.provenance = Some(prov);
+            db.insert_drawer(&drawer).expect("insert drawer");
+            db.insert_vector(id, &[0.1, 0.2, 0.3])
+                .expect("insert vector");
+        };
+
+        let long_rollup = format!(
+            "{}\n\n---\n\nMATCH_ROLLUP_ENTRY: Atomic reindex swap avoids sqlite-vec corruption.\n\n---\n\n{}",
+            "Earlier unrelated diary entry. ".repeat(35),
+            "Later unrelated diary entry. ".repeat(35),
+        );
+        assert!(long_rollup.chars().count() > 1200);
+
+        insert_with_prov(
+            "d_runtime_long",
+            &long_rollup,
+            "agent-diary://claude/2026-12-13",
+            Provenance::Runtime,
+        );
+        insert_with_prov(
+            "d_human_short",
+            "User verbatim rule on atomic reindex swap.",
+            "/tmp/human.md",
+            Provenance::Human,
+        );
+        insert_with_prov(
+            "d_research_short",
+            "Research report on atomic reindex swap.",
+            "/tmp/research.md",
+            Provenance::Research,
+        );
+
+        let compact = wire_json(
+            server
+                .mempal_search(Parameters(SearchRequest {
+                    query: "atomic reindex swap".to_string(),
+                    top_k: Some(5),
+                    ..SearchRequest::default()
+                }))
+                .await
+                .expect("compact search"),
+        );
+        let hits = compact["results"].as_array().expect("hits");
+        assert_eq!(hits.len(), 3);
+
+        let rt = hits
+            .iter()
+            .find(|h| h["drawer_id"] == "d_runtime_long")
+            .expect("runtime hit");
+        assert_eq!(rt["truncated"], json!(true));
+        let excerpt = rt["content"].as_str().expect("excerpt");
+        assert!(excerpt.contains("MATCH_ROLLUP_ENTRY"));
+        assert!(excerpt.chars().count() <= 1200);
+        assert!(rt.get("prov").is_none() && rt.get("provenance").is_none());
+        for pruned in [
+            "entities",
+            "emotions",
+            "importance_stars",
+            "flags",
+            "domain",
+            "field",
+            "memory_kind",
+            "anchor_kind",
+            "anchor_id",
+        ] {
+            assert!(rt.get(pruned).is_none(), "compact hit kept {pruned}");
+        }
+
+        let hu = hits
+            .iter()
+            .find(|h| h["drawer_id"] == "d_human_short")
+            .expect("human hit");
+        assert_eq!(hu["prov"], "human");
+        assert!(hu.get("truncated").is_none());
+
+        let res = hits
+            .iter()
+            .find(|h| h["drawer_id"] == "d_research_short")
+            .expect("research hit");
+        assert_eq!(res["prov"], "research");
+
+        // verbose=true returns full verbatim rollup, full provenance, and AAAK signals.
+        let verbose = wire_json(
+            server
+                .mempal_search(Parameters(SearchRequest {
+                    query: "atomic reindex swap".to_string(),
+                    top_k: Some(5),
+                    verbose: Some(true),
+                    ..SearchRequest::default()
+                }))
+                .await
+                .expect("verbose search"),
+        );
+        let v_rt = verbose["results"]
+            .as_array()
+            .expect("verbose hits")
+            .iter()
+            .find(|h| h["drawer_id"] == "d_runtime_long")
+            .expect("verbose runtime hit");
+        assert_eq!(v_rt["content"].as_str(), Some(long_rollup.as_str()));
+        assert_eq!(v_rt["provenance"], "runtime");
+        assert!(v_rt.get("truncated").is_none());
+        assert!(v_rt.get("entities").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_p123_brief_dedup_no_cards_suppression_and_smaller_than_pack() {
+        let (_tempdir, db_path, server) = setup_server();
+        for idx in 0..3 {
+            let body = format!(
+                "Context analysis #{idx}: {} TODO: follow up on delivery receipts and schema budget before release. {}",
+                "Detailed background log on delivery receipts. ".repeat(18),
+                "Additional postmortem details. ".repeat(18),
+            );
+            assert!(body.chars().count() > 1200);
+            let db = Database::open(&db_path).expect("open db");
+            let mut drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+                id: format!("d_long_ev_{idx}"),
+                content: body,
+                wing: "mempal".to_string(),
+                room: Some("ops".to_string()),
+                source_file: Some(format!("/tmp/ev_{idx}.md")),
+                source_type: SourceType::Manual,
+                added_at: "1713000000".to_string(),
+                chunk_index: Some(0),
+                importance: 3,
+            });
+            drawer.provenance = Some(if idx == 0 {
+                Provenance::Human
+            } else {
+                Provenance::Runtime
+            });
+            db.insert_drawer(&drawer).expect("insert");
+            db.insert_vector(&format!("d_long_ev_{idx}"), &[0.1, 0.2, 0.3])
+                .expect("vec");
+        }
+
+        let pack_text = only_text(
+            server
+                .mempal_context(Parameters(ContextRequest {
+                    query: "delivery receipts schema budget".to_string(),
+                    mode: Some("pack".to_string()),
+                    ..ContextRequest::default()
+                }))
+                .await
+                .expect("compact pack"),
+        );
+        let brief_text = only_text(
+            server
+                .mempal_context(Parameters(ContextRequest {
+                    query: "delivery receipts schema budget".to_string(),
+                    mode: Some("brief".to_string()),
+                    ..ContextRequest::default()
+                }))
+                .await
+                .expect("compact brief"),
+        );
+        assert!(
+            brief_text.len() < pack_text.len(),
+            "compact brief ({} B) must be smaller than compact pack ({} B)",
+            brief_text.len(),
+            pack_text.len()
+        );
+
+        let brief: Value = serde_json::from_str(&brief_text).expect("brief json");
+        assert!(brief.get("entities").is_none());
+        let unresolved = brief["unresolved_items"].as_array().expect("unresolved");
+        assert!(!unresolved.is_empty());
+        for item in unresolved {
+            assert!(item.get("drawer_id").is_some());
+            assert!(item["snippet"].as_str().is_some_and(|s| s.contains("TODO")));
+            assert!(item.get("citation").is_none());
+        }
+        let uncs = brief["uncertainty"].as_array().expect("uncertainty");
+        assert!(
+            !uncs.iter().any(|u| u["kind"] == "no_cards"),
+            "0-card DB must suppress no_cards uncertainty in compact brief"
+        );
+        assert!(
+            !brief["next_actions"]
+                .as_array()
+                .expect("next_actions")
+                .iter()
+                .any(|a| a.as_str().is_some_and(|s| s.contains("knowledge card"))),
+            "0-card DB must suppress knowledge card boilerplate in compact brief"
+        );
+        let unres_unc = uncs
+            .iter()
+            .find(|u| u["kind"] == "unresolved_items")
+            .expect("unresolved_items uncertainty");
+        assert!(unres_unc.get("citations").is_none());
+        assert!(
+            unres_unc["drawer_ids"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+
+        for ev in brief["evidence"].as_array().expect("evidence") {
+            assert_eq!(ev["truncated"], json!(true));
+            assert!(ev["text"].as_str().expect("text").chars().count() <= 600);
+        }
+
+        // Seeding a card (even when include_cards=false) keeps no_cards uncertainty.
+        seed_card_fixture(&db_path, "card_real", "d_card_ev", "/tmp/card_ev.md");
+        let brief_with_db_card = wire_json(
+            server
+                .mempal_context(Parameters(ContextRequest {
+                    query: "delivery receipts schema budget".to_string(),
+                    mode: Some("brief".to_string()),
+                    include_cards: Some(false),
+                    ..ContextRequest::default()
+                }))
+                .await
+                .expect("brief with db card"),
+        );
+        assert!(
+            brief_with_db_card["uncertainty"]
+                .as_array()
+                .expect("uncs")
+                .iter()
+                .any(|u| u["kind"] == "no_cards")
+        );
     }
 
     #[tokio::test]

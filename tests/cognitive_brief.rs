@@ -72,6 +72,13 @@ fn test_cli_brief_json_plain_empty_and_invalid_format() {
     );
     assert!(!brief["key_facts"].as_array().expect("kf").is_empty());
     assert!(!brief["evidence"].as_array().expect("ev").is_empty());
+    assert_eq!(brief["evidence"][0]["citation"]["provenance"], "human");
+    assert!(
+        brief["key_facts"][0]["citation"]
+            .get("provenance")
+            .is_none()
+    );
+    assert!(brief["cards"][0]["citation"].get("provenance").is_none());
     assert!(
         brief["uncertainty"].is_array()
             && !brief["next_actions"].as_array().expect("na").is_empty()

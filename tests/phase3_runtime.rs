@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use common::{
     CliHome, assert_has, assert_json, evidence_drawer, evidence_link, insert_with_vec,
-    knowledge_card, vec384,
+    knowledge_card, start_embedding_stub, vec384,
 };
 use mempal::core::config::Config;
 use mempal::core::db::Database;
@@ -532,10 +532,13 @@ fn test_cli_phase3_evaluator_advise_and_research_plans() {
 
     let r2 = p.write_report("r2.json", &json!({"report_id": "research_p67_002", "title": "Research adapter evidence", "sources": [{"id": "src_1", "url": "https://example.invalid/a"}], "findings": [{"summary": "First finding becomes research evidence."}, {"summary": "Second finding becomes research evidence."}], "candidate_insights": []}).to_string());
     let r2_s = r2.to_str().expect("utf8");
+    let (endpoint, handle) = start_embedding_stub(1, 2, "research evidence.", true, vec384(0.25));
+    p.0.write_api_config(&endpoint);
     let ex1 = p.check(
         &format!("research-ingest-plan '{r2_s}' --execute"),
         json!({"valid": true, "writes": true, "created_count": 2, "skipped_count": 0}),
     );
+    handle.join().expect("join embedding stub");
     let drawers = ex1["evidence_drawers"].as_array().expect("d");
     let db = p.0.db();
     assert_eq!(

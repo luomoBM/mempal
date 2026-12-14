@@ -376,6 +376,8 @@ pub struct SearchResult {
     pub anchor_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_anchor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
     pub similarity: f32,
     pub route: RouteDecision,
     #[serde(skip)]

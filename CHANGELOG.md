@@ -24,22 +24,69 @@ reduction), `initialize.instructions` (`MCP_INSTRUCTIONS`) drops from 21,915 to
 at most 2,000 chars, and default `mempal_admin(action="status")` drops from
 ~30,104 chars to ~1 KB (`include_protocol=true` opt-in).
 
+### Added
+
+- **Offline provenance backfill CLI (`mempal provenance backfill`, P124, schema v9).**
+  Added `mempal provenance backfill [--dry-run | --execute] [--all-manual]`
+  (default `--dry-run`) to update legacy `manual` evidence drawers in place from
+  `provenance='human'` to `'runtime'` while preserving `drawer_id`, foreign
+  keys, vectors, and FTS5 entries. Default scope targets agent/hook/synthetic
+  `source_file` patterns; `--all-manual` extends to all manual evidence rows,
+  and `--execute` appends a summary record to `~/.mempal/audit.jsonl`.
+
 ### Changed
 
 - **Single text payload, no `outputSchema` (P118).** Every tool result is one
   compact JSON text content block; `structuredContent` is no longer sent and the
   tools advertise no `outputSchema`. Input schemas are compressed. Tool results
   were previously sent twice (text + structured).
-- **Compact read payloads by default (P119).** `mempal_search`, `mempal_context`
-  (including `mode=brief`), and `mempal_resume` prune `null`, empty arrays, and
-  empty objects, round `similarity` to 3 decimals, hoist the per-query `route`
-  to the top level, and shrink brief summary counts. Pass `verbose=true` to get
-  the exact pre-0.10 field set. Behavior change to note:
-  - The P7 five AAAK-derived signals (`entities` / `topics` / `flags` /
-    `emotions` / `importance_stars`) now ship in full only in verbose mode; in
-    compact mode `topics` is dropped and empty signals are omitted.
-  - The P110 always-on-wire `tunnel_hints` now holds only in verbose mode.
+- **Compact read payloads by default (P119, P123, schema v9).** `mempal_search`,
+  `mempal_context` (including `mode=brief`), `mempal_resume`, and
+  `mempal_admin(action="status")` prune `null`, empty arrays, and empty objects,
+  round `similarity` to 3 decimals, hoist the per-query `route` to the top
+  level, and shrink response overhead. Pass `verbose=true` to retrieve full
+  untruncated DTOs and metadata:
+  - **`mempal_admin(action="status")` wing-map JSON:** collapses `scopes` into
+    lossless wing-grouped counts (`"wing": N` or `"wing": {"": N, "room": M}`
+    with empty string `""` for unroomed drawers); pass `verbose=true` for the
+    full `StatusResponse` DTO.
+  - **`mempal_resume()` tabular project list:** omitting `query` returns a
+    compact tabular JSON array (`columns` + `projects`, omitting redundant
+    `evidence = total - knowledge`); pass `verbose=true` for full
+    `ProjectSummary` objects (`Ambiguous` candidates stay unchanged).
+  - **`mempal_context(mode="brief")` deduplication & de-bloat:** folds
+    `unresolved_items` already present in `key_facts`/`evidence`/`cards` into
+    `{"drawer_id", "snippet"}`, replaces `uncertainty[*].citations` with
+    `drawer_ids`, omits noisy `entities` in compact mode, suppresses empty-card
+    `"no_cards"` uncertainty and card-creation boilerplate when no cards exist,
+    and emits compact query-window excerpts (`truncated: true`) for long
+    `brief.evidence` items, hoisting uniform anchor metadata onto top-level
+    `anchor` when all citations share one anchor.
+  - **`mempal_search` lazy AAAK signals & query-window excerpting:** the P7
+    AAAK-derived signals (`entities` / `topics` / `flags` / `emotions` /
+    `importance_stars`, including `jieba-rs` segmentation) are now computed
+    lazily only when `verbose=true` (skipping tokenization in default compact
+    mode); oversized drawers (`> 1,200` chars, e.g. UTC-day diary rollups) emit
+    highest-overlap query-window excerpts with `truncated: true` (`verbose=true`
+    returns full verbatim text and full metadata; non-empty `tunnel_hints` are
+    preserved in compact mode).
+  - **`mempal_context` evidence backfill quality:** `mode="pack"` applies a
+    relevance floor and per-source chunk cap on evidence backfill to prevent
+    low-similarity filler and single-file chunk flooding, drops empty
+    `distill_suggestions`, hoists uniform anchor metadata, and excerpts
+    oversized evidence drawers (`truncated: true`).
   - `drawer_id` and `source_file` are never removed.
+- **Provenance closure (P124, zero-migration schema v9).** MCP `mempal_ingest`
+  and CLI `cowork capture` unconditionally stamp `Provenance::Runtime` with
+  zero new MCP parameters (`+0` schema chars), keeping `human` for conversation
+  imports/direct human records and `research` for project/research sources.
+  `SearchResult`, `ContextItem`, and `BriefCitation` expose optional
+  `provenance`; compact MCP reads omit default `"runtime"` and highlight scarce
+  `"human"` / `"research"` entries as `"prov"` (`verbose=true` returns full
+  `"provenance"`).
+- **Default search safety (P125-v9, zero-migration schema v9).** MCP
+  `mempal_search` and default CLI `mempal search` now exclude `demoted` and
+  `retired` knowledge drawers unless `--status` is explicitly passed on the CLI.
 - **Short instructions contract & slim default `status` (P120, P122).** MCP
   `initialize.instructions` (`MCP_INSTRUCTIONS`) is now at most 2,000 chars of
   `WHEN -> CALL -> VERIFY / WRITE_GATE` rules referencing only the 6 online MCP
@@ -79,10 +126,12 @@ at most 2,000 chars, and default `mempal_admin(action="status")` drops from
     or Codex inboxes when `target_tool` (`"claude"` or `"codex"`) is explicit,
     recording sanitized `ClientInfo.name` (fallback `"mcp-client"`) as `from`
     and returning a receipt `message_id`.
-  - **3-action `mempal_admin` (`status` default, `doctor`, `delete`; 3
-    parameters: `action`, `drawer_id`, `include_protocol`).** `doctor` now
-    reports the 6 online MCP tools and pruned 3-action `cowork` / `admin`
-    surfaces.
+  - **3-action `mempal_admin` (`status` default, `doctor`, `delete`; 4
+    parameters: `action`, `drawer_id`, `include_protocol`, `verbose`).**
+    `status` returns compact wing-grouped scopes by default (`verbose=true` for
+    the full DTO; `include_protocol=true` for full `MEMORY_PROTOCOL` +
+    `aaak_spec`); `doctor` reports the 6 online MCP tools and pruned 3-action
+    `cowork` / `admin` surfaces.
 - Workspace crates and internal path dependencies bumped to 0.10.0.
 
 ### Migration: 0.9.x (and intermediate P121) -> 0.10.0 surface
@@ -98,7 +147,7 @@ at most 2,000 chars, and default `mempal_admin(action="status")` drops from
 | `mempal_peek_partner` | MCP `mempal_cowork` | `action=peek_partner` (optional `cwd`) |
 | `mempal_session_peek` | MCP `mempal_cowork` | `action=session_peek` (`tool` + `cwd`) |
 | `mempal_cowork_push` | MCP `mempal_cowork` | `action=push` (`target_tool` optional for Claude/Codex, required for third-party MCP clients) |
-| `mempal_status` | MCP `mempal_admin` | `action=status` (default; slim ~1 KB summary, add `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`) |
+| `mempal_status` | MCP `mempal_admin` | `action=status` (default; compact wing-map summary, `verbose=true` for full DTO, `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`) |
 | `mempal_doctor` | MCP `mempal_admin` | `action=doctor` (or CLI `mempal doctor`) |
 | `mempal_delete` | MCP `mempal_admin` | `action=delete` (`drawer_id`) |
 | `mempal_knowledge_distill` / `mempal_knowledge` (`distill`) | CLI `mempal knowledge distill` | `--tier`, `--statement`, `--supporting-ref`, ... |

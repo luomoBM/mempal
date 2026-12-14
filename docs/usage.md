@@ -131,6 +131,7 @@ Use this when you already know the concepts and just need the right command quic
 | `mempal taxonomy list` | inspect current routing keywords |
 | `mempal taxonomy edit <WING> <ROOM> --keywords ...` | tune routing behavior |
 | `mempal reindex` | re-embed all drawers after model/backend change |
+| `mempal provenance backfill [--dry-run \| --execute] [--all-manual]` | backfill legacy manual evidence drawers from `human` to `runtime` provenance in place (default `--dry-run`) |
 | `mempal status` | schema version, drawer counts, triples, deleted drawers, scopes |
 | `mempal delete <DRAWER_ID>` | soft-delete one drawer |
 | `mempal purge [--before ...]` | permanently remove soft-deleted drawers |
@@ -359,6 +360,29 @@ What a search result includes:
 
 If you care about deterministic scope, pass `--wing` and optionally `--room` explicitly instead of relying on routing.
 
+By default, `mempal search` (and MCP `mempal_search`) excludes `demoted` and `retired` knowledge drawers so obsolete rules do not leak into active results. Pass `--status demoted` or `--status retired` on the CLI to inspect them explicitly.
+
+### Provenance Backfill
+
+MCP `mempal_ingest` and CLI `cowork capture` stamp new agent-authored evidence drawers with `provenance="runtime"` (staying on schema v9 with zero DB migration), reserving `human` for conversation imports and direct human records, and `research` for project/research sources. In compact MCP reads, default `runtime` provenance is omitted and scarce `human`/`research` entries are surfaced as `prov`.
+
+Older databases may contain historical `manual` evidence drawers written by agents or hooks with `provenance="human"`. Rather than mutating existing rows silently in a migration, use the offline CLI backfill command:
+
+```bash
+# Preview matching agent/hook/synthetic manual evidence drawers (default: --dry-run)
+mempal provenance backfill
+mempal provenance backfill --dry-run
+
+# Update matching rows in place to provenance='runtime' (preserves drawer_id, FKs, vectors, and FTS5)
+mempal provenance backfill --execute
+
+# Extend scope to all manual evidence drawers (not only agent/hook/synthetic source_file patterns)
+mempal provenance backfill --all-manual --dry-run
+mempal provenance backfill --all-manual --execute
+```
+
+`--execute` logs a summary entry to `~/.mempal/audit.jsonl`.
+
 ### Field Taxonomy
 
 `field` is a mind-model metadata dimension used by typed memory search and
@@ -579,16 +603,16 @@ mempal serve --mcp
 
 If `mempal` was built without the `rest` feature, plain `mempal serve` behaves the same way.
 
-The MCP server exposes six online fast-path tools (`tools/list` ≤ 6,500 compact chars; each result is a single compact JSON text payload, and passing `verbose=true` on `mempal_search` / `mempal_context` / `mempal_resume` returns the full pre-0.10 field set):
+The MCP server exposes six online fast-path tools (`tools/list` ≤ 6,500 compact chars; each result is a single compact JSON text payload, and passing `verbose=true` on `mempal_search` / `mempal_context` / `mempal_resume` / `mempal_admin` returns the full untruncated DTO and metadata):
 
-- `mempal_search` (6 params: `query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`) — hybrid search (BM25 + vector + RRF) with citations; compact by default, `verbose=true` adds `tunnel_hints` and full AAAK-derived structured signals (`entities` / `topics` / `flags` / `emotions` / `importance_stars`)
-- `mempal_context` (7 params: `query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`) — matches across all `field` values on MCP and omits `distill_suggestions`; `mode="pack"` (default, `include_evidence=true` by default): mind-model runtime context pack (`dao_tian -> dao_ren -> shu -> qi -> evidence`) that guides workflow / skill / tool choice without executing skills; `mode="brief"`: deterministic citation-first cognitive brief
-- `mempal_resume` (4 params: `query`, `evidence_limit`, `candidate_limit`, `verbose`) — resolve a project by fuzzy `query` and return path, recent decisions, in-flight candidates, and next steps; omit `query` to list all projects
-- `mempal_ingest` (8 params: `content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`) — store raw evidence or daily diary rollup drawers with optional importance (0-5) and `dry_run` (stray legacy governance fields are silently ignored and stored as evidence)
+- `mempal_search` (6 params: `query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`) — hybrid search (BM25 + vector + RRF) with citations; excludes `demoted`/`retired` knowledge by default, excerpts oversized drawers (`truncated: true`), highlights scarce `human`/`research` provenance as `prov` (omitting default `runtime`), and computes AAAK-derived structured signals lazily only when `verbose=true` (along with full verbatim text and full metadata)
+- `mempal_context` (7 params: `query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`) — matches across all `field` values on MCP and omits `distill_suggestions`; `mode="pack"` (default, `include_evidence=true` by default, with relevance-floor evidence backfill and oversized-drawer excerpting): mind-model runtime context pack (`dao_tian -> dao_ren -> shu -> qi -> evidence`) that guides workflow / skill / tool choice without executing skills; `mode="brief"`: compact citation-first cognitive brief (deduplicated `unresolved_items`/`uncertainty`, compact excerpts with `truncated: true`, empty-card boilerplate suppression; `verbose=true` returns full verbatim fields)
+- `mempal_resume` (4 params: `query`, `evidence_limit`, `candidate_limit`, `verbose`) — resolve a project by fuzzy `query` and return path, recent decisions, in-flight candidates, and next steps; omit `query` for a compact tabular project list (`verbose=true` for full `ProjectSummary` objects)
+- `mempal_ingest` (8 params: `content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`) — store raw evidence (stamped `provenance="runtime"`) or daily diary rollup drawers with optional importance (0-5) and `dry_run` (stray legacy governance fields are silently ignored and stored as evidence)
 - `mempal_cowork` (3 actions: `peek_partner`, `session_peek`, `push`; 7 params: `action`, `tool`, `target_tool`, `cwd`, `content`, `limit`, `since`) — live partner session peek (`peek_partner`), explicit local session peek by `tool + cwd` (`session_peek`), and receipt-tracked pair handoff (`push`, ≤ 8 KB, delivered at next UserPromptSubmit; Claude/Codex auto-infer partner while third-party MCP clients pass explicit `target_tool`)
-- `mempal_admin` (3 actions: `status`, `doctor`, `delete`; 3 params: `action`, `drawer_id`, `include_protocol`) — `status` (default when `action` is omitted; compact ~1 KB palace summary by default, pass `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`), `doctor` (install/schema + 6-tool MCP runtime diagnostics), and soft-delete with audit (`delete`)
+- `mempal_admin` (3 actions: `status`, `doctor`, `delete`; 4 params: `action`, `drawer_id`, `include_protocol`, `verbose`) — `status` (default when `action` is omitted; compact wing-grouped scope counts by default, pass `verbose=true` for full `StatusResponse` DTO and `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`), `doctor` (install/schema + 6-tool MCP runtime diagnostics), and soft-delete with audit (`delete`)
 
-Offline governance workflows run exclusively through the `mempal` CLI: governed knowledge distillation/gates/promotion and Phase-2 cards (`mempal knowledge`, `mempal knowledge-card`), knowledge graph, explicit tunnels, and offline fact-checking (`mempal kg`, `mempal tunnels`, `mempal fact-check`), Phase-3 adoption evidence (`mempal phase3`), the concrete-`agent_id` multi-agent cowork bus (`mempal cowork-*`), and routing/field taxonomy (`mempal taxonomy`, `mempal field-taxonomy`).
+Offline governance workflows run exclusively through the `mempal` CLI: governed knowledge distillation/gates/promotion and Phase-2 cards (`mempal knowledge`, `mempal knowledge-card`), knowledge graph, explicit tunnels, and offline fact-checking (`mempal kg`, `mempal tunnels`, `mempal fact-check`), historical provenance backfill (`mempal provenance backfill`), Phase-3 adoption evidence (`mempal phase3`), the concrete-`agent_id` multi-agent cowork bus (`mempal cowork-*`), and routing/field taxonomy (`mempal taxonomy`, `mempal field-taxonomy`).
 
 The server sends a short `WHEN -> CALL -> VERIFY / WRITE_GATE` contract (`MCP_INSTRUCTIONS`, ≤ 2,000 chars) in MCP `initialize.instructions` so any MCP client learns the core invariants on connect; calling `mempal_admin` with `action="status"` and `include_protocol=true` returns the full `MEMORY_PROTOCOL` and `aaak_spec`. The protocol treats `wake-up` as an L0/L1 refresh surface, `mempal_context` as typed guidance for choosing an approach, workflow, skill, or tool, CLI `mempal field-taxonomy` as guidance for choosing typed-memory `field` values, and `trigger_hints` as bias metadata only. These hints never override system, user, repo, or client-native skill rules.
 

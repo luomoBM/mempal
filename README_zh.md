@@ -94,6 +94,7 @@ dimensions = 768  # 可选；省略时默认 384
 | `mempal tunnels` | 跨 Wing room 链接 |
 | `mempal taxonomy list / edit` | 管理路由关键词 |
 | `mempal reindex` | 切换模型后重新嵌入所有 drawer |
+| `mempal provenance backfill [--dry-run \| --execute] [--all-manual]` | 离线将历史 manual evidence 的 `provenance` 从 `human` 原地回填为 `runtime`（默认 `--dry-run`） |
 | `mempal status` | 数据库统计、schema 版本、scope 分布 |
 | `mempal serve [--mcp]` | MCP 服务器（+ REST） |
 | `mempal cowork-install-hooks [--global-codex]` | 一键安装 Claude Code + Codex 的 UserPromptSubmit hook |
@@ -116,18 +117,18 @@ ignore 规则。它们会尊重 `.gitignore`、`.git/info/exclude`、全局 Git 
 
 ## MCP 服务器（6 个工具）
 
-`mempal serve --mcp` 通过 Model Context Protocol 暴露 6 个在线高频工具（`tools/list` ≤ 6,500 紧凑字符）。多功能工具用 `action` 字段（`mempal_context` 用 `mode`）选择动作；每次返回单份紧凑 JSON 文本（`mempal_search` / `mempal_context` / `mempal_resume` 传 `verbose=true` 可取回完整字段）。
+`mempal serve --mcp` 通过 Model Context Protocol 暴露 6 个在线高频工具（`tools/list` ≤ 6,500 紧凑字符）。多功能工具用 `action` 字段（`mempal_context` 用 `mode`）选择动作；每次返回单份紧凑 JSON 文本（`mempal_search` / `mempal_context` / `mempal_resume` / `mempal_admin` 传 `verbose=true` 可取回完整未截断载荷与字段）。
 
 | 工具 | 用途 |
 |------|------|
-| `mempal_search` | 6 参数（`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`）：混合检索（BM25 + 向量 + RRF）+ 引用；默认紧凑输出，`verbose=true` 追加 tunnel 提示与 AAAK 结构化 signals |
-| `mempal_context` | 7 参数（`query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`）：MCP 全 `field` 匹配；Context Pack（`mode=pack`，默认，`include_evidence=true`）或确定性 citation-first Cognitive Brief（`mode=brief`） |
-| `mempal_resume` | 4 参数（`query`, `evidence_limit`, `candidate_limit`, `verbose`）：按模糊名解析项目，返回路径 + 最近决策 + 下一步；省略 `query` 则列出所有项目 |
-| `mempal_ingest` | 8 参数（`content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`）：写入纯 Evidence 或 Diary Rollup drawer（静默忽略遗留治理字段）；并发写入时返回 `lock_wait_ms` |
+| `mempal_search` | 6 参数（`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`）：混合检索（BM25 + 向量 + RRF）+ 引用；默认排除 `demoted`/`retired` 知识、对超长抽屉做命中窗口摘录（`truncated: true`）、仅高亮稀缺的非 `runtime` `prov`，`verbose=true` 时才惰性计算 AAAK signals 并返回全文与完整元数据 |
+| `mempal_context` | 7 参数（`query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`）：MCP 全 `field` 匹配；Context Pack（`mode=pack`，默认，`include_evidence=true`，证据补位带相关性地板）或紧凑 citation-first Cognitive Brief（`mode=brief`，去重 `unresolved_items`/`uncertainty`、紧凑摘录并抑制空卡模板） |
+| `mempal_resume` | 4 参数（`query`, `evidence_limit`, `candidate_limit`, `verbose`）：按模糊名解析项目，返回路径 + 最近决策 + 下一步；省略 `query` 返回紧凑表格式项目列表（`verbose=true` 返回完整对象） |
+| `mempal_ingest` | 8 参数（`content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`）：写入纯 Evidence（标记 `provenance=runtime`）或 Diary Rollup drawer（静默忽略遗留治理字段）；并发写入时返回 `lock_wait_ms` |
 | `mempal_cowork` | 3 动作（`peek_partner`, `session_peek`, `push`）、7 参数：只读 partner live session、显式按 `tool + cwd` 读本地 session、带回执投递 Pair Handoff（`push` 对 Claude/Codex 自动推断对端，第三方 MCP 客户端显式传 `target_tool` 即可投递） |
-| `mempal_admin` | 3 动作（`status` 默认, `doctor`, `delete`）、3 参数（`action`, `drawer_id`, `include_protocol`）：默认返回 ~1KB 精简状态（`include_protocol=true` 按需返回完整 `MEMORY_PROTOCOL` 与 `aaak_spec`）、运行时诊断与带审计软删除 |
+| `mempal_admin` | 3 动作（`status` 默认, `doctor`, `delete`）、4 参数（`action`, `drawer_id`, `include_protocol`, `verbose`）：默认返回紧凑 wing-map 状态（`verbose=true` 返回完整 scope DTO，`include_protocol=true` 按需返回完整 `MEMORY_PROTOCOL` 与 `aaak_spec`）、运行时诊断与带审计软删除 |
 
-离线治理能力保留在 `mempal` CLI（不暴露于在线 MCP）：受治理知识流水线与卡片（`mempal knowledge`、`mempal knowledge-card`）、知识图谱/隧道/离线事实核查（`mempal kg`、`mempal tunnels`、`mempal fact-check`）、Phase-3 采纳证据与门控（`mempal phase3`）、多智能体 `agent_id` 总线（`mempal cowork-*`），以及路由与领域词表（`mempal taxonomy`、`mempal field-taxonomy`）。
+离线治理能力保留在 `mempal` CLI（不暴露于在线 MCP）：受治理知识流水线与卡片（`mempal knowledge`、`mempal knowledge-card`）、知识图谱/隧道/离线事实核查（`mempal kg`、`mempal tunnels`、`mempal fact-check`）、历史出处回填（`mempal provenance backfill`）、Phase-3 采纳证据与门控（`mempal phase3`）、多智能体 `agent_id` 总线（`mempal cowork-*`），以及路由与领域词表（`mempal taxonomy`、`mempal field-taxonomy`）。
 
 服务器在 MCP `initialize.instructions` 中只下发 ≤ 2,000 字符的 `WHEN -> CALL -> VERIFY / WRITE_GATE` 短契约（`MCP_INSTRUCTIONS`）；完整 `MEMORY_PROTOCOL` 与 `aaak_spec` 可通过 `mempal_admin(action="status", include_protocol=true)` 按需获取。从 0.9.x 升级请见 [CHANGELOG.md](CHANGELOG.md) 的迁移表。
 

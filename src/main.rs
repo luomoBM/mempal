@@ -172,6 +172,11 @@ cli_args! {
     ContextArgs { flat scope: ScopeQueryArgs, flag [include_evidence, include_cards, no_distill_suggestions], #[arg(long, conflicts_with = "include_cards")] no_include_cards: bool, }
     ResumeArgs { query: String, #[arg(long, default_value_t = 5)] evidence_limit: usize, #[arg(long, default_value_t = 5)] candidate_limit: usize, fmt, }
     ReindexArgs { flag [stale, force, dry_run], }
+    ProvenanceBackfillArgs {
+        #[arg(long, conflicts_with = "execute")] dry_run: bool,
+        #[arg(long, conflicts_with = "dry_run")] execute: bool,
+        flag [all_manual], fmt,
+    }
     FactCheckArgs { path: Option<PathBuf>, opt [wing, room, now], }
     KgAddArgs { subject: String, predicate: String, object: String, opt [source_drawer], }
     KgQueryArgs { opt [subject, predicate, object], flag [all], }
@@ -247,6 +252,7 @@ cli_subcommands! {
         Bench { #[command(subcommand)] command: BenchCommands },
         Delete { drawer_id: String }, Purge { #[arg(long)] before: Option<String> },
         Reindex(ReindexArgs),
+        Provenance { #[command(subcommand)] command: ProvenanceCommands },
         Kg { #[command(subcommand)] command: KgCommands },
         Knowledge { #[command(subcommand)] command: KnowledgeCommands },
         KnowledgeCard { #[command(subcommand)] command: KnowledgeCardCommands },
@@ -274,6 +280,7 @@ cli_subcommands! {
         ReleaseReadiness(FmtArg),
     }
     enum MaintenanceCommands { GuidedRun(FmtArg) }
+    enum ProvenanceCommands { Backfill(ProvenanceBackfillArgs) }
     enum TaxonomyCommands { List, Edit { wing: String, room: String, #[arg(long)] keywords: String } }
     enum KgCommands {
         Add(KgAddArgs), Query(KgQueryArgs),
@@ -800,6 +807,7 @@ async fn run_db_command(cmd: Commands) -> Result<()> {
             .await
         }
         Commands::Reindex(a) => reindex_command(&db, &config, a).await,
+        Commands::Provenance { command } => provenance_command(&db, command),
         Commands::Kg { command } => kg_command(&db, command),
         Commands::Knowledge { command } => knowledge_command(&db, &config, command).await,
         Commands::KnowledgeCard { command } => knowledge_card_command(&db, &config, command).await,
@@ -2355,6 +2363,45 @@ fn purge_command(db: &Database, before: Option<&str>) -> Result<()> {
     )?;
     println!("permanently removed {purged} drawer(s)");
     Ok(())
+}
+
+fn provenance_command(db: &Database, cmd: ProvenanceCommands) -> Result<()> {
+    match cmd {
+        ProvenanceCommands::Backfill(a) => {
+            let dry_run = a.dry_run || !a.execute;
+            let report = db.backfill_manual_provenance_to_runtime(a.all_manual, dry_run)?;
+            if !dry_run {
+                append_audit_entry(
+                    db,
+                    "timestamp",
+                    "provenance_backfill",
+                    &json!({
+                        "all_manual": report.all_manual,
+                        "matched": report.matched,
+                        "updated": report.updated,
+                        "total_manual_human_evidence": report.total_manual_human_evidence,
+                    }),
+                )?;
+            }
+            emit(&report, &a.format, "provenance backfill", |r| {
+                let mode = if r.dry_run { "dry-run" } else { "execute" };
+                let scope = if r.all_manual {
+                    "all-manual"
+                } else {
+                    "agent-and-synthetic"
+                };
+                println!(
+                    "provenance backfill ({mode}, scope={scope}): matched={} updated={} total_manual_human_evidence={}",
+                    r.matched, r.updated, r.total_manual_human_evidence
+                );
+                if r.dry_run && r.matched > 0 {
+                    println!(
+                        "re-run with `--execute` to update matched drawers to provenance=runtime"
+                    );
+                }
+            })
+        }
+    }
 }
 
 fn triple_valid_span(t: &Triple) -> String {

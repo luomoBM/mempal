@@ -720,3 +720,158 @@ async fn test_cli_and_mcp_context_distill_suggestions_boundary() {
         "P122: online MCP mempal_context disables distill_suggestions"
     );
 }
+
+#[test]
+fn test_context_evidence_relevance_floor_per_source_cap_and_provenance() {
+    use mempal::core::types::Provenance;
+
+    let (tmp, db) = new_db();
+    let mut high = evidence_drawer("ev_high", "architecture design notes", "context");
+    high.provenance = Some(Provenance::Runtime);
+    insert_with_vec(&db, &high, &[0.95, 0.31225, 0.0]);
+
+    let mut noise = evidence_drawer("ev_noise", "completely unrelated cooking recipe", "context");
+    noise.provenance = Some(Provenance::Research);
+    insert_with_vec(&db, &noise, &[0.0, 1.0, 0.0]);
+
+    let mut fts_hit = evidence_drawer(
+        "ev_fts_exact",
+        "exact querytoken match despite orthogonal vector",
+        "context",
+    );
+    fts_hit.provenance = Some(Provenance::Human);
+    insert_with_vec(&db, &fts_hit, &[0.0, 1.0, 0.0]);
+
+    let pack = assemble_context_with_vector(
+        &db,
+        mk_req("querytoken", tmp.path(), |r| {
+            r.include_evidence = true;
+            r.max_items = 10;
+        }),
+        &[1.0, 0.0, 0.0],
+    )
+    .expect("ctx");
+    let ev_sec = pack
+        .sections
+        .iter()
+        .find(|s| s.name == "evidence")
+        .expect("evidence section");
+    let ev_ids: Vec<&str> = ev_sec.items.iter().map(|i| i.drawer_id.as_str()).collect();
+    assert!(ev_ids.contains(&"ev_high"), "missing high-sim: {ev_ids:?}");
+    assert!(ev_ids.contains(&"ev_fts_exact"), "missing fts: {ev_ids:?}");
+    assert!(
+        !ev_ids.contains(&"ev_noise"),
+        "orthogonal noise must be filtered: {ev_ids:?}"
+    );
+    let high_item = ev_sec
+        .items
+        .iter()
+        .find(|i| i.drawer_id == "ev_high")
+        .expect("high item");
+    assert_eq!(high_item.provenance, Some(Provenance::Runtime));
+    let fts_item = ev_sec
+        .items
+        .iter()
+        .find(|i| i.drawer_id == "ev_fts_exact")
+        .expect("fts item");
+    assert_eq!(fts_item.provenance, Some(Provenance::Human));
+
+    let (tmp2, db2) = new_db();
+    for i in 0..5 {
+        let mut d = evidence_drawer(&format!("long_{i}"), &format!("topic chunk {i}"), "docs");
+        d.source_file = Some("long.md".into());
+        d.chunk_index = Some(i);
+        insert_with_vec(&db2, &d, &[1.0, 0.0, 0.0]);
+    }
+    let mut other = evidence_drawer("other_0", "topic chunk other", "docs");
+    other.source_file = Some("other.md".into());
+    other.chunk_index = Some(0);
+    insert_with_vec(&db2, &other, &[0.99, 0.14106, 0.0]);
+
+    let capped = assemble_context_with_vector(
+        &db2,
+        mk_req("topic chunk", tmp2.path(), |r| {
+            r.include_evidence = true;
+            r.max_items = 6;
+        }),
+        &[1.0, 0.0, 0.0],
+    )
+    .expect("capped ctx");
+    let capped_ev = capped
+        .sections
+        .iter()
+        .find(|s| s.name == "evidence")
+        .expect("evidence");
+    let long_count = capped_ev
+        .items
+        .iter()
+        .filter(|i| i.source_file == "long.md")
+        .count();
+    assert_eq!(long_count, 2, "per-source cap should keep at most 2 chunks");
+    assert!(
+        capped_ev.items.iter().any(|i| i.source_file == "other.md"),
+        "other.md should not be starved by long.md"
+    );
+
+    // Regression: max_items > 48 must not panic on clamp(min > max).
+    let wide = assemble_context_with_vector(
+        &db2,
+        mk_req("topic chunk", tmp2.path(), |r| {
+            r.include_evidence = true;
+            r.max_items = 49;
+        }),
+        &[1.0, 0.0, 0.0],
+    )
+    .expect("wide ctx");
+    assert!(!wide.sections.is_empty());
+}
+
+#[test]
+fn test_context_fts_hit_does_not_suppress_strong_vector_evidence_or_manual_agent_drawers() {
+    let (tmp, db) = new_db();
+    let mut fts_exact = evidence_drawer("ev_fts_1", "exactmarker worktree hit", "context");
+    fts_exact.source_file = Some("codex".into());
+    fts_exact.chunk_index = Some(0);
+    insert_with_vec(&db, &fts_exact, &[1.0, 0.0, 0.0]);
+
+    // Pure-vector hits with sim = 0.82 (cos(theta)=0.82 -> sin=sqrt(1-0.82^2)=0.57236)
+    // sharing manual source_file="codex" and chunk_index=Some(0) must survive both
+    // the FTS hit's sim=1.0 and the per-source multi-chunk cap.
+    for i in 0..3 {
+        let mut d = evidence_drawer(
+            &format!("ev_vec_{i}"),
+            &format!("semantic architecture decision {i}"),
+            "context",
+        );
+        d.source_file = Some("codex".into());
+        d.chunk_index = Some(0);
+        insert_with_vec(&db, &d, &[0.82, 0.57236, 0.0]);
+    }
+
+    let pack = assemble_context_with_vector(
+        &db,
+        mk_req("exactmarker", tmp.path(), |r| {
+            r.include_evidence = true;
+            r.max_items = 10;
+        }),
+        &[1.0, 0.0, 0.0],
+    )
+    .expect("ctx");
+    let ev_ids: Vec<&str> = pack
+        .sections
+        .iter()
+        .find(|s| s.name == "evidence")
+        .expect("evidence")
+        .items
+        .iter()
+        .map(|i| i.drawer_id.as_str())
+        .collect();
+    assert_eq!(
+        ev_ids.len(),
+        4,
+        "FTS hit sim=1.0 must not drop sim=0.82 vector hits and single-chunk manual drawers must not collapse: {ev_ids:?}"
+    );
+
+    // active_knowledge_card_count ignores draft/candidate/demoted/retired cards.
+    assert_eq!(db.active_knowledge_card_count().expect("active count"), 0);
+}

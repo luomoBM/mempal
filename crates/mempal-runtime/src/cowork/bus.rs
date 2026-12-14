@@ -11,11 +11,12 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::core::{
+    anchor,
     db::{Database, DbError},
-    types::{BootstrapEvidenceArgs, Drawer, SourceType},
+    types::{BootstrapEvidenceArgs, Drawer, Provenance, SourceType},
     utils::{
-        build_bootstrap_evidence_drawer_id, current_timestamp, current_unix_nanos,
-        current_unix_secs,
+        build_bootstrap_drawer_id_from_parts_with_source_file, current_timestamp,
+        current_unix_nanos, current_unix_secs, evidence_identity_parts,
     },
 };
 use crate::dto;
@@ -852,18 +853,25 @@ pub fn capture_handoff_to_memory(
         format_handoff_plain(&summary)
     );
     let source_file = format!("cowork-capture://{id}");
-    let drawer_id = build_bootstrap_evidence_drawer_id(
+    let defaults = anchor::bootstrap_defaults(&SourceType::Manual);
+    let drawer_id = build_bootstrap_drawer_id_from_parts_with_source_file(
         &req.wing,
         req.room.as_deref(),
         &content,
-        &SourceType::Manual,
+        evidence_identity_parts(
+            &defaults.field,
+            &defaults.anchor_kind,
+            &defaults.anchor_id,
+            defaults.parent_anchor_id.as_deref(),
+            &Provenance::Runtime,
+        ),
         Some(&source_file),
     );
     if req.execute {
         let Some(db) = db else {
             bail_bus!("capture execute requires an open database")
         };
-        db.insert_drawer(&Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+        let mut drawer = Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
             id: drawer_id.clone(),
             content: content.clone(),
             wing: req.wing.clone(),
@@ -873,7 +881,9 @@ pub fn capture_handoff_to_memory(
             added_at: current_timestamp(),
             chunk_index: Some(0),
             importance: 3,
-        }))?;
+        });
+        drawer.provenance = Some(Provenance::Runtime);
+        db.insert_drawer(&drawer)?;
     }
     Ok(CoworkCaptureReport {
         writes: req.execute,

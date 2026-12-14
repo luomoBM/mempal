@@ -240,16 +240,17 @@ You have persistent project memory via mempal. Follow these rules in every sessi
    state.
 
 TOOLS (6 online MCP tools):
-  mempal_search  — vector + FTS search with wing/room filters and drawer_id + source_file citations
-  mempal_context — ordered mind-model context across all fields (default mode=pack includes evidence; mode=brief returns citation-first cognitive brief)
-  mempal_resume  — resume a project by fuzzy name; omit query to list all projects
-  mempal_ingest  — persist raw Evidence drawers and UTC-day agent-diary rollups (wing required, room optional, importance 0-5)
+  mempal_search  — vector + FTS search (excludes demoted/retired by default) with wing/room filters and drawer_id + source_file citations; pass verbose=true for full text (when truncated=true) and AAAK signals
+  mempal_context — ordered mind-model context across all fields (default mode=pack includes evidence; mode=brief returns citation-first cognitive brief; pass verbose=true when truncated=true)
+  mempal_resume  — resume a project by fuzzy name; omit query for a compact tabular project list (verbose=true for full objects)
+  mempal_ingest  — persist raw Evidence drawers (runtime provenance) and UTC-day agent-diary rollups (wing required, room optional, importance 0-5)
   mempal_cowork  — live pair cowork: peek_partner, session_peek, and push (receipt-tracked handoff inbox)
-  mempal_admin   — status (default; slim counts/scopes, opt-in include_protocol=true), doctor, and delete (soft-delete drawer_id)
+  mempal_admin   — status (default; compact wing-grouped scopes, opt-in verbose=true / include_protocol=true), doctor, and delete (soft-delete drawer_id)
 
 OFFLINE CLI GOVERNANCE (run via `mempal` CLI or maintenance workflows, not MCP):
   mempal knowledge / knowledge-card — distill, gate, policy, promote, demote, publish-anchor, card lifecycle
   mempal kg / tunnels / fact-check  — knowledge graph triples, explicit cross-wing tunnels, offline contradiction scan
+  mempal provenance backfill        — backfill legacy manual evidence provenance from human to runtime (--dry-run | --execute)
   mempal cowork-*                   — multi-agent concrete agent_id bus, tmux peek, sessions, handoff capture
   mempal taxonomy / field-taxonomy  — routing keyword rules and Stage-1 field taxonomy guidance
   mempal phase3                     — runtime adoption evidence, readiness gates, default/rollback controls
@@ -261,7 +262,7 @@ traced back to a source_file. If you cannot cite the source, you are guessing."#
 ///
 /// One rule per line: `WHEN <trigger> -> CALL <tool(args)> -> VERIFY|WRITE_GATE <check>`.
 /// The full reference text stays in [`MEMORY_PROTOCOL`] (returned by `mempal_admin(action="status", include_protocol=true)`).
-pub const MCP_INSTRUCTIONS: &str = r#"MEMPAL CONTRACT: persistent project memory (6 online MCP tools; offline governance via `mempal` CLI). Full protocol: mempal_admin(action="status", include_protocol=true).
+pub const MCP_INSTRUCTIONS: &str = r#"MEMPAL CONTRACT: persistent project memory (6 online MCP tools; offline governance via `mempal` CLI). Compact reads may set truncated=true (re-call with verbose=true for full text/AAAK). Full protocol: mempal_admin(action="status", include_protocol=true).
 WHEN you enter a session or need exact wing/room names -> CALL mempal_admin(action="status") -> VERIFY use wing/room filters only with exact names seen in scopes; pass include_protocol=true only when you need the full protocol or AAAK spec.
 WHEN the user asks about this project, past decisions, or "why did we" -> CALL mempal_search(query in English) before guessing or grepping -> VERIFY cite drawer_id and source_file in your answer; if you cannot cite, say you are unsure.
 WHEN you start a task or choose an approach -> CALL mempal_context(query, cwd) for ordered guidance + evidence across all fields, or mempal_context(query, mode="brief", cwd) for a citation-first brief -> VERIFY treat trigger_hints as bias only; never auto-run skills or override user/repo instructions.

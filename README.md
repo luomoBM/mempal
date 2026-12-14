@@ -94,6 +94,7 @@ dimensions = 768  # optional; defaults to 384 when omitted
 | `mempal tunnels` | Cross-wing room links |
 | `mempal taxonomy list / edit` | Manage routing keywords |
 | `mempal reindex` | Re-embed all drawers after model change |
+| `mempal provenance backfill [--dry-run \| --execute] [--all-manual]` | Offline backfill of legacy manual evidence drawers from `human` to `runtime` provenance (default `--dry-run`) |
 | `mempal status` | DB stats, schema version, scopes |
 | `mempal serve [--mcp]` | MCP server (+ REST with feature) |
 | `mempal cowork-install-hooks [--global-codex]` | Install UserPromptSubmit hooks for Claude Code (+ optional Codex merge) |
@@ -117,18 +118,18 @@ that file even if the project ignore rules would skip it during directory traver
 
 ## MCP Server (6 tools)
 
-`mempal serve --mcp` exposes six online fast-path tools via Model Context Protocol (`tools/list` ≤ 6,500 compact chars). Multi-action tools take an `action` field (`mode` on `mempal_context`); each result is a single compact JSON text payload (pass `verbose=true` to `mempal_search` / `mempal_context` / `mempal_resume` for the full field set).
+`mempal serve --mcp` exposes six online fast-path tools via Model Context Protocol (`tools/list` ≤ 6,500 compact chars). Multi-action tools take an `action` field (`mode` on `mempal_context`); each result is a single compact JSON text payload (pass `verbose=true` to `mempal_search` / `mempal_context` / `mempal_resume` / `mempal_admin` for full untruncated payloads and metadata).
 
 | Tool | Purpose |
 |------|---------|
-| `mempal_search` | 6 params (`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`): hybrid search (BM25 + vector + RRF) with citations; compact by default, `verbose=true` adds tunnel hints and AAAK-derived structured signals |
-| `mempal_context` | 7 params (`query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`): matches across all `field` values; Context Pack (`mode=pack`, default, `include_evidence=true`) or deterministic citation-first Cognitive Brief (`mode=brief`) |
-| `mempal_resume` | 4 params (`query`, `evidence_limit`, `candidate_limit`, `verbose`): resolve a project by fuzzy name and return path + recent decisions + next steps; omit `query` to list all projects |
-| `mempal_ingest` | 8 params (`content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`): store raw Evidence or Diary Rollup drawers (silently ignoring stray legacy governance fields); reports `lock_wait_ms` on contention |
+| `mempal_search` | 6 params (`query`, `wing`, `room`, `top_k`, `with_neighbors`, `verbose`): hybrid search (BM25 + vector + RRF) with citations; excludes `demoted`/`retired` knowledge by default, excerpts oversized drawers (`truncated: true`), highlights non-runtime `prov`, and computes AAAK signals lazily on `verbose=true` (along with full text and full metadata) |
+| `mempal_context` | 7 params (`query`, `mode`, `cwd`, `include_evidence`, `include_cards`, `max_items`, `verbose`): matches across all `field` values; Context Pack (`mode=pack`, default, `include_evidence=true`, with relevance-floor evidence backfill) or compact citation-first Cognitive Brief (`mode=brief`, deduplicated `unresolved_items`/`uncertainty` and compact excerpts) |
+| `mempal_resume` | 4 params (`query`, `evidence_limit`, `candidate_limit`, `verbose`): resolve a project by fuzzy name and return path + recent decisions + next steps; omit `query` for a compact tabular project list (`verbose=true` for full objects) |
+| `mempal_ingest` | 8 params (`content`, `wing`, `room`, `source`, `importance`, `diary_rollup`, `dry_run`, `cwd`): store raw Evidence (stamped `provenance=runtime`) or Diary Rollup drawers (silently ignoring stray legacy governance fields); reports `lock_wait_ms` on contention |
 | `mempal_cowork` | 3 actions (`peek_partner`, `session_peek`, `push`), 7 params: live partner transcript peek, explicit local session peek, and receipt-tracked Pair Handoff (`push` auto-infers Claude↔Codex or accepts explicit `target_tool` from third-party MCP clients) |
-| `mempal_admin` | 3 actions (`status` default, `doctor`, `delete`), 3 params (`action`, `drawer_id`, `include_protocol`): slim ~1 KB status by default (`include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`), runtime doctor, and audited soft-delete |
+| `mempal_admin` | 3 actions (`status` default, `doctor`, `delete`), 4 params (`action`, `drawer_id`, `include_protocol`, `verbose`): compact wing-map status by default (`verbose=true` for full scope DTO, `include_protocol=true` for full `MEMORY_PROTOCOL` + `aaak_spec`), runtime doctor, and audited soft-delete |
 
-Offline governance workflows run via the `mempal` CLI rather than MCP: governed knowledge distillation/gates/promotion and cards (`mempal knowledge`, `mempal knowledge-card`), knowledge graph, tunnels, and offline fact-checking (`mempal kg`, `mempal tunnels`, `mempal fact-check`), Phase-3 adoption evidence (`mempal phase3`), the multi-agent cowork bus (`mempal cowork-*`), and routing/field taxonomy (`mempal taxonomy`, `mempal field-taxonomy`).
+Offline governance workflows run via the `mempal` CLI rather than MCP: governed knowledge distillation/gates/promotion and cards (`mempal knowledge`, `mempal knowledge-card`), knowledge graph, tunnels, and offline fact-checking (`mempal kg`, `mempal tunnels`, `mempal fact-check`), provenance backfill (`mempal provenance backfill`), Phase-3 adoption evidence (`mempal phase3`), the multi-agent cowork bus (`mempal cowork-*`), and routing/field taxonomy (`mempal taxonomy`, `mempal field-taxonomy`).
 
 The server sends a short `WHEN -> CALL -> VERIFY / WRITE_GATE` contract (`MCP_INSTRUCTIONS`, at most 2,000 chars) in MCP `initialize.instructions`; the full `MEMORY_PROTOCOL` and `aaak_spec` are returned on demand via `mempal_admin(action="status", include_protocol=true)`. Upgrading from 0.9.x? See the migration table in [CHANGELOG.md](CHANGELOG.md).
 

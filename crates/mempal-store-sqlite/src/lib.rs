@@ -154,6 +154,32 @@ pub struct KnowledgeReferenceSummary {
     pub references: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ProvenanceBackfillReport {
+    pub dry_run: bool,
+    pub all_manual: bool,
+    pub matched: u64,
+    pub updated: u64,
+    pub total_manual_human_evidence: u64,
+}
+
+const MANUAL_PROVENANCE_BASE_WHERE: &str = "deleted_at IS NULL AND source_type = 'manual' AND memory_kind = 'evidence' AND provenance = 'human'";
+
+const MANUAL_PROVENANCE_AGENT_SOURCE_WHERE: &str = "(source_file IS NULL \
+    OR TRIM(source_file) = '' \
+    OR LOWER(source_file) LIKE 'mempal://%' \
+    OR LOWER(source_file) LIKE 'cowork-capture://%' \
+    OR LOWER(source_file) LIKE 'agent-diary://%' \
+    OR LOWER(source_file) LIKE '%codex%' \
+    OR LOWER(source_file) LIKE '%claude%' \
+    OR LOWER(source_file) LIKE '%hook%' \
+    OR LOWER(source_file) LIKE '%agent%' \
+    OR LOWER(source_file) LIKE '%mcp%' \
+    OR LOWER(source_file) LIKE '%cowork%' \
+    OR LOWER(source_file) LIKE '%gemini%' \
+    OR LOWER(source_file) LIKE '%cursor%' \
+    OR LOWER(source_file) LIKE '%copilot%')";
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -652,6 +678,48 @@ impl Database {
         )
     }
 
+    pub fn backfill_manual_provenance_to_runtime(
+        &self,
+        all_manual: bool,
+        dry_run: bool,
+    ) -> Result<ProvenanceBackfillReport, DbError> {
+        let filter_where = if all_manual {
+            MANUAL_PROVENANCE_BASE_WHERE.to_string()
+        } else {
+            format!("{MANUAL_PROVENANCE_BASE_WHERE} AND {MANUAL_PROVENANCE_AGENT_SOURCE_WHERE}")
+        };
+        let run = |db: &Self| -> Result<ProvenanceBackfillReport, DbError> {
+            let total_manual_human_evidence = db.query_scalar::<i64, _>(
+                &format!("SELECT COUNT(*) FROM drawers WHERE {MANUAL_PROVENANCE_BASE_WHERE}"),
+                [],
+            )? as u64;
+            let matched = db.query_scalar::<i64, _>(
+                &format!("SELECT COUNT(*) FROM drawers WHERE {filter_where}"),
+                [],
+            )? as u64;
+            let updated = if dry_run || matched == 0 {
+                0
+            } else {
+                db.exec(
+                    &format!("UPDATE drawers SET provenance = 'runtime' WHERE {filter_where}"),
+                    [],
+                )? as u64
+            };
+            Ok(ProvenanceBackfillReport {
+                dry_run,
+                all_manual,
+                matched,
+                updated,
+                total_manual_human_evidence,
+            })
+        };
+        if dry_run {
+            run(self)
+        } else {
+            self.with_immediate_transaction(run)
+        }
+    }
+
     pub fn insert_knowledge_card(&self, c: &KnowledgeCard) -> Result<(), DbError> {
         self.execute_card_sql(INSERT_CARD_SQL, c)?;
         Ok(())
@@ -705,6 +773,13 @@ impl Database {
 
     pub fn knowledge_card_count(&self) -> Result<i64, DbError> {
         self.query_scalar("SELECT COUNT(*) FROM knowledge_cards", [])
+    }
+
+    pub fn active_knowledge_card_count(&self) -> Result<i64, DbError> {
+        self.query_scalar(
+            "SELECT COUNT(*) FROM knowledge_cards WHERE status IN ('canonical', 'promoted')",
+            [],
+        )
     }
 
     pub fn insert_runtime_adoption_event(&self, e: &RuntimeAdoptionEvent) -> Result<(), DbError> {
@@ -821,6 +896,34 @@ impl Database {
         card_id: &str,
     ) -> Result<Vec<KnowledgeEvidenceLink>, DbError> {
         self.evidence_links_by("card_id", card_id)
+    }
+
+    pub fn knowledge_evidence_links_with_source(
+        &self,
+        card_id: &str,
+    ) -> Result<Vec<(KnowledgeEvidenceLink, Option<String>)>, DbError> {
+        self.query_all(
+            "SELECT l.id, l.card_id, l.evidence_drawer_id, l.role, l.note, l.created_at, \
+                    d.source_file \
+             FROM knowledge_evidence_links l \
+             LEFT JOIN drawers d ON d.id = l.evidence_drawer_id AND d.deleted_at IS NULL \
+             WHERE l.card_id = ?1 \
+             ORDER BY l.created_at, l.id",
+            [card_id],
+            |r| {
+                Ok((
+                    KnowledgeEvidenceLink {
+                        id: r.get(0)?,
+                        card_id: r.get(1)?,
+                        evidence_drawer_id: r.get(2)?,
+                        role: col_enum(r, 3, "knowledge_evidence_role")?,
+                        note: r.get(4)?,
+                        created_at: r.get(5)?,
+                    },
+                    r.get(6)?,
+                ))
+            },
+        )
     }
 
     pub fn knowledge_evidence_links_for_drawer(
@@ -1676,5 +1779,200 @@ mod tests {
             .collect();
         active_ids.sort();
         assert_eq!(active_ids, vec!["t_eleven_digit_future", "t_null_active"]);
+    }
+
+    #[test]
+    fn test_backfill_manual_provenance_to_runtime_preserves_ids_vectors_fts_and_fks() {
+        use mempal_agent_memory::types::{BootstrapEvidenceArgs, KnowledgeEvidenceRole};
+
+        let db = Database::open(Path::new(":memory:")).expect("open in-memory db");
+        let mk_ev = |id: &str, source_type: SourceType, source_file: Option<&str>| {
+            Drawer::new_bootstrap_evidence(BootstrapEvidenceArgs {
+                id: id.into(),
+                content: format!("content for {id}"),
+                wing: "mempal".into(),
+                room: Some("notes".into()),
+                source_file: source_file.map(ToOwned::to_owned),
+                source_type,
+                added_at: "1710000000".into(),
+                chunk_index: Some(0),
+                importance: 1,
+            })
+        };
+
+        let d_codex = mk_ev("d_codex", SourceType::Manual, Some("codex-session-1"));
+        let d_hook = mk_ev("d_hook", SourceType::Manual, Some("Stop Hook"));
+        let d_none = mk_ev("d_none", SourceType::Manual, None);
+        let d_cowork = mk_ev(
+            "d_cowork",
+            SourceType::Manual,
+            Some("cowork-capture://cap-1"),
+        );
+        let d_human_note = mk_ev("d_human_note", SourceType::Manual, Some("session-notes.md"));
+        let d_conv = mk_ev("d_conv", SourceType::Conversation, Some("chat.json"));
+        let d_proj = mk_ev("d_proj", SourceType::Project, Some("README.md"));
+        let mut d_kn = mk_ev("d_kn", SourceType::Manual, Some("codex"));
+        d_kn.memory_kind = MemoryKind::Knowledge;
+        d_kn.provenance = None;
+        d_kn.statement = Some("Always test.".into());
+        d_kn.tier = Some(KnowledgeTier::Shu);
+        d_kn.status = Some(KnowledgeStatus::Promoted);
+
+        for d in [
+            &d_codex,
+            &d_hook,
+            &d_none,
+            &d_cowork,
+            &d_human_note,
+            &d_conv,
+            &d_proj,
+            &d_kn,
+        ] {
+            db.insert_drawer(d).expect("insert drawer");
+            db.insert_vector(&d.id, &[0.25, 0.5, 0.75])
+                .expect("insert vec");
+        }
+        db.insert_knowledge_card(&KnowledgeCard {
+            id: "card_ref".into(),
+            statement: "Card referencing codex evidence".into(),
+            content: "Body".into(),
+            tier: KnowledgeTier::Shu,
+            status: KnowledgeStatus::Promoted,
+            domain: MemoryDomain::Project,
+            field: "general".into(),
+            anchor_kind: AnchorKind::Repo,
+            anchor_id: "repo://test".into(),
+            parent_anchor_id: None,
+            scope_constraints: None,
+            trigger_hints: None,
+            created_at: "1710000000".into(),
+            updated_at: "1710000000".into(),
+        })
+        .expect("insert card");
+        db.insert_knowledge_evidence_link(&KnowledgeEvidenceLink {
+            id: "link_codex".into(),
+            card_id: "card_ref".into(),
+            evidence_drawer_id: "d_codex".into(),
+            role: KnowledgeEvidenceRole::Supporting,
+            note: None,
+            created_at: "1710000000".into(),
+        })
+        .expect("insert fk link");
+
+        let dry = db
+            .backfill_manual_provenance_to_runtime(false, true)
+            .expect("dry run");
+        assert_eq!(
+            dry,
+            ProvenanceBackfillReport {
+                dry_run: true,
+                all_manual: false,
+                matched: 4,
+                updated: 0,
+                total_manual_human_evidence: 5,
+            }
+        );
+        assert_eq!(
+            db.get_drawer("d_codex")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            Some(Provenance::Human)
+        );
+
+        let exec = db
+            .backfill_manual_provenance_to_runtime(false, false)
+            .expect("execute default");
+        assert_eq!(
+            exec,
+            ProvenanceBackfillReport {
+                dry_run: false,
+                all_manual: false,
+                matched: 4,
+                updated: 4,
+                total_manual_human_evidence: 5,
+            }
+        );
+        for id in ["d_codex", "d_hook", "d_none", "d_cowork"] {
+            assert_eq!(
+                db.get_drawer(id).expect("get").expect("some").provenance,
+                Some(Provenance::Runtime),
+                "{id} should be runtime"
+            );
+        }
+        assert_eq!(
+            db.get_drawer("d_human_note")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            Some(Provenance::Human)
+        );
+        assert_eq!(
+            db.get_drawer("d_conv")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            Some(Provenance::Human)
+        );
+        assert_eq!(
+            db.get_drawer("d_proj")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            Some(Provenance::Research)
+        );
+        assert_eq!(
+            db.get_drawer("d_kn")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            None
+        );
+
+        let all_exec = db
+            .backfill_manual_provenance_to_runtime(true, false)
+            .expect("execute all_manual");
+        assert_eq!(
+            all_exec,
+            ProvenanceBackfillReport {
+                dry_run: false,
+                all_manual: true,
+                matched: 1,
+                updated: 1,
+                total_manual_human_evidence: 1,
+            }
+        );
+        assert_eq!(
+            db.get_drawer("d_human_note")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            Some(Provenance::Runtime)
+        );
+        assert_eq!(
+            db.get_drawer("d_conv")
+                .expect("get")
+                .expect("some")
+                .provenance,
+            Some(Provenance::Human)
+        );
+
+        let vec_count: i64 = db
+            .query_scalar(
+                "SELECT COUNT(*) FROM drawer_vectors WHERE id = 'd_codex'",
+                [],
+            )
+            .expect("vec count");
+        let fts_count: i64 = db
+            .query_scalar(
+                "SELECT COUNT(*) FROM drawers_fts WHERE drawers_fts MATCH 'd_codex'",
+                [],
+            )
+            .expect("fts count");
+        let links = db.knowledge_evidence_links("card_ref").expect("links");
+        assert_eq!(vec_count, 1);
+        assert_eq!(fts_count, 1);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].evidence_drawer_id, "d_codex");
     }
 }

@@ -177,3 +177,54 @@ async fn test_chunk_index_schema_sequential_ingest_and_cli_neighbors() {
         json!({"neighbors.prev.chunk_index": 1, "neighbors.next.chunk_index": 3}),
     );
 }
+
+#[test]
+fn test_default_search_caps_chunks_per_source_file() {
+    let (_tmp, db) = new_db();
+    seed_doc(&db, 5, VEC3);
+    let mut other = evidence_drawer("other_0", "chunk needle from other file", "docs");
+    other.wing = "mempal".into();
+    other.source_file = Some("other.md".into());
+    other.source_type = SourceType::Project;
+    other.chunk_index = Some(0);
+    insert_with_vec(&db, &other, VEC3);
+
+    let hits = search_n(&db, "chunk", "mempal", 5, false);
+    let doc_count = hits.iter().filter(|r| r.source_file == "doc.md").count();
+    assert_eq!(
+        doc_count, 2,
+        "default search should cap at 2 chunks per source"
+    );
+    assert!(
+        hits.iter().any(|r| r.drawer_id == "other_0"),
+        "other source should not be starved by doc.md chunks"
+    );
+
+    // Regression: top_k > 64 must not panic on clamp(min > max).
+    let wide = search_n(&db, "chunk", "mempal", 65, false);
+    assert!(!wide.is_empty());
+}
+
+#[test]
+fn test_default_search_does_not_collapse_distinct_single_chunk_manual_agent_drawers() {
+    let (_tmp, db) = new_db();
+    for i in 0..4 {
+        let mut d = evidence_drawer(
+            &format!("manual_{i}"),
+            &format!("independent architecture decision {i}"),
+            "docs",
+        );
+        d.wing = "mempal".into();
+        d.source_file = Some("codex".into());
+        d.source_type = SourceType::Manual;
+        d.chunk_index = Some(0);
+        insert_with_vec(&db, &d, VEC3);
+    }
+
+    let hits = search_n(&db, "architecture decision", "mempal", 5, false);
+    assert_eq!(
+        hits.len(),
+        4,
+        "single-chunk manual drawers sharing an agent label must not be collapsed to 2"
+    );
+}

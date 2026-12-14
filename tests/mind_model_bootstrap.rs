@@ -21,7 +21,7 @@ use mempal::aaak::{AaakCodec, AaakDocument};
 use mempal::core::types::{
     AnchorKind::{Global as GKind, Repo, Worktree},
     BootstrapIdentityParts, Drawer,
-    KnowledgeStatus::{Candidate, Canonical, Promoted, Retired},
+    KnowledgeStatus::{Candidate, Canonical, Demoted, Promoted, Retired},
     KnowledgeTier::{DaoRen, DaoTian, Qi, Shu},
     MemoryDomain::{Agent, Global as GDom, Project, Skill},
     MemoryKind::{Evidence, Knowledge},
@@ -112,6 +112,17 @@ fn expected_ev_id(room: &str, body: &str, st: &SourceType, src: Option<&str>) ->
     d.anchor_id = def.anchor_id;
     d.parent_anchor_id = def.parent_anchor_id;
     d.provenance = Some(def.provenance);
+    drawer_id(&d, src)
+}
+
+fn expected_mcp_runtime_ev_id(room: &str, body: &str, src: Option<&str>) -> String {
+    let def = anchor::bootstrap_defaults(&SourceType::Manual);
+    let mut d = evidence_drawer("tmp", body, room);
+    d.field = def.field;
+    d.anchor_kind = def.anchor_kind;
+    d.anchor_id = def.anchor_id;
+    d.parent_anchor_id = def.parent_anchor_id;
+    d.provenance = Some(Provenance::Runtime);
     drawer_id(&d, src)
 }
 
@@ -399,7 +410,7 @@ async fn test_mcp_and_file_ingest_bootstrap_defaults_and_anchors() {
     assert_eq!(d1.memory_kind, Evidence);
     assert_eq!(d1.domain, Project);
     assert_eq!(d1.field, "general");
-    assert_eq!(d1.provenance, Some(Provenance::Human));
+    assert_eq!(d1.provenance, Some(Provenance::Runtime));
     assert!(d1.statement.is_none() && d1.tier.is_none() && d1.status.is_none());
 
     let content = "Default MCP identity body";
@@ -407,7 +418,7 @@ async fn test_mcp_and_file_ingest_bootstrap_defaults_and_anchors() {
     let r2 = server.ingest_json_for_test(p2).await.expect("r2");
     assert_eq!(
         r2.drawer_id,
-        expected_ev_id("identity", content, &SourceType::Manual, None)
+        expected_mcp_runtime_ev_id("identity", content, None)
     );
     assert_ne!(
         r2.drawer_id,
@@ -518,7 +529,15 @@ async fn test_rest_ingest_default_evidence_drawer_id_matches_mcp() {
     let p = json!({"content": content, "wing": "mempal", "room": "identity", "dry_run": true});
     let mcp = server.ingest_json_for_test(p).await.expect("mcp");
     assert_eq!(st, StatusCode::CREATED);
-    assert_eq!(body["drawer_id"], mcp.drawer_id);
+    assert_eq!(
+        body["drawer_id"],
+        expected_ev_id("identity", content, &SourceType::Manual, None)
+    );
+    assert_eq!(
+        mcp.drawer_id,
+        expected_mcp_runtime_ev_id("identity", content, None)
+    );
+    assert_ne!(body["drawer_id"], mcp.drawer_id);
     assert_ne!(
         body["drawer_id"],
         build_drawer_id("mempal", Some("identity"), content)
@@ -534,8 +553,19 @@ async fn test_rest_after_mcp_default_ingest_reuses_existing_bootstrap_drawer() {
     let mcp = server.ingest_json_for_test(p.clone()).await.expect("mcp");
     let (st, body) = post_rest(state, p).await;
     assert_eq!(st, StatusCode::CREATED);
-    assert_eq!(body["drawer_id"], mcp.drawer_id);
-    assert_eq!(db.drawer_count().expect("c"), 1);
+    assert_eq!(
+        db.get_drawer(&mcp.drawer_id)
+            .expect("g")
+            .expect("mcp")
+            .provenance,
+        Some(Provenance::Runtime)
+    );
+    let rest_id = body["drawer_id"].as_str().expect("rest id");
+    assert_eq!(
+        db.get_drawer(rest_id).expect("g").expect("rest").provenance,
+        Some(Provenance::Human)
+    );
+    assert_eq!(db.drawer_count().expect("c"), 2);
 }
 
 #[cfg(feature = "rest")]
@@ -1120,4 +1150,177 @@ fn test_wake_up_modes_statement_fallback_tokens_boundaries_and_order() {
             assert!(!text.contains(heading), "unexpected heading {heading}");
         }
     }
+}
+
+#[tokio::test]
+async fn test_default_search_excludes_demoted_and_retired_and_populates_provenance() {
+    let (_tmp, db) = new_db();
+    let mut ev_runtime = ev("d_ev_rt", "lifecycle stopbleed token");
+    ev_runtime.provenance = Some(Provenance::Runtime);
+    let mut ev_research = ev("d_ev_rs", "lifecycle stopbleed token");
+    ev_research.provenance = Some(Provenance::Research);
+    let kn_promoted = kn(
+        "d_kn_prom",
+        "Active rule.",
+        "lifecycle stopbleed token promoted",
+    );
+    let kn_demoted = kn_m(
+        "d_kn_dem",
+        "Demoted rule.",
+        "lifecycle stopbleed token demoted",
+        |d| d.status = Some(Demoted),
+    );
+    let kn_retired = kn_m(
+        "d_kn_ret",
+        "Retired rule.",
+        "lifecycle stopbleed token retired",
+        |d| d.status = Some(Retired),
+    );
+    for d in [
+        &ev_runtime,
+        &ev_research,
+        &kn_promoted,
+        &kn_demoted,
+        &kn_retired,
+    ] {
+        insert_with_vec(&db, d, VEC3);
+    }
+
+    let default_hits = search_with_options(
+        &db,
+        &StubEmbedder::d3(),
+        "lifecycle stopbleed token",
+        None,
+        None,
+        SearchOptions::default(),
+        10,
+    )
+    .await
+    .expect("default search");
+    let default_ids: Vec<&str> = default_hits.iter().map(|r| r.drawer_id.as_str()).collect();
+    assert!(default_ids.contains(&"d_ev_rt"));
+    assert!(default_ids.contains(&"d_ev_rs"));
+    assert!(default_ids.contains(&"d_kn_prom"));
+    assert!(!default_ids.contains(&"d_kn_dem"));
+    assert!(!default_ids.contains(&"d_kn_ret"));
+
+    let rt_hit = default_hits
+        .iter()
+        .find(|r| r.drawer_id == "d_ev_rt")
+        .expect("rt");
+    assert_eq!(rt_hit.provenance, Some(Provenance::Runtime));
+    let rs_hit = default_hits
+        .iter()
+        .find(|r| r.drawer_id == "d_ev_rs")
+        .expect("rs");
+    assert_eq!(rs_hit.provenance, Some(Provenance::Research));
+    let kn_hit = default_hits
+        .iter()
+        .find(|r| r.drawer_id == "d_kn_prom")
+        .expect("kn");
+    assert_eq!(kn_hit.provenance, None);
+
+    let demoted_ids = search_ids(
+        &db,
+        "lifecycle stopbleed token",
+        |f| f.status = Some("demoted".into()),
+        10,
+    )
+    .await;
+    assert_eq!(demoted_ids, vec!["d_kn_dem"]);
+
+    let retired_ids = search_ids(
+        &db,
+        "lifecycle stopbleed token",
+        |f| f.status = Some("retired".into()),
+        10,
+    )
+    .await;
+    assert_eq!(retired_ids, vec!["d_kn_ret"]);
+}
+
+#[test]
+fn test_cli_provenance_backfill_and_cowork_capture_runtime_provenance() {
+    let (home, db) = CliHome::with_db();
+    let mut d_codex = ev("d_bf_codex", "codex manual note");
+    d_codex.source_file = Some("codex-stop-hook".into());
+    d_codex.provenance = Some(Provenance::Human);
+    let mut d_none = ev("d_bf_none", "synthetic manual note");
+    d_none.source_file = None;
+    d_none.provenance = Some(Provenance::Human);
+    let mut d_custom = ev("d_bf_custom", "custom manual note");
+    d_custom.source_file = Some("meeting-notes.md".into());
+    d_custom.provenance = Some(Provenance::Human);
+    let mut d_conv = ev("d_bf_conv", "imported conversation");
+    d_conv.source_type = SourceType::Conversation;
+    d_conv.source_file = Some("transcript.json".into());
+    d_conv.provenance = Some(Provenance::Human);
+    for d in [&d_codex, &d_none, &d_custom, &d_conv] {
+        insert_with_vec(&db, d, &vec384(0.25));
+    }
+
+    let dry: Value =
+        serde_json::from_str(&home.ok_s("provenance backfill --format json")).expect("dry json");
+    assert_json(
+        &dry,
+        json!({"dry_run": true, "all_manual": false, "matched": 2, "updated": 0, "total_manual_human_evidence": 3}),
+    );
+    assert!(!home.path().join(".mempal/audit.jsonl").exists());
+
+    let conflict_err = home.err_s("provenance backfill --dry-run --execute");
+    assert!(
+        conflict_err.contains("cannot be used with"),
+        "{conflict_err}"
+    );
+
+    let exec: Value =
+        serde_json::from_str(&home.ok_s("provenance backfill --execute --format json"))
+            .expect("exec json");
+    assert_json(
+        &exec,
+        json!({"dry_run": false, "all_manual": false, "matched": 2, "updated": 2, "total_manual_human_evidence": 3}),
+    );
+    assert_eq!(
+        get_d(&db, "d_bf_codex").provenance,
+        Some(Provenance::Runtime)
+    );
+    assert_eq!(
+        get_d(&db, "d_bf_none").provenance,
+        Some(Provenance::Runtime)
+    );
+    assert_eq!(
+        get_d(&db, "d_bf_custom").provenance,
+        Some(Provenance::Human)
+    );
+    assert_eq!(get_d(&db, "d_bf_conv").provenance, Some(Provenance::Human));
+
+    let audit_raw = fs::read_to_string(home.path().join(".mempal/audit.jsonl")).expect("audit");
+    let audit_last: Value =
+        serde_json::from_str(audit_raw.lines().last().expect("line")).expect("audit json");
+    assert_json(
+        &audit_last,
+        json!({"command": "provenance_backfill", "details.all_manual": false, "details.matched": 2, "details.updated": 2}),
+    );
+
+    let exec_all: Value = serde_json::from_str(
+        &home.ok_s("provenance backfill --execute --all-manual --format json"),
+    )
+    .expect("exec all json");
+    assert_json(
+        &exec_all,
+        json!({"dry_run": false, "all_manual": true, "matched": 1, "updated": 1, "total_manual_human_evidence": 1}),
+    );
+    assert_eq!(
+        get_d(&db, "d_bf_custom").provenance,
+        Some(Provenance::Runtime)
+    );
+    assert_eq!(get_d(&db, "d_bf_conv").provenance, Some(Provenance::Human));
+
+    let cap_out = home.ok_s(&format!(
+        "cowork-capture --cwd {} --summary-source handoff --execute --format json",
+        home.path().display()
+    ));
+    let cap: Value = serde_json::from_str(&cap_out).expect("cap json");
+    let cap_id = cap["drawer_id"].as_str().expect("cap drawer_id");
+    assert_eq!(get_d(&db, cap_id).provenance, Some(Provenance::Runtime));
 }

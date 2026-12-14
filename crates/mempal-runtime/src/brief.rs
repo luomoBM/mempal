@@ -9,12 +9,24 @@ use thiserror::Error;
 use crate::context::{
     ContextError, ContextEvidenceCitation, ContextPack, ContextRequest, assemble_context,
 };
-use crate::core::types::{AnchorKind, MemoryDomain};
+use crate::core::types::{AnchorKind, MemoryDomain, Provenance};
 use crate::dto;
 use crate::embed::Embedder;
 
 pub type Result<T> = std::result::Result<T, BriefError>;
 pub type BriefEvidenceCitation = ContextEvidenceCitation;
+
+pub const UNRESOLVED_CUES: &[&str] = &[
+    "todo",
+    "action item",
+    "follow up",
+    "unresolved",
+    "remain",
+    "blocked",
+    "next step",
+];
+pub const NO_CARDS_NEXT_ACTION: &str = "Create or retrieve a knowledge card if this topic recurs.";
+pub const DEFAULT_BRIEF_NEXT_ACTION: &str = "Review the cited evidence before acting on the brief.";
 
 #[derive(Debug, Error)]
 pub enum BriefError {
@@ -59,6 +71,7 @@ dto! {
     struct BriefCitation {
         drawer_id: String, source_file: String, anchor_kind: AnchorKind, anchor_id: String,
         #[serde(skip_serializing_if = "Option::is_none")] card_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] provenance: Option<Provenance>,
     }
 }
 
@@ -100,6 +113,7 @@ pub fn brief_from_context(ctx: ContextPack) -> CognitiveBrief {
                 anchor_kind: i.anchor_kind.clone(),
                 anchor_id: i.anchor_id.clone(),
                 card_id: i.card_id.clone(),
+                provenance: i.provenance.clone(),
             };
             if let Some(cid) = i.card_id.as_deref() {
                 cards.push(BriefCard {
@@ -121,10 +135,7 @@ pub fn brief_from_context(ctx: ContextPack) -> CognitiveBrief {
                 });
             }
             let lower = i.text.to_lowercase();
-            if has_any(
-                &lower,
-                "todo|action item|follow up|unresolved|remain|blocked|next step",
-            ) {
+            if UNRESOLVED_CUES.iter().any(|cue| lower.contains(cue)) {
                 unresolved_items.push(BriefUnresolvedItem {
                     text: i.text.clone(),
                     citation: cit.clone(),
@@ -173,7 +184,7 @@ pub fn brief_from_context(ctx: ContextPack) -> CognitiveBrief {
             cards.is_empty(),
             "no_cards",
             "No active knowledge card was found for this query.",
-            "Create or retrieve a knowledge card if this topic recurs.",
+            NO_CARDS_NEXT_ACTION,
         ),
     ] {
         if empty {
@@ -201,7 +212,7 @@ pub fn brief_from_context(ctx: ContextPack) -> CognitiveBrief {
         );
     }
     if next_actions.is_empty() {
-        next_actions.push("Review the cited evidence before acting on the brief.".into());
+        next_actions.push(DEFAULT_BRIEF_NEXT_ACTION.into());
     }
 
     let (kf, ev, cd, un, uc) = (

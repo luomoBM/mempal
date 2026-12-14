@@ -12,13 +12,14 @@ use rmcp::model::{Content, IntoContents, JsonObject};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::server::compact::{PayloadShape, render_payload};
+use crate::server::compact::{PayloadShape, RenderOptions, render_payload_with_options};
 
 /// How a typed response is rendered on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Render {
     pub(crate) shape: PayloadShape,
     pub(crate) verbose: bool,
+    pub(crate) options: RenderOptions,
 }
 
 /// Single-payload tool result (`.0` is the typed value for `*_json_for_test`).
@@ -31,16 +32,27 @@ impl<T> McpOut<T> {
             Render {
                 shape: PayloadShape::Generic,
                 verbose: true,
+                options: RenderOptions::default(),
             },
         )
     }
 
     pub(crate) fn rendered(value: T, shape: PayloadShape, verbose: Option<bool>) -> Self {
+        Self::rendered_with_options(value, shape, verbose, RenderOptions::default())
+    }
+
+    pub(crate) fn rendered_with_options(
+        value: T,
+        shape: PayloadShape,
+        verbose: Option<bool>,
+        options: RenderOptions,
+    ) -> Self {
         Self(
             value,
             Render {
                 shape,
                 verbose: verbose.unwrap_or(false),
+                options,
             },
         )
     }
@@ -58,8 +70,14 @@ impl<T: Serialize> McpOut<T> {
         let rendered = if self.1.verbose {
             serde_json::to_string(&self.0)
         } else {
-            to_json_value(&self.0)
-                .and_then(|v| serde_json::to_string(&render_payload(v, self.1.shape, false)))
+            to_json_value(&self.0).and_then(|v| {
+                serde_json::to_string(&render_payload_with_options(
+                    v,
+                    self.1.shape,
+                    false,
+                    &self.1.options,
+                ))
+            })
         };
         rendered.unwrap_or_else(|e| {
             serde_json::json!({ "error": format!("failed to serialize response: {e}") }).to_string()
